@@ -7,13 +7,20 @@
 agy の deny ルールで読み書きを禁じる対象になります。
 
 使い方(リポジトリのチェックアウトから):
-    python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
+    python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-mcp [--google-mcp-src SRC]]
 
   --prefix DIR       インストール先(既定: ~/.local/share/agy-slack-bridge)。
                      root で /opt 以下に入れる場合など、別の場所も指定できる。
   --config-dir DIR   設定ディレクトリ(既定: ~/.config/agy-slack-bridge)。
                      config.yaml / env のひな形を作る(既にあれば上書きしない)。
   --with-gdrive      tools/gdrive_cli.py 用の Google 系パッケージも venv に入れる。
+  --with-google-mcp  google-mcp(Drive/Docs/Sheets/Slides の MCP サーバー、別リポジトリ)を、専用の venv
+                     (既定: ~/.local/share/google-mcp、環境変数 GOOGLE_MCP_HOME で変更)に入れる。
+                     この場所と、google-mcp の設定ディレクトリ(~/.config/google-mcp、
+                     GOOGLE_MCP_CONFIG_DIR で変更)も、エージェントに読み書きさせない deny の対象になる
+                     (この指定が無くても、deny は足す)。
+  --google-mcp-src SRC  google-mcp の入手元(pip に渡す。ローカルのディレクトリか git の URL)。
+                     既定: git+https://github.com/so5/google-mcp.git(private のとき、git の認証が要る)。
   --no-venv          venv の作成とパッケージのインストールを行わない。
   --no-config        設定ディレクトリを作らない。
   --config-only      インストール先には触れず、設定ディレクトリと settings.json だけ
@@ -153,6 +160,21 @@ def install_venv(prefix: Path, with_gdrive: bool) -> None:
     print("  [OK] パッケージ" + (" (gdrive 含む)" if with_gdrive else ""))
 
 
+GOOGLE_MCP_SRC_DEFAULT = "git+https://github.com/so5/google-mcp.git"
+
+
+def install_google_mcp(mcp_home: Path, src: str, run=subprocess.run) -> None:
+    """google-mcp を、専用の venv(<mcp_home>/.venv)に入れる(再実行でアップグレード)。
+    起動するのは <mcp_home>/.venv/bin/google-mcp。"""
+    venv = mcp_home / ".venv"
+    if not (venv / "bin" / "python").exists():
+        print(f"  [作成] {venv}")
+        mcp_home.mkdir(parents=True, exist_ok=True)
+        run([sys.executable, "-m", "venv", str(venv)], check=True)
+    run([str(venv / "bin" / "pip"), "install", "-q", "--upgrade", src], check=True)
+    print(f"  [OK] google-mcp（{venv / 'bin' / 'google-mcp'}）")
+
+
 def agy_environment_line() -> str:
     """systemd --user の PATH は最小限(~/.local/bin を含まない)なので、agy の絶対パスを
     AGY_BIN として unit に書く。見つからなければ書かずに警告する。"""
@@ -234,6 +256,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--prefix", type=Path, default=DEFAULT_PREFIX)
     ap.add_argument("--config-dir", type=Path, default=None)
     ap.add_argument("--with-gdrive", action="store_true")
+    ap.add_argument("--with-google-mcp", action="store_true")
+    ap.add_argument("--google-mcp-src", default=GOOGLE_MCP_SRC_DEFAULT)
     ap.add_argument("--no-venv", action="store_true")
     ap.add_argument("--no-config", action="store_true")
     ap.add_argument("--config-only", action="store_true")
@@ -256,6 +280,9 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         if not args.no_venv:
             install_venv(prefix, args.with_gdrive)
         write_systemd_unit(prefix, config_dir)
+        if args.with_google_mcp:
+            print("=== google-mcp ===")
+            install_google_mcp(agy_settings.google_mcp_dirs()[0], args.google_mcp_src, runner)
     elif not (prefix / "config.example.yaml").exists():
         sys.exit(f"エラー: {prefix} にインストールされていません。先に install.py を実行してください。")
 

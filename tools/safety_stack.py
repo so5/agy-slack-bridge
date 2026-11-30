@@ -64,7 +64,7 @@ def restore_missing(prefix: Path, config_dir: Path) -> "list[str]":
 
 @dataclass(frozen=True)
 class Problem:
-    code: str          # rules / rules_frontmatter / state_dir / hook / hook_script / deny_prefix / deny_config
+    code: str          # rules / rules_frontmatter / state_dir / hook / hook_script / deny_prefix / deny_config / deny_mcp_home / deny_mcp_config
     message: str
     fixable: bool
 
@@ -131,7 +131,12 @@ def check(prefix: Path, config_dir: Path, root: "Path | None", state_dir: "Path 
     except (OSError, json.JSONDecodeError):
         settings = {}
     deny = set(((settings.get("permissions") or {}).get("deny") or []) if isinstance(settings, dict) else [])
-    for code, label, path in (("deny_prefix", "インストール先", prefix), ("deny_config", "設定ディレクトリ", config_dir)):
+    mcp_home, mcp_config = agy_settings.google_mcp_dirs()
+    for code, label, path in (("deny_prefix", "インストール先", prefix), ("deny_config", "設定ディレクトリ", config_dir),
+                              ("deny_mcp_home", "google-mcp のインストール先", mcp_home),
+                              ("deny_mcp_config", "google-mcp の設定ディレクトリ", mcp_config)):
+        if code.startswith("deny_mcp") and not path.exists():
+            continue                      # google-mcp を使っていなければ、問わない(deny は install.py が足す)
         if not any(f"write_file({f})" in deny for f in _deny_forms(path)):
             problems.append(Problem(code, f"{label}への書き込みを禁じる deny が settings.json にありません: write_file({path})",
                                     True))
@@ -180,7 +185,7 @@ def repair(prefix: Path, config_dir: Path, root: "Path | None", state_dir: "Path
                 done.append(f"フック {HOOK_NAME} を登録し直しました: {hooks_path}")
         except (OSError, KeyError, json.JSONDecodeError):
             pass
-    if codes & {"deny_prefix", "deny_config"}:
+    if codes & {"deny_prefix", "deny_config", "deny_mcp_home", "deny_mcp_config"}:
         try:
             with quiet:
                 added = agy_settings.update_settings(

@@ -16,6 +16,8 @@ def _isolated_agy_settings(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("agy-home")
     monkeypatch.setattr(agy_settings, "GLOBAL_SETTINGS_PATH", home / "settings.json")
     monkeypatch.setattr(agy_settings, "GLOBAL_HOOKS_PATH", home / "hooks.json")
+    monkeypatch.setenv("GOOGLE_MCP_HOME", str(home / "google-mcp-home"))          # nor the real google-mcp dirs
+    monkeypatch.setenv("GOOGLE_MCP_CONFIG_DIR", str(home / "google-mcp-config"))
 
 
 @pytest.fixture(autouse=True)

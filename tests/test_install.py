@@ -82,11 +82,15 @@ def test_config_only_without_install_fails(dirs):
 
 def test_settings_get_machine_wide_denies_and_no_allow(dirs):
     prefix, cfg = dirs
+    mcp_home, mcp_config = agy_settings.google_mcp_dirs()
     run(dirs)
     data = json.loads(agy_settings.GLOBAL_SETTINGS_PATH.read_text())
     deny = data["permissions"]["deny"]
     for rule in (f"read_file({prefix.resolve()})", f"write_file({prefix.resolve()})",
                  f"read_file({cfg.resolve()})", f"write_file({cfg.resolve()})"):
+        assert rule in deny
+    for rule in (f"read_file({mcp_home})", f"write_file({mcp_home})",
+                 f"read_file({mcp_config})", f"write_file({mcp_config})"):
         assert rule in deny
     assert "allow" not in data["permissions"]
     run(dirs)  # idempotent
@@ -183,3 +187,29 @@ def test_offer_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp
     def interrupted(_):
         raise KeyboardInterrupt
     install.offer_setup(tmp_path / "p", tmp_path / "c", input_fn=interrupted, runner=runner)   # no traceback
+
+
+def test_install_google_mcp_makes_a_dedicated_venv_and_upgrades(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, check=False):
+        calls.append(cmd)
+        if cmd[1:3] == ["-m", "venv"]:
+            (tmp_path / "gm" / ".venv" / "bin").mkdir(parents=True)
+            (tmp_path / "gm" / ".venv" / "bin" / "python").write_text("")
+
+    install.install_google_mcp(tmp_path / "gm", "/src/google-mcp", fake_run)
+    assert calls[0][1:3] == ["-m", "venv"] and calls[0][3] == str(tmp_path / "gm" / ".venv")
+    assert calls[1] == [str(tmp_path / "gm" / ".venv" / "bin" / "pip"), "install", "-q", "--upgrade", "/src/google-mcp"]
+    install.install_google_mcp(tmp_path / "gm", "/src/google-mcp", fake_run)   # venv exists: only the pip step
+    assert len(calls) == 3
+
+
+def test_with_google_mcp_flag_installs_into_google_mcp_home(dirs, monkeypatch):
+    seen = []
+    monkeypatch.setattr(install, "install_google_mcp", lambda home, src, run: seen.append((home, src)))
+    run(dirs, "--with-google-mcp", "--google-mcp-src", "/x/gm")
+    assert seen == [(agy_settings.google_mcp_dirs()[0], "/x/gm")]
+    seen.clear()
+    run(dirs)
+    assert seen == []

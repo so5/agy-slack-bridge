@@ -28,6 +28,8 @@ def stack(tmp_path, monkeypatch):
     hooks, settings = tmp_path / "hooks.json", tmp_path / "settings.json"
     hooks.write_text(json.dumps({"script-integrity": {"PreToolUse": []}}))
     settings.write_text(json.dumps({"permissions": {"deny": [f"write_file({prefix})", f"write_file({cfg})"]}}))
+    monkeypatch.setenv("GOOGLE_MCP_HOME", str(tmp_path / "gmcp-home"))          # not installed unless a test makes it
+    monkeypatch.setenv("GOOGLE_MCP_CONFIG_DIR", str(tmp_path / "gmcp-config"))
     monkeypatch.setattr(bridge, "CONFIG_PATH", cfg / "config.yaml")
     monkeypatch.setattr(bridge, "AGY_PROJECTS_DIR", projects)
     monkeypatch.setattr(bridge, "AGY_GLOBAL_HOOKS_PATH", hooks)
@@ -81,6 +83,17 @@ def test_missing_deny_rules(stack):
     stack.settings.write_text(json.dumps({"permissions": {"deny": [f"write_file({stack.cfg})"]}}))
     ms = msgs()
     assert any("インストール先" in m for m in ms) and not any("設定ディレクトリ" in m for m in ms)
+
+
+def test_google_mcp_dirs_need_denies_only_when_they_exist(stack, tmp_path):
+    (tmp_path / "gmcp-home").mkdir()
+    (tmp_path / "gmcp-config").mkdir()
+    ms = msgs()
+    assert any("google-mcp のインストール先" in m for m in ms) and any("google-mcp の設定ディレクトリ" in m for m in ms)
+    stack.settings.write_text(json.dumps({"permissions": {"deny": [
+        f"write_file({stack.prefix})", f"write_file({stack.cfg})",
+        f"write_file({tmp_path / 'gmcp-home'})", f"write_file({tmp_path / 'gmcp-config'})"]}}))
+    assert msgs() == []
 
 
 def test_project_without_workspace_still_needs_the_machine_wide_mechanisms(stack):

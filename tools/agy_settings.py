@@ -5,6 +5,7 @@ setup_agy_project.py(プロジェクトごとの trustedWorkspaces など)が共
 ここで書くのは deny と trustedWorkspaces だけ。許可(allow)は決して書かない
 (ブリッジの方針: プロジェクトをまたいで使える許可を作らない)。"""
 import json
+import os
 from pathlib import Path
 
 GLOBAL_SETTINGS_PATH = Path("~/.gemini/antigravity-cli/settings.json").expanduser()
@@ -37,15 +38,29 @@ def ensure_list_entries(container: dict, key: str, entries: list[str]) -> list[s
     return added
 
 
+def google_mcp_dirs(home: "Path | None" = None) -> "tuple[Path, Path]":
+    """(google-mcp のインストール先, google-mcp の設定ディレクトリ)。インストール先は install.py の
+    --with-google-mcp が作る場所(既定)、設定ディレクトリは google-mcp の既定の場所
+    (GOOGLE_MCP_CONFIG_DIR で変えている場合は、その場所)。どちらも、エージェントから守る対象。"""
+    home = home or Path.home()
+    return (Path(os.environ.get("GOOGLE_MCP_HOME") or home / ".local" / "share" / "google-mcp"),
+            Path(os.environ.get("GOOGLE_MCP_CONFIG_DIR") or home / ".config" / "google-mcp"))
+
+
 def machine_wide_deny_rules(prefix: Path, config_dir: Path, home: Path) -> list[str]:
-    """プロジェクトを問わず、常にエージェントに禁じる内容(ブリッジ/agy 自身の内部)。
+    """プロジェクトを問わず、常にエージェントに禁じる内容(ブリッジ/google-mcp/agy 自身の内部)。
     settings.json の既存エントリと同じ展開済みの絶対パスで持つ(でないと別文字列として
     重複登録されてしまう)。"""
+    mcp_home, mcp_config = google_mcp_dirs(home)
     return [
         f"read_file({prefix})",
         f"write_file({prefix})",
         f"read_file({config_dir})",
         f"write_file({config_dir})",
+        f"read_file({mcp_home})",
+        f"write_file({mcp_home})",
+        f"read_file({mcp_config})",
+        f"write_file({mcp_config})",
         f"read_file({home}/.gemini/antigravity-cli/settings.json)",
         f"read_file({home}/.gemini/config)",
     ]
