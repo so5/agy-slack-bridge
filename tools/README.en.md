@@ -1,6 +1,6 @@
 # tools/ — Tools You Install and Use
 
-Safety rules, hooks, and a Drive CLI shared by agy projects run through the Slack bridge,
+Safety rules and hooks shared by agy projects run through the Slack bridge,
 plus the scripts that set them up for a project. **Do not use them directly from this
 repository's checkout; install them to a fixed location with `install.py` and use them from
 there** (reasons below).
@@ -13,19 +13,19 @@ there** (reasons below).
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `agent-safety-rules.md` | Behavioral rules for agents (do not inspect the bridge internals, do not work around a denial, etc.) |
 | `hooks.json`, `hooks/script_integrity.py` | PreToolUse hook for `run_command`. Checks that a permanently allowed script has not been quietly modified after approval |
-| `gdrive_cli.py` | A CLI for Google Drive with a fixed, limited set of commands. `--profile` switches credentials and restrictions. [`gdrive-profile.en.md`](gdrive-profile.en.md) |
+| `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
 | `cred_run.py` | A prefix that runs a command with a credential profile's environment variables (`<config dir>/credentials/NAME.json`) and masks their values as `***` in its output. `cred_profiles.py` is the shared part. See README 3-5 and "Credentials" in docs/permissions.en.md |
 
 ## Why install
 
-If the components that support the permission model (the Drive CLI, hooks, policy, and the
+If the components that support the permission model (hooks, policy, and the
 bridge itself) are in a place the agent can write to (inside the project, or in a git
 checkout), the agent can modify them. So the following approach is used.
 
 - `install.py` makes the install location (default `~/.local/share/agy-slack-bridge`) and the
   config directory (default `~/.config/agy-slack-bridge`) targets of agy's
   `permissions.deny` (read and write).
-- The Drive CLI and hook are not copied into the project; the ones in the install location are
+- The hook is not copied into the project; the ones in the install location are
   used directly by absolute path. Since there is no script inside the project, no per-project
   seal is needed.
 - Policy (allowed folders, upload restrictions, etc.) lives in profiles in the config directory.
@@ -42,7 +42,7 @@ setup, install as root, e.g. with `--prefix /opt/agy-slack-bridge`.
 
 ```sh
 # 1. Install (from the checkout, as a normal user)
-python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
+python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-mcp]
 
 #    To install under /opt as root
 sudo python3 tools/install.py --prefix /opt/agy-slack-bridge [--with-gdrive]
@@ -62,14 +62,14 @@ Installed files are 0444 (this prevents accidents; it is not a defense). The che
 cannot be used as `--prefix`.
 
 `setup_agy_project.py` is an interactive menu. First it shows the project list (plus new project, Slack tokens and quit);
-choosing a project shows that project's menu (set up everything, rules and hook, Slack channel, Drive CLI, state).
+choosing a project shows that project's menu (set up everything, rules and hook, Slack channel, Google, state).
 With `--all` it runs everything in order without the menu. Path prompts complete with Tab. "Set up everything" is safe to run any number of times, and current
 values appear as defaults, so changing or repairing settings uses the same command (Enter:
 keep as is, `-`: clear the value). It performs the following in order.
 
 0. Choosing the target: if the path is omitted, either pick a number from the list of
    projects already registered with agy, or enter the path of a new directory (an existing
-   project uses its directory. A project without a directory only gets the Drive permissions
+   project uses its directory. A project without a directory only gets the channel mapping
    and the channel mapping).
 1. Prepare the directory (create it if missing). Git management is required, so run `git init`
    if it is not a git repository.
@@ -91,29 +91,14 @@ keep as is, `-`: clear the value). It performs the following in order.
    model (chosen from the `agy models` list, fetched in the background at start and shared with the bridge's `/agy-model` via `<config dir>/models-cache.json`, 1 hour), effort, config files to watch, permission button statistics. Optional items can be skipped. Only the relevant entry is rewritten; other comments and items are preserved
    (the original file is kept as `config.yaml.bak`).
 6. The Slack tokens in `env`, if not yet set.
-7. (Optional, after the required setup) Ask whether to use the Drive CLI (only for "set up everything"); if so, use the profile name derived from the agy project ID (never colliding; if other projects have profiles, choose between a new profile and sharing that project's settings and permissions) and interactively create and configure the profile
-   (`<config directory>/gdrive/NAME.json`, [`gdrive-profile.en.md`](gdrive-profile.en.md)).
-   It also writes the agent-facing skill `.agents/skills/gdrive-cli/SKILL.md` (the same absolute-path commands as the allow list, only the commands the profile enables; it also says to run one command at a time, never chain with `;` `&&` `|` `echo`, and never issue approval-needing (write) and approval-free (read) commands in the same turn (write commands one by one, each approved, then the reads); regenerated when the profile is switched or the policy changes, removed when the Drive settings are detached; if a file the script did not create already exists, you are asked whether to replace it (default N)). It also creates a short always-on rule `.agents/rules/skills-first.md` (run fixed commands one at a time, unchained; read the skill before such an operation), rebuilt from the skills this script created and removed when none are left. The old `.agents/rules/gdrive-cli.md` an earlier setup wrote is deleted, since it moved into the skill.
-   - If it does not exist, ask for the authentication type (`service_account` (recommended: just share the Drive folders with its email address) / `oauth`) and
-     the command that retrieves the credentials (and the scopes, if needed) and create it.
-     The credentials and scopes of an existing profile are not touched.
-   - For the policy (enabled commands, allowed folders (folder URLs or IDs), upload deny
-     patterns (keep as is / add to defaults / replace)), show the current value (the default
-     for a new profile) and ask whether to change it. Only items that differ from the defaults
-     are written to the file. Changes that widen permissions (adding a command, lifting the
-     folder restriction, removing a deny pattern) are shown as a diff and confirmed
-     separately (default: no).
-   - Add the enabled read-type subcommands (`list`/`search`/`meta`/`read`/`download`) only to
-     that project's own `permissionGrants.allow`. Previous grants for commands that were
-     disabled are removed. Write-type commands are not added to the grants; they require
-     approval every time.
-   - The profile is written with 0600 and its directory with 0700 (a corrupted profile is not
-     overwritten).
-   - Choosing Drive for an already configured project opens an update menu: change the policy /
-     re-enter the credentials (the policy is kept; a stored key that is no longer used is deleted) /
-     switch to another profile (back to a dedicated one, or share another project's) / remove this
-     project's Drive settings. A profile that no project uses after removing or switching can be deleted
-     after confirmation (default: keep).
+7. (Optional, after the required setup) Ask whether to use Google Drive, Docs, Sheets and Slides (the MCP server google-mcp; installed with `install.py --with-google-mcp`; only for "set up everything"); if so, use the profile name derived from the agy project ID (never colliding; if other projects have profiles, choose between a new profile and sharing that project's service account) and create the profile (`<google-mcp config directory>/profiles/NAME.json`) from a service-account JSON key (imported into `keys/NAME.sa.json`, 0600) or from a command that prints the key.
+   - Register the MCP server `google` (`google-mcp --profile NAME --workspace <project>`; agy does not start MCP servers in the project directory, so `--workspace` carries the absolute path) in the project's `.agents/mcp_config.json` (other servers are kept). The agent cannot write this file (per-project deny).
+   - Add the read tools (`drive_list` `drive_search` `drive_meta` `drive_read` `drive_download` `drive_export_pdf` `drive_comments_list` `docs_read` `sheets_info` `sheets_read` `slides_read`) only to that project's own `permissionGrants.allow` as `mcp(google/tool)`. Write tools are not added; they require approval every time.
+   - The range of access is only what is shared with the service account (Viewer, Commenter, Editor). The bridge has no narrowing setting.
+   - Write the agent-facing skill `.agents/skills/google-drive/SKILL.md` (write tools one at a time, waiting for approval; no new files in My Drive; ...). If a file the script did not create already exists, you are asked whether to replace it (default N). It also creates a short always-on rule `.agents/rules/skills-first.md` (run fixed commands one at a time, unchained; read the skill before such an operation), rebuilt from the skills this script created and removed when none are left.
+   - If the project still has the former Drive CLI (`gdrive_cli.py`, removed) allow entries, skill or rule (those this script created), delete them and carry the service-account key of the old profile (`<config directory>/gdrive/NAME.json`) over (OAuth cannot be carried over; allowed folders and enabled commands are not carried over).
+   - The profile is written with 0600 and its directory with 0700.
+   - Choosing item 7 for an already configured project opens an update menu: refresh registration, allow entries and skill / re-enter the credentials / switch to another profile (back to a dedicated one, or share another project's) / remove this project's Google settings. A profile that no project uses after removing or switching can be deleted after confirmation (default: keep).
 
 After changing settings, a bridge restart may be needed.
 
@@ -141,25 +126,18 @@ The bridge itself does not create any permission that applies across all project
 to share regardless of project). `allow` is written only to the target project's own
 `permissionGrants`.
 
-`--profile` becomes part of the permission entry
-(`command(<prefix>/.venv/bin/python -I <prefix>/tools/gdrive_cli.py --profile <name> list)`).
-If each project uses a different profile name, one project's Drive permission does not become
-the right to use another project's credentials. What the name points to (storage location,
-scopes, allowed folders, etc.) is inside the profile, so changing it later does not change
-the approved command string and no re-approval is needed. For how to write a profile, see
-[`gdrive-profile.en.md`](gdrive-profile.en.md).
+MCP permissions have the form `mcp(google/tool)` and are granted per tool (only read tools are permanently allowed; write tools require approval every time). The profile (`--profile`) is fixed in the project's `.agents/mcp_config.json` registration, which the agent cannot rewrite (per-project deny), so it cannot choose another project's service account. google-mcp's install directory and config directory (keys, profiles) are machine-wide denies written by `install.py`. The range of access is only what is shared with the service account.
 
 ### Google Calendar and Mail
 
 `tools/google_calendar.py` (`list` `search` `create` `update` `delete`) and `tools/google_mail.py` (`search` `read` `attachment` `draft-reply` `draft-new`; no send or delete). They need `--with-gdrive` at install time (the Google packages, and `pypdf` for PDF attachments). Each account is a profile `<config dir>/google/NAME.json` (format: [google-profile.en.md](google-profile.en.md)) holding the token and policy, chosen with `--profile NAME`. Item `10` of `setup_agy_project.py` creates the profile, the permissions, the skills (`.agents/skills/google-calendar`, `google-mail`) and the pointer rule (`.agents/rules/skills-first.md`). What is allowed, and the limits: "Google Calendar and Mail" in [docs/permissions.en.md](../docs/permissions.en.md).
 
-### Prerequisites for using the Drive CLI
+### Prerequisites for using google-mcp
 
-- Install with `--with-gdrive` to put the Google packages into the install location's venv.
-- The command that retrieves credentials (`aws`, `op`, etc.) must be runnable by the user
-  running the bridge.
-- For a service account, share the target folders with its email address.
-- There are no commands for deleting, moving, or changing sharing settings.
+- Install with `--with-google-mcp` to put google-mcp into its own venv (default `~/.local/share/google-mcp`; the repository is private, so git authentication is needed; `--google-mcp-src` also accepts a local directory).
+- A command that retrieves credentials (`aws`, `op`, etc.), if used, must be runnable by the user running the bridge.
+- Share the target folders and files with the service account's email address (Viewer, Commenter or Editor).
+- There are no tools for deleting or changing sharing settings. Files cannot be created or copied in My Drive (only inside shared drives).
 
 ## About the hook
 

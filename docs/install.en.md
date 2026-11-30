@@ -16,7 +16,7 @@ cd agy-slack-bridge
 python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 ```
 
-This puts the bridge, `tools/` (safety rules, hook, Drive CLI, setup script) and a venv in a
+This puts the bridge, `tools/` (safety rules, hook, setup script) and a venv in a
 **fixed install location**. The bridge does not run out of your checkout: the parts the
 permission model relies on must live where the agent cannot write (see
 [tools/README.en.md](../tools/README.en.md) for the reasoning).
@@ -25,7 +25,8 @@ permission model relies on must live where the agent cannot write (see
 |---|---|
 | `--prefix DIR` | install location (default `~/.local/share/agy-slack-bridge`) |
 | `--config-dir DIR` | config directory (default `~/.config/agy-slack-bridge`) |
-| `--with-gdrive` | also install the Google client libraries for the Drive CLI and the Google Calendar/Mail CLIs (including `pypdf` for PDF attachments) |
+| `--with-gdrive` | also install the Google client libraries for the Google Calendar/Mail CLIs (including `pypdf` for PDF attachments) |
+| `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-mcp.git`, private, so git authentication is needed). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
 | `--no-setup` | skip the final "run the project setup now?" prompt |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
@@ -74,8 +75,8 @@ in order without showing the menu.
 3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`), trustedWorkspaces and the hook registration. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
 5. Asks for the Slack tokens if they are not set yet.
-6. (Optional) For the Google Drive CLI: creates the profile and sets its policy (enabled commands, allowed
-   folders, upload deny patterns). Asked after the required setup is done.
+6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
+   server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
 
 It is idempotent: the current values are the defaults (Enter keeps, `-` clears), so changing or
 repairing a setup is the same command. Details in [tools/README.en.md](../tools/README.en.md).
@@ -156,6 +157,6 @@ Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untou
 | The same instruction is rejected (with a script diff) | Protection for a script that changed since its last run. Check the diff, then approve with the Slack grant button (sending it again does not get it through) |
 | A config change has no effect | Restart the bridge |
 | The safety rules do not seem to apply | Is the `.agents/rules/agent-safety-rules.md` link there (re-run `setup_agy_project.py`)? A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
-| `gdrive_cli.py` says the current directory is inside the install directory | It must run from the project directory (the one agy opened). `download` saves to `<project>/scratch/gdrive/` and prints the absolute path |
+| The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; without an `mcp` permission, headless runs deny them automatically |
 | `setup_agy_project.py` says it is not installed | Run `tools/install.py` first |
 | `setup_agy_project.py` says it is interactive | Run it from a terminal (TTY) |

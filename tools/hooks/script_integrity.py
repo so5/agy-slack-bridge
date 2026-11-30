@@ -3,7 +3,7 @@
 
 Enforces agent-safety-rules.md #7: closes the gap where a command string
 once granted a *permanent* permissions.allow entry (e.g. a fixed CLI like
-gdrive_cli.py) would otherwise keep running whatever its script file
+scratch_clean.py) would otherwise keep running whatever its script file
 currently contains, not just what it held when the grant was made - by
 requiring the file to be git-committed (so every version that ever ran is
 in history) before each run.

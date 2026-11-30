@@ -4,8 +4,8 @@ Two stages run before the permission button, each its own agy call, stopping at 
 that settles it; the summary (stage 3) is run only when the person asks for it:
 
 1. Harm check: does the script do anything with real-world effect (writes or deletes
-   files, reads files outside the project or credentials, calls an external API other
-   than through gdrive_cli, runs other programs, hides its content)? If not, the
+   files, reads files outside the project or credentials, calls an external API,
+   runs other programs, hides its content)? If not, the
    user is simply offered the button: even a script that strays from the request
    cannot do damage.
 2. Intent check: only when stage 1 found such operations. The script is compared with
@@ -95,7 +95,7 @@ def harm_prompt(script_text: str, command: str, project_root: str, file_rules: d
         "`..` やシンボリックリンク、環境変数、実行時に決まる（読み取れない）パスで範囲の外に出るものも、範囲の外とします。"
         "どこを操作するのか判断できないものは、harmful にしてください。\n\n"
         "ファイル操作のほかに、次も実害ありとします。\n"
-        "- 外部への通信（Web API、メール、アップロードなど）。ただし `gdrive_cli.py` の呼び出しは除く\n"
+        "- 外部への通信（Web API、メール、アップロードなど）\n"
         "- 他のプログラムの実行（サブプロセス、シェル）、パッケージのインストール、システム設定の変更\n"
         "- `eval`/`exec`、難読化、中身を隠す処理\n"
         "- 環境変数の全体（`os.environ` を丸ごと、`env`・`printenv` など）の表示・保存・送信、および、"

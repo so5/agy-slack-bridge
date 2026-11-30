@@ -26,7 +26,7 @@ def mode(path):
 def test_installs_code_readonly_and_config(dirs):
     prefix, cfg = dirs
     run(dirs)
-    for rel in ("bridge.py", "requirements.txt", "tools/gdrive_cli.py",
+    for rel in ("bridge.py", "requirements.txt", "tools/google_mcp_setup.py",
                 "tools/setup_agy_project.py", "tools/hooks/script_integrity.py", "tools/hooks.json"):
         assert (prefix / rel).is_file(), rel
         assert mode(prefix / rel) == 0o444

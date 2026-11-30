@@ -1767,7 +1767,7 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
     log.info("running agy for project=%s conversation=%s", project_id, conversation_id or "(new)")
     # agy's shell tool starts in the process's working directory. Without this it is the
     # bridge's own (the install dir under systemd), so relative paths, `scratch/` and
-    # tools like gdrive_cli.py would act on the install dir instead of the project.
+    # installed tools like scratch_clean.py would act on the install dir instead of the project.
     root = _project_root(project_id)
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              cwd=str(root) if root is not None and root.is_dir() else None)
@@ -2049,9 +2049,6 @@ def _writable_by_us(path: str) -> bool:
     return os.access(real, os.W_OK) or os.access(os.path.dirname(real), os.W_OK)
 
 
-_DRIVE_CLI_PATH = os.path.realpath(Path(__file__).resolve().parent / "tools" / "gdrive_cli.py")
-
-
 def _review_scripts(permission_errors: list[dict], project_id: str, user_request: str,
                     permissions: "ProjectPermissionsFile",
                     reviewed: "list | None" = None) -> tuple[list[str], list[dict], list[str]]:
@@ -2077,8 +2074,6 @@ def _review_scripts(permission_errors: list[dict], project_id: str, user_request
             path = _resolve_permanent_script_path(grantable["entry"], root)
         if not path or not os.path.isfile(path):
             continue
-        if os.path.realpath(path) == _DRIVE_CLI_PATH:
-            continue    # the installed Drive CLI is the bridge's own code (policy is enforced inside it); no review
         if not _writable_by_us(path):
             continue    # root-owned (/usr/local, /opt, ...): the agent cannot have written it, nothing to review
         name = os.path.relpath(path, str(root))

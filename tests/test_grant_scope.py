@@ -11,16 +11,28 @@ ROOT = Path(__file__).resolve().parent.parent
 BASE = "/inst/.venv/bin/python -I /inst/tools/gdrive_cli.py --profile STUDY"
 
 
+SAMPLE_RULES = [
+    {"prefix": ["{prefix}/.venv/bin/python", "-I", "{prefix}/tools/gdrive_cli.py", "--profile", "*", "upload"],
+     "flags": ["--folder"], "label": "このフォルダへのアップロード"},
+    {"prefix": ["{prefix}/.venv/bin/python", "-I", "{prefix}/tools/gdrive_cli.py", "--profile", "*", "mkdir"],
+     "flags": ["--parent"], "label": "このフォルダへのディレクトリ作成"},
+    {"prefix": ["{prefix}/.venv/bin/python", "-I", "{prefix}/tools/gdrive_cli.py", "--profile", "*", "update"],
+     "flags": ["--file"], "label": "このファイルの上書き"},
+]
+
+
 @pytest.fixture
-def rules():
-    return gs.load_rules(ROOT / "tools" / "grant_scopes.json", "/inst")
+def rules(tmp_path):
+    """The mechanism is tested with sample rules (the shipped grant_scopes.json has none since the Drive CLI
+    was replaced by google-mcp, whose MCP permissions are per tool)."""
+    f = tmp_path / "rules.json"
+    f.write_text(json.dumps(SAMPLE_RULES))
+    return gs.load_rules(f, "/inst")
 
 
-def test_shipped_rules_cover_the_three_write_commands(rules):
-    labels = {r["flags"][0]: r["label"] for r in rules}
-    assert labels == {"--folder": "このフォルダへのアップロード",
-                      "--parent": "このフォルダへのディレクトリ作成",
-                      "--file": "このファイルの上書き"}
+def test_shipped_rules_file_is_valid_and_empty():
+    assert json.loads((ROOT / "tools" / "grant_scopes.json").read_text()) == []
+    assert gs.load_rules(ROOT / "tools" / "grant_scopes.json", "/inst") == []
 
 
 @pytest.mark.parametrize("cmd,entry,label", [

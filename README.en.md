@@ -67,7 +67,7 @@ When you re-run it, the current values appear as defaults.
 ```sh
 git clone https://github.com/so5/agy-slack-bridge.git
 cd agy-slack-bridge
-python3 tools/install.py --with-gdrive      # leave out --with-gdrive if you will not use the Drive CLI or Google Calendar/Mail
+python3 tools/install.py --with-gdrive --with-google-mcp   # leave out --with-gdrive if you will not use Calendar/Mail, --with-google-mcp if you will not use Drive etc.
 ```
 
 The install location is `~/.local/share/agy-slack-bridge` (`<prefix>` below); the config is
@@ -94,13 +94,13 @@ A menu opens. Choose by typing a number or key (the `[...]` item is chosen with 
 
 | Item | What it does |
 |---|---|
-| `1` Set up everything | 3-1 → 3-2 → 3-4 → 3-6 → 3-5 in order (first time, or updating). Required items come first; the optional Drive CLI (3-4), Google Calendar/Mail (3-6) and credentials (3-5) come last |
+| `1` Set up everything | 3-1 → 3-2 → 3-4 → 3-6 → 3-5 in order (first time, or updating). Required items come first; the optional Google Drive etc. (3-4), Google Calendar/Mail (3-6) and credentials (3-5) come last |
 | `2` Place / update the rules and hook | Only the placement part of 3-1 |
 | `3` Set up the Slack channel mapping | Only the `チャンネル ID` prompt of 3-2 |
 | `4` Set up the channel appearance | The `表示名` / `アイコン絵文字` / `アイコン画像 URL` prompts of 3-2. Needs item `3` first |
 | `5` Set up the channel model | The `モデル` / `effort` prompts of 3-2. Needs item `3` first |
 | `6` Set up change watching and statistics | The `監視するファイル` / `権限ボタンの統計` / summary-and-content prompt of 3-2. Needs item `3` first |
-| `7` Set up the Google Drive CLI | 3-4 |
+| `7` Set up Google Drive, Docs, Sheets and Slides (google-mcp) | 3-4 |
 | `8` Show the current state | |
 | `9` Set up credentials (op and others) | 3-5 |
 | `10` Set up Google Calendar and Mail | 3-6 |
@@ -164,82 +164,48 @@ The original `config.yaml` is kept as `config.yaml.bak`.
 
 The tokens are saved to `~/.config/agy-slack-bridge/env` (0600). Ones already set are not asked again unless you answer that you want to re-enter them.
 
-#### 3-4. Google Drive CLI (optional; skip if unused)
+#### 3-4. Google Drive, Docs, Sheets and Slides (google-mcp; optional, skip if unused)
 
-Credentials and the Drive policy (enabled commands, allowed folders, upload deny list) are kept in a profile, `<config dir>/gdrive/<profile>.json`. The profile name is set automatically to the agy project ID (unique per project), so it never collides with another project.
+Drive, Docs, Sheets and Slides are used through **google-mcp** ([so5/google-mcp](https://github.com/so5/google-mcp)), an MCP server in its own repository that works only with service accounts. It replaces the former `gdrive_cli.py`, which has been removed.
 
-If other projects have profiles, you first get this choice:
+- **The range of access is decided by Google Drive sharing.** Only what you share with the service account (SA) is visible: Viewer means read only, Commenter means comments too, Editor means editing too. The bridge has no allowed-folder or command narrowing (to separate ranges, use one SA per project).
+- Deleting, changing sharing permissions and sending mail are not possible. An SA has no storage quota, so **it cannot create or copy files in My Drive** (only inside shared drives). A human creates an empty file and shares it with the SA as Editor, and the agent updates it.
+- Install google-mcp first with `python3 tools/install.py --with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; the repository is private, so git authentication is needed; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
+- Setup creates, in google-mcp's config directory, a profile (`profiles/<profile>.json`) and a key (`keys/<profile>.sa.json`, 0600), and registers the MCP server `google` (`google-mcp --profile … --workspace <project>`) in the project's `.agents/mcp_config.json`. Read tools go into the project's allow list. Write tools ask for **approval** in Slack every time. It also writes the agent-facing skill `.agents/skills/google-drive/SKILL.md`.
+- The profile name defaults to the agy project ID (unique per project). If another project has a profile, you can create a new one or use the same SA (`n`: new; a number: the same SA as that project).
 
-| Prompt | Answer |
+| Question | How to answer |
 |---|---|
-| `Google Drive CLI のプロファイル` (`選択`) (Drive CLI profile) | `n` (default): create a new profile for this project. A number: use the same settings and permissions as project "XXXX". Credentials and policy are shared, and changing the policy affects XXXX too |
+| `Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使いますか? [y/N]` (Do you want to use google-mcp?) | Asked only for item `1` (everything in order). **N** to skip; **y** to use it |
+| `サービスアカウントの JSON 鍵のパス` (path to the service account JSON key) | The path of the downloaded key file. It is saved to `<google-mcp config dir>/keys/<profile>.sa.json` (0600) and the e-mail address to share with is shown. Then `元の鍵ファイルを削除しますか?` (delete the original? default N; cannot be undone). Leave empty to use a command instead |
+| `鍵（サービスアカウントの JSON）を標準出力に出すコマンド` (command printing the key) | When the key path was left empty. Examples: `op read 'op://Vault/Drive key/credential'`, `aws secretsmanager get-secret-value --secret-id NAME --query SecretString --output text` (run directly, not through a shell) |
+| `` `…` というコマンドが見つかりません。このまま使いますか? [y/N]`` (command not found; use anyway?) | Shown only when the command cannot be found. Answer **N** if it is a typo |
 
-| Prompt | Answer |
-|---|---|
-| `Drive CLI を使いますか? [y/N]` (use the Drive CLI?) | Asked only for item `1` (set up everything). **N** to skip (setup is complete); **y** to use it |
-| `認証の種類（service_account / oauth）` (authentication type) | See the table below. If unsure, press Enter (`service_account`) |
-| `サービスアカウントの JSON 鍵のパス` (path to the service account JSON key) | When you chose `service_account`. The path of the downloaded key file. It is saved as `<config dir>/gdrive/<profile>.sa.json` (0600) and the email address to share folders with is shown. You are then asked `元の鍵ファイルを削除しますか?` (delete the original key file? default N; it cannot be undone). Empty = use another key store via the next prompt |
-| `資格情報を取り出すコマンド` (command that prints the credentials) | For `oauth`, or when the key path was left empty. A **command that prints the key / token JSON to stdout** (examples below). Do not type a scope (`drive` etc.) here |
-| `` `…` というコマンドが見つかりません。このまま使いますか? [y/N]`` (command not found; use anyway?) | Only shown when the command is not found. If it is a typo, answer **N** and start again |
-| `詳細設定（スコープ・方針）を変更しますか? [y/N]` (change the advanced settings?) | **N**: keep the defaults below. **y**: answer the advanced questions below. Defaults: scopes `drive.readonly` (read) / `drive` (write); all commands enabled (`list,search,meta,read,download,mkdir,upload,update`); no folder limit; upload deny list of secret-like files (`.env*`, `*.pem`, `*.key`, …) and directories (`.git`, `.ssh`, …). With no folder limit, everything the credentials can see is in scope, so setting folders is recommended |
-
-**Which authentication**
-
-| | `service_account` (recommended) | `oauth` |
-|---|---|---|
-| Good for | **Reading** Drive folders and **updating files a person created** | Letting agy **create new files itself**, or acting with the user's own permissions |
-| Preparation | Create a service account and share the folders with its email address | Consent screen and a refresh token are needed |
-| What it can see | Only what is shared with it | The user's whole Drive (narrow it with allowed folders) |
-| Caveats | **Cannot create new files** in a personal Drive (no storage quota) | If the consent screen is in "Testing", the token expires in 7 days; scopes must match the original consent |
-
-**Service account preparation** (do this before the setup):
+**Preparing the service account** (before setup):
 
 1. Create a project in the [Google Cloud console](https://console.cloud.google.com/) (an existing one is fine).
-2. **APIs & Services** → **Library**: enable the **Google Drive API**.
+2. **APIs & Services** → **Library**: enable the **Google Drive API**, **Google Docs API**, **Google Sheets API** and **Google Slides API** (only those you use).
 3. **IAM & Admin** → **Service Accounts** → **Create service account** (no role needed).
-4. Open the new service account → **Keys** → **Add key** → **Create new key** → **JSON**, and download the key file.
-5. In the setup, enter the path of that key file. Share the Drive folders you want to allow with the email address
-   shown (`…@….iam.gserviceaccount.com`): "Viewer" for read-only, "Editor" to allow writes.
+4. Open it → **Keys** → **Add key** → **Create new key** → **JSON**, and download the key file.
+5. Enter the key file path in setup. Share the folders or files you want to use in Drive with the shown address (`…@….iam.gserviceaccount.com`).
 
-> ⚠ **The key file is stored on disk as plaintext JSON.** Any process running as the same OS user can read it
-> (agy is set up not to, but that is not a hard barrier). Anyone holding the key can operate on the folders you
-> shared. Share only the folders you need, and as "Viewer" if no writing is needed. If it leaks, delete the key in
-> the Cloud console. For stronger storage, leave the key path empty and use a command that fetches it from a
-> password manager or similar.
+> ⚠ **The key file is stored on disk as plain JSON.** Any process running as the same OS user can read it
+> (agy is configured not to, but this is not a perfect wall). If the key leaks, anyone can operate what is shared.
+> Share as little as needed, and as "Viewer" if no writing is required. If it leaks, delete the key in the Cloud console.
+> To keep it more securely, leave the key path empty and use a command that fetches it from a password manager.
 
-For OAuth preparation and caveats and for how new files are handled, see
-[tools/gdrive-profile.en.md](tools/gdrive-profile.en.md).
+**Moving from the former Drive CLI (`gdrive_cli.py`)**: run setup again and choose item `7`. It removes the old Drive CLI's allow entries and skill, and carries the SA key of the old profile (`<config dir>/gdrive/…`) over into a google-mcp profile (OAuth profiles cannot be carried over: prepare an SA). The old profile's allowed folders and enabled commands are not carried over (sharing decides the range). The old profile files are not deleted automatically; delete them by hand after the move.
 
-**Examples of the credential command** (for `oauth`, or a key store other than a key file; run directly, not through a shell)
+**Updating a configured Google setup**
 
-```
-cat /home/you/secrets/drive-key.json
-op read 'op://Vault/Drive key/credential'
-aws secretsmanager get-secret-value --secret-id NAME --query SecretString --output text
-```
-
-More stores (pass, GCP Secret Manager, Vault) are in [tools/gdrive-profile.en.md](tools/gdrive-profile.en.md).
-
-Prompts when you answered **y** to "change the advanced settings":
-
-| Prompt | Answer |
-|---|---|
-| `読み取りに使うスコープ` / `書き込みに使うスコープ` (read / write scope) | Only when creating the profile. Defaults: `drive.readonly` / `drive`. Change only for an OAuth token consented with other scopes |
-| `有効にするコマンド（カンマ区切り or all）` (enabled commands) | Subcommands to allow. Default: all. The read ones (`list,search,meta,read,download`) are registered as permanent permissions. The write ones (`mkdir` / `upload` / `update`) never enter the allow list even when enabled; Slack asks for approval (as "upload to this folder" and the like), and once allowed, the same operation on the same folder or file is allowed for the conversation (at most 1 hour). To forbid writing entirely, enter only the read ones |
-| `許可フォルダ（URL か ID、カンマ区切り。`-` で制限なし）` (allowed folders) | Folders that may be touched; a folder URL can be pasted. `-` = no limit. **Strongly recommended** (OAuth sees the user's whole Drive) |
-| `アップロード拒否パターン（k=今のまま / a=追加 / r=置換）` (upload deny patterns) | A deny list that stops secrets from being uploaded by mistake. **k**: keep the current list. **a**: add file-name patterns (e.g. `*.sqlite`) and directory names to the default list. **r**: type the whole list again (the default entries are dropped, so be careful) |
-| `緩める変更を適用しますか? [y/N]` (apply the loosening change?) | Only when you widened permissions (added a command, added a folder or removed the folder limit, removed a deny pattern). Read the diff shown just before: **y** if it is what you meant, **N** otherwise (only that change is cancelled) |
-
-**Updating an already configured Drive CLI**
-
-Choosing item `7` in the project menu for a project whose Drive CLI is already configured opens an update menu.
+Choose item `7` of the project menu in a configured project to open the update menu.
 
 | Item | What it does |
 |---|---|
-| `1` Change the policy | Change enabled commands, allowed folders, and upload denials (the "advanced settings" questions above; it goes straight to them without asking "change?") |
-| `2` Re-enter the credentials | For an expired or leaked key, or a change of type (`service_account` ⇔ `oauth`). Asks again from `認証の種類`; the policy is kept. `スコープを変更しますか?` also lets you change the scopes. A stored service account key that is no longer used is deleted. For a shared profile, a confirmation is shown because other projects are affected. **After a leak or a replacement, also disable the old key on Google's side** (the script cannot do this): for a service account, delete the old key in the Cloud console under **IAM & Admin** → **Service Accounts** → the account → **Keys**. For OAuth, revoke the app's access in [your Google account's third-party access page](https://myaccount.google.com/permissions) |
-| `3` Switch to another profile | `n`: switch to this project's own profile (named after the project ID; created if missing). A number: switch to the same settings and permissions as project "XXXX". The old profile's permissions are removed from this project. If no project uses the old profile any more, you are asked whether to delete it (default N) |
-| `4` Remove this project's Drive settings | Removes this project's Drive CLI permissions. If no project uses the profile any more, you are asked whether to delete it with its credentials (default N) |
+| `1` Refresh registration, allow entries and skill | Rewrites the MCP registration, allow entries and skill to match the current content |
+| `2` Re-enter credentials | For an expired, leaked or replaced key. The stored key file is replaced (deleted when you switch to a command). For a shared profile you are asked to confirm, because other projects are affected. **When a key leaked or was replaced, also disable the old key on Google's side** (the script cannot): Cloud console → **IAM & Admin** → **Service Accounts** → the account → **Keys**, and delete the old key |
+| `3` Switch profile | `n`: switch to this project's dedicated profile (created if missing). A number: switch to the same SA as another project. When the old profile is no longer used by any project you are asked whether to delete it (default N) |
+| `4` Remove Google from this project | Removes the MCP registration, allow entries and skill. When the profile is no longer used by any project you are asked whether to delete it with its key (default N) |
 | `b` Back | |
 
 #### 3-5. Credentials (op and others; optional, skip if unused)
@@ -326,8 +292,7 @@ For usage (slash commands, `resume`, stats, per-channel settings) see [docs/usag
 | [docs/slack-app.en.md](docs/slack-app.en.md) | creating the Slack app (manifest) and the full list of required settings |
 | [docs/usage.en.md](docs/usage.en.md) | using it from Slack (threads, `resume`, permission buttons, slash commands, stats, Mermaid, config drift detection) and per-channel settings |
 | [docs/permissions.en.md](docs/permissions.en.md) | how permissions work and where they are stored; script seals |
-| [tools/README.en.md](tools/README.en.md) | the installer, setup script, hook and Drive CLI in detail |
-| [tools/gdrive-profile.en.md](tools/gdrive-profile.en.md) | the Drive CLI profile format (which authentication to choose, credentials, OAuth notes) |
+| [tools/README.en.md](tools/README.en.md) | the installer, setup script and hook in detail |
 
 Japanese editions: [README.md](README.md), `docs/*.md`, `tools/*.md`.
 

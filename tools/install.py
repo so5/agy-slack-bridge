@@ -13,7 +13,7 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      root で /opt 以下に入れる場合など、別の場所も指定できる。
   --config-dir DIR   設定ディレクトリ(既定: ~/.config/agy-slack-bridge)。
                      config.yaml / env のひな形を作る(既にあれば上書きしない)。
-  --with-gdrive      tools/gdrive_cli.py 用の Google 系パッケージも venv に入れる。
+  --with-gdrive      tools/google_calendar.py・google_mail.py 用の Google 系パッケージも venv に入れる。
   --with-google-mcp  google-mcp(Drive/Docs/Sheets/Slides の MCP サーバー、別リポジトリ)を、専用の venv
                      (既定: ~/.local/share/google-mcp、環境変数 GOOGLE_MCP_HOME で変更)に入れる。
                      この場所と、google-mcp の設定ディレクトリ(~/.config/google-mcp、
@@ -40,7 +40,7 @@ settings.json には、インストール先と設定ディレクトリを agy �
 
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
-    <prefix>/tools/              (setup_agy_project.py, gdrive_cli.py, hooks/ ...)
+    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py, hooks/ ...)
     <prefix>/.venv/
     <prefix>/systemd/agy-slack-bridge.service   (このインストール先を指す unit)
 

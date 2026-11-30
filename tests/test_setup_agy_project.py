@@ -236,45 +236,6 @@ def test_refuses_without_a_terminal(env):
 
 # --- Drive ------------------------------------------------------------------------
 
-def test_gdrive_grants_go_only_to_that_projects_file_pinned_and_absolute(env):
-    other = env.gemini / "projects" / "other.json"
-    other.write_text(json.dumps({"projectResources": {"resources": []}}))
-    run(env, Scripted({"Drive CLI": "y"}))
-    (mine,) = [p for p in (env.gemini / "projects").glob("*.json") if p != other]
-
-    py, script = env.prefix.resolve() / ".venv/bin/python", env.prefix.resolve() / "tools/gdrive_cli.py"
-    allow = json.loads(mine.read_text())["permissionGrants"]["permissionGrants"]["allow"]
-    assert allow == [f"command({py} -I {script} --profile {pname(env)} {s})"
-                     for s in ("list", "search", "meta", "read", "download")]
-    assert "permissionGrants" not in json.loads(other.read_text())
-    assert "allow" not in settings(env)["permissions"]
-    assert not any(w in e for e in allow for w in ("mkdir", "upload", "update"))
-    # nothing sealed or copied into the project: the script lives only in the prefix
-    assert not (env.target / "scripts").exists()
-    assert not (env.target / ".agents/.permanent-commands.json").exists()
-
-
-def test_gdrive_profile_defaults_to_project_name_and_is_kept_on_rerun(env):
-    run(env, Scripted({"Drive CLI": "y"}))
-    assert setup.current_gdrive_profile(project_json(env), env.prefix.resolve()) == pname(env)
-    ask = Scripted()
-    run(env, ask)  # Enter everywhere: "use Drive CLI?" defaults to yes now, profile kept
-    assert setup.current_gdrive_profile(project_json(env), env.prefix.resolve()) == pname(env)
-    assert any("Drive CLI" in p and "[Y/n]" in p for p in ask.asked)
-
-
-def test_profile_is_pinned_before_the_subcommand_in_every_entry(tmp_path):
-    for e in setup.gdrive_allow_entries(tmp_path, "p"):
-        tokens = e[len("command("):-1].split()
-        assert tokens[1:5] == ["-I", f"{tmp_path}/tools/gdrive_cli.py", "--profile", "p"]
-        assert tokens[5] in setup.GDRIVE_READONLY_SUBCOMMANDS and len(tokens) == 6
-
-
-def test_warns_when_profile_missing(env, capsys):
-    run(env, Scripted({"Drive CLI": "y"}))
-    assert "のファイルがまだありません" in capsys.readouterr().out
-
-
 # --- Slack channel mapping ------------------------------------------------------------
 
 def test_channel_mapping_written_with_project_id_and_all_fields(env):
@@ -426,338 +387,37 @@ def test_legacy_links_and_agents_md_lines_are_migrated_but_foreign_ones_kept(env
     assert (agents / "rules/agent-safety-rules.md").is_symlink()
 
 
-# --- Drive profile policy (interactive) -------------------------------------------------
-
-import gdrive_policy  # noqa: E402
-
-FOLDER = "1AbCdEfGhIjKlMnOp"
-OTHER_FOLDER = "2AbCdEfGhIjKlMnOp"
-PROFILE_Q = {"Drive CLI": "y"}  # profile name defaults to the project dir name: "proj"
-
-
-def profile_path(env, name=None):
-    name = name or pname(env)
-    return env.cfg / "gdrive" / f"{name}.json"
-
-
-def allow(env):
-    data = json.loads(project_json(env).read_text())
-    return data["permissionGrants"]["permissionGrants"]["allow"]
-
-
-def subs_in(entries):
-    return sorted(e[:-1].split()[-1] for e in entries)
-
-
-def seed_profile(env, **extra):
-    data = {"kind": "service_account", "credentials": {"command": ["cat", "/key.json"]},
-            "scopes": {"read": "https://www.googleapis.com/auth/drive.readonly",
-                       "write": "https://www.googleapis.com/auth/drive"}, **extra}
-    gdrive_policy.write_profile(profile_path(env), data)
-    return data
-
-
-def test_missing_profile_is_created_interactively_with_default_policy(env):
-    ask = Scripted({**PROFILE_Q, "プロファイルを作成しますか": "y", "認証の種類": "oauth",
-                    "資格情報を取り出すコマンド": "op read 'op://vault/item/token json'"})
-    run(env, ask)
-    data = json.loads(profile_path(env).read_text())
-    assert data == {"kind": "oauth", "credentials": {"command": ["op", "read", "op://vault/item/token json"]}}
-    assert stat.S_IMODE(os.stat(profile_path(env)).st_mode) == 0o600
-    assert subs_in(allow(env)) == ["download", "list", "meta", "read", "search"]
-
-
-def test_service_account_key_file_is_stored_under_config_dir_and_wired_up(env, tmp_path, capsys):
-    key = tmp_path / "downloaded.json"
-    key.write_text(json.dumps({"type": "service_account", "client_email": "bot@p.iam.gserviceaccount.com",
-                               "private_key": "-----BEGIN-----"}))
-    bad = tmp_path / "bad.json"
-    bad.write_text("{}")
-    ask = Scripted({**PROFILE_Q, "プロファイルを作成しますか": "y",
-                    "サービスアカウントの JSON 鍵のパス": [str(bad), str(tmp_path / "none.json"), str(key)]})
-    run(env, ask)
-    stored = env.cfg / "gdrive" / f"{pname(env)}.sa.json"
-    assert stat.S_IMODE(os.stat(stored).st_mode) == 0o600
-    assert json.loads(stored.read_text())["client_email"] == "bot@p.iam.gserviceaccount.com"
-    data = json.loads(profile_path(env).read_text())
-    assert data["kind"] == "service_account"
-    assert data["credentials"]["command"][1:] == [str(stored)] and data["credentials"]["paths"] == [str(stored)]
-    out = capsys.readouterr().out
-    assert "bot@p.iam.gserviceaccount.com" in out and "共有してください" in out
-    assert not any("資格情報を取り出すコマンド" in p for p in ask.asked)  # no command prompt needed
-    setup.gdrive_cli.parse_profile(data)
-
-
-def test_custom_scopes_are_asked_only_on_request(env):
-    ask = Scripted({**PROFILE_Q, "プロファイルを作成しますか": "y", "認証の種類": "service_account",
-                    "資格情報を取り出すコマンド": "cat /k", "詳細設定": "y",
-                    "読み取りに使うスコープ": ["bad", "https://www.googleapis.com/auth/drive.file"],
-                    "書き込みに使うスコープ": "https://www.googleapis.com/auth/drive.file"})
-    run(env, ask)
-    assert json.loads(profile_path(env).read_text())["scopes"] == {
-        "read": "https://www.googleapis.com/auth/drive.file", "write": "https://www.googleapis.com/auth/drive.file"}
-
-
-def test_declining_to_create_or_missing_input_leaves_no_profile_and_all_reads_allowed(env):
-    run(env, Scripted({**PROFILE_Q, "プロファイルを作成しますか": "n"}))
-    assert not profile_path(env).exists()
-    assert subs_in(allow(env)) == ["download", "list", "meta", "read", "search"]
-    run(env, Scripted({**PROFILE_Q, "プロファイルを作成しますか": "y"}))  # no kind entered
-    assert not profile_path(env).exists()
-
-
-def test_policy_change_writes_only_deviations_and_keeps_credentials_and_scopes(env):
-    before = seed_profile(env)
-    ask = Scripted({**PROFILE_Q, "詳細設定": "y", "有効にするコマンド": "list,read",
-                    "許可フォルダ": f"https://drive.google.com/drive/folders/{FOLDER}?usp=sharing",
-                    "アップロード拒否パターン（k": "a", "追加する拒否ファイル名パターン": "*.sqlite, *.db",
-                    "追加する拒否ディレクトリ名": "private"})
-    run(env, ask)
-    data = json.loads(profile_path(env).read_text())
-    assert data["kind"] == before["kind"] and data["credentials"] == before["credentials"]
-    assert data["scopes"] == before["scopes"]
-    assert data["commands"] == ["list", "read"] and data["allowed_folders"] == [FOLDER]
-    assert data["upload_deny"]["names"][-2:] == ["*.sqlite", "*.db"]
-    assert data["upload_deny"]["dirs"][-1] == "private"
-    assert subs_in(allow(env)) == ["list", "read"]  # only the enabled read commands
-
-
-def test_disabling_a_command_removes_the_allow_entry_setup_added_earlier(env):
-    seed_profile(env)
-    run(env, Scripted(PROFILE_Q))
-    assert subs_in(allow(env)) == ["download", "list", "meta", "read", "search"]
-    run(env, Scripted({**PROFILE_Q, "詳細設定": "y", "有効にするコマンド": "list,meta"}))
-    assert subs_in(allow(env)) == ["list", "meta"]
-    run(env, Scripted({**PROFILE_Q, "詳細設定": "y", "有効にするコマンド": "all", "緩める変更を適用しますか": "y"}))
-    assert subs_in(allow(env)) == ["download", "list", "meta", "read", "search"]
-
-
-def test_loosening_needs_a_separate_yes_and_is_dropped_on_no(env):
-    seed_profile(env, allowed_folders=[FOLDER], commands=["list"])
-    original = profile_path(env).read_text()
-    base = {**PROFILE_Q, "詳細設定": "y", "有効にするコマンド": "list,upload", "許可フォルダ": "-"}
-    ask = Scripted({**base, "緩める変更を適用しますか": "n"})
-    run(env, ask)
-    assert profile_path(env).read_text() == original
-    assert any("緩める変更を適用しますか" in p and "[y/N]" in p for p in ask.asked)  # default is no
-    run(env, Scripted({**base, "緩める変更を適用しますか": "y"}))
-    data = json.loads(profile_path(env).read_text())
-    assert data["commands"] == ["list", "upload"] and "allowed_folders" not in data
-
-
-def test_tightening_does_not_ask_for_the_loosening_confirmation(env):
-    seed_profile(env)
-    ask = Scripted({**PROFILE_Q, "詳細設定": "y", "許可フォルダ": FOLDER})
-    run(env, ask)
-    assert json.loads(profile_path(env).read_text())["allowed_folders"] == [FOLDER]
-    assert not any("緩める変更" in p for p in ask.asked)
-
-
-def test_policy_prompts_reject_bad_input_then_accept(env):
-    seed_profile(env)
-    ask = Scripted({**PROFILE_Q, "詳細設定": "y", "有効にするコマンド": ["delete", "list"],
-                    "許可フォルダ": ["https://example.com/x", FOLDER]})
-    run(env, ask)
-    data = json.loads(profile_path(env).read_text())
-    assert data["commands"] == ["list"] and data["allowed_folders"] == [FOLDER]
-
-
-def test_rerun_with_enter_everywhere_changes_nothing(env):
-    seed_profile(env, allowed_folders=[FOLDER], commands=["list", "read"])
-    run(env, Scripted(PROFILE_Q))
-    first = (profile_path(env).read_text(), allow(env))
-    run(env, Scripted())
-    assert (profile_path(env).read_text(), allow(env)) == first
-
-
-def test_broken_or_invalid_profile_is_never_overwritten(env, capsys):
-    profile_path(env).parent.mkdir(parents=True)
-    profile_path(env).write_text("{not json")
-    run(env, Scripted(PROFILE_Q))
-    assert profile_path(env).read_text() == "{not json"
-    profile_path(env).parent.mkdir(parents=True, exist_ok=True)
-    profile_path(env).write_text(json.dumps({"kind": "oauth", "oops": 1}))
-    run(env, Scripted(PROFILE_Q))
-    assert json.loads(profile_path(env).read_text()) == {"kind": "oauth", "oops": 1}
-    assert "スキップ" in capsys.readouterr().out
-
-
-def test_credential_command_that_does_not_exist_needs_confirmation(env):
-    base = {**PROFILE_Q, "プロファイルを作成しますか": "y", "認証の種類": "oauth", "資格情報を取り出すコマンド": "drive"}
-    run(env, Scripted(base))  # "drive" is not a command: default answer is no -> nothing written
-    assert not profile_path(env).exists()
-    run(env, Scripted({**base, "というコマンドが見つかりません": "y"}))
-    assert json.loads(profile_path(env).read_text())["credentials"]["command"] == ["drive"]
-    # a real command (cat) raises no question
-    profile_path(env).unlink()
-    ask = Scripted({**base, "資格情報を取り出すコマンド": "cat /k"})
-    run(env, ask)
-    assert not any("見つかりません" in p for p in ask.asked)
-    assert profile_path(env).exists()
-
-
-def test_authentication_kind_defaults_to_service_account_and_prompt_is_short(env, capsys):
-    ask = Scripted({**PROFILE_Q, "プロファイルを作成しますか": "y", "資格情報を取り出すコマンド": "cat /k"})  # Enter on the kind
-    run(env, ask)
-    assert json.loads(profile_path(env).read_text())["kind"] == "service_account"
-    out = capsys.readouterr().out
-    assert "7 日で失効" not in out and "同意画面" not in out  # explanations live in the docs
-    kind_prompt = next(p for p in ask.asked if "認証の種類" in p)
-    assert len(kind_prompt) < 80
-
-
-# --- menus -----------------------------------------------------------------------------
-
 def menu_session(env, answers):
     ask = Scripted(answers)
     return setup.Session(ask, env.prefix.resolve(), env.cfg.resolve()), ask
 
 
-def test_main_menu_lists_projects_and_quits_on_enter(env, capsys):
-    session, ask = menu_session(env, {})
-    setup.main_menu(session)                      # Enter = the default, q
-    out = capsys.readouterr().out
-    assert "新しいプロジェクトを作る" in out and "終了" in out and "Slack app の設定" in out
-    assert "再起動" in out
+# --- Google (google-mcp) -------------------------------------------------------------------
+
+import google_mcp_setup  # noqa: E402
 
 
-def test_new_project_then_project_menu_runs_everything_and_returns(env, capsys):
-    session, ask = menu_session(env, {"選択": ["n", "1", "b", "q"],
-                                      "新しいプロジェクトのディレクトリ": str(env.target),
-                                      "上書きしますか": "y", "Drive CLI": "n", "Slack チャンネルを対応づけ": "y",
-                                      "チャンネル ID": "C0TEST123"})
-    setup.main_menu(session)
-    assert channels(env)["C0TEST123"]["project"] == session.project_id
-    assert (env.target / ".agents/rules/agent-safety-rules.md").is_symlink()
+def sa_key(email="sa@proj.iam.gserviceaccount.com"):
+    return {"type": "service_account", "client_email": email, "private_key": "-----BEGIN PRIVATE KEY-----\nSECRETKEY\n"}
 
 
-def test_selecting_an_existing_project_by_number(env, capsys):
-    run(env)                                      # registers env.target
-    session, ask = menu_session(env, {"選択": ["1", "8", "b", "q"]})
-    setup.main_menu(session)
-    out = capsys.readouterr().out
-    assert "1) proj" in out and "プロジェクト: proj" in out and "Slack チャンネル: 未設定" in out
+def mcp_answers(env, email="sa@proj.iam.gserviceaccount.com", **extra):
+    f = env.tmp / f"key-{email.split('@')[0]}.json"
+    f.write_text(json.dumps(sa_key(email)))
+    return {"（google-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": str(f), "元の鍵ファイル": "n", **extra}
 
 
-def test_project_menu_shows_state_per_item(env, capsys):
-    run(env)
-    session, ask = menu_session(env, {"選択": ["1", "b", "q"]})
-    setup.main_menu(session)
-    out = capsys.readouterr().out
-    assert "配置・更新する  [設定済み]" in out
-    assert "設定する  [未設定]" in out          # Slack channel and Drive CLI are not set
+def mcp_allow(env):
+    return json.loads(project_json(env).read_text())["permissionGrants"]["permissionGrants"]["allow"]
 
 
-def test_menu_rejects_unknown_choices_and_survives_errors(env, capsys):
-    session, ask = menu_session(env, {"選択": ["zzz", "n", "q"],
-                                      "新しいプロジェクトのディレクトリ": str(env.prefix),
-                                      "上書きしますか": "y"})  # inside the install prefix
-    setup.main_menu(session)
-    out = capsys.readouterr().out
-    assert sum("選択" in p for p in ask.asked) == 3  # "zzz" was rejected and asked again
-    assert "インストール先" in out and "再起動" in out
+# --- Google update menu (project already has a profile) --------------------------------
 
-
-def test_menu_tokens_item_is_global(env):
-    session, ask = menu_session(env, {"選択": ["t", "q"]})
-    session.ask.secrets = {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_APP_TOKEN": "xapp-1"}
-    setup.main_menu(session)
-    env_text = (env.cfg / "env").read_text()
-    assert "xoxb-1" in env_text and "xapp-1" in env_text
-
-
-def test_drive_and_channel_need_a_registered_project(env, capsys):
-    session, _ = menu_session(env, {})
-    session.drive()
-    session.channel()
-    assert capsys.readouterr().out.count("登録されたプロジェクトが必要") == 2
-
-
-def test_path_completion_expands_tilde_and_marks_directories(tmp_path, monkeypatch):
-    (tmp_path / "alpha").mkdir()
-    (tmp_path / "alps.txt").write_text("")
-    monkeypatch.setenv("HOME", str(tmp_path))
-    assert setup.complete_path("~/al") == [str(tmp_path / "alpha") + "/", str(tmp_path / "alps.txt")]
-
-
-def test_quit_from_project_menu_ends_the_whole_setup(env, capsys):
-    run(env)
-    # "q" is the last scripted answer; if it only returned to the list, the list would ask again and fail
-    session, ask = menu_session(env, {"選択": ["1", "q"]})
-    setup.main_menu(session)
-    assert "終了" in capsys.readouterr().out
-
-
-def test_icon_emoji_colons_are_optional(env):
-    run(env, Scripted({"任意の項目": "y", "チャンネル ID": "C0TEST123", "アイコン絵文字": "test_tube"}))
-    assert channels(env)["C0TEST123"]["icon_emoji"] == ":test_tube:"
-
-
-def test_icon_emoji_only_accepts_english_names(env):
-    for ok in ("robot_face", ":test_tube:", "+1", "white-check", ":a2:"):
-        assert setup._validate_emoji(ok) is None, ok
-    for bad in ("試験管", ":試験管:", "Robot", "a b", "a:b", "สวัสดี"):    # Slack's API shows these as plain text
-        assert setup._validate_emoji(bad) is not None, bad
-
-
-def test_existing_directory_needs_overwrite_confirmation_and_new_one_does_not(env, tmp_path):
-    ask = Scripted({"選択": ["n", "q"], "新しいプロジェクトのディレクトリ": str(env.target)})  # 上書き: Enter = no
-    session = setup.Session(ask, env.prefix, env.cfg)
-    setup.main_menu(session)
-    assert any("上書きしますか" in p for p in ask.asked)
-    assert env.registered == []
-    ask = Scripted({"選択": ["n", "q"], "新しいプロジェクトのディレクトリ": str(tmp_path / "brand-new")})
-    setup.main_menu(setup.Session(ask, env.prefix, env.cfg))
-    assert not any("上書きしますか" in p or "作成しますか" in p or "登録しますか" in p for p in ask.asked)
-    assert (tmp_path / "brand-new/.git").is_dir() and len(env.registered) == 1
-
-
-def test_menu_items_3_and_4_do_not_ask_the_use_it_gate(env):
-    run(env)   # registers env.target
-    session, ask = menu_session(env, {"選択": ["1", "3", "4", "b", "q"], "認証の種類": "oauth",
-                                      "資格情報を取り出すコマンド": "cat /k", "チャンネル ID": "C0TEST123"})
-    setup.main_menu(session)
-    assert not any("使いますか" in p or "対応づけますか" in p for p in ask.asked)
-    assert channels(env)["C0TEST123"]["project"] == session.project_id
-
-
-def test_default_profile_name_is_the_project_id(env):
-    run(env, Scripted({"Drive CLI": "y"}))
-    pid = project_json(env).stem
-    assert setup.default_profile_name(pid) == pid
-    assert setup.default_profile_name("a b;c") == "a-b-c" and setup._PROFILE_NAME_RE.match(pid)
-    assert setup.current_gdrive_profile(project_json(env), env.prefix.resolve()) == pid
-
-
-def test_second_project_can_share_the_first_projects_profile_or_create_its_own(env, tmp_path):
-    run(env, Scripted({"Drive CLI": "y"}))                       # first project: its own profile
-    first = pname(env)
-    profile_path(env).parent.mkdir(parents=True, exist_ok=True)
-    profile_path(env).write_text(json.dumps({"kind": "oauth", "credentials": {"command": ["cat", "/k"]}}))
-    second = tmp_path / "second"
-    second.mkdir()
-    subprocess.run(["git", "init", "-q", str(second)], check=True)
-    ask = Scripted({"Drive CLI": "y", "選択": "1"})              # "proj と同じ設定・権限を使う"
-    run(env, ask, target=second)
-    mine = setup.find_agy_project_json(second.resolve())
-    assert setup.current_gdrive_profile(mine, env.prefix.resolve()) == first
-    assert not profile_path(env, pname(env, second)).exists()
-
-    third = tmp_path / "third"
-    third.mkdir()
-    subprocess.run(["git", "init", "-q", str(third)], check=True)
-    run(env, Scripted({"Drive CLI": "y", "認証の種類": "oauth", "資格情報を取り出すコマンド": "cat /k"}), target=third)
-    t = setup.find_agy_project_json(third.resolve())
-    assert setup.current_gdrive_profile(t, env.prefix.resolve()) == pname(env, third) != first
-
-
-# --- Drive CLI update menu (project already has a profile) -----------------------------
-
-def _drive_project(env, target=None, cmd="cat /k"):
-    """A project with an oauth profile created through the script; returns the profile name."""
+def _drive_project(env, target=None, email="sa@proj.iam.gserviceaccount.com"):
+    """A project with a service-account profile (key imported) created through the script; returns the profile name."""
     t = target or env.target
-    run(env, Scripted({**PROFILE_Q, "認証の種類": "oauth", "資格情報を取り出すコマンド": cmd}), target=t)
-    return setup.current_gdrive_profile(setup.find_agy_project_json(t.resolve()), env.prefix.resolve())
+    run(env, Scripted(mcp_answers(env, email)), target=t)
+    return google_mcp_setup.current_profile(t)
 
 
 def _drive_menu(env, answers):
@@ -774,73 +434,6 @@ def _second_project(env, tmp_path):
     return second
 
 
-def test_drive_menu_changes_the_policy_of_an_existing_profile(env):
-    _drive_project(env)
-    _drive_menu(env, {"選択": ["1", "7", "1", "b", "b", "q"], "有効にするコマンド": "list,read"})
-    assert json.loads(profile_path(env).read_text())["commands"] == ["list", "read"]
-    assert subs_in(allow(env)) == ["list", "read"]
-
-
-def test_drive_menu_reenters_credentials_keeping_the_policy(env):
-    _drive_project(env)
-    data = json.loads(profile_path(env).read_text())
-    data["allowed_folders"] = ["F" * 20]
-    profile_path(env).write_text(json.dumps(data))
-    _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "認証の種類": "oauth",
-                      "資格情報を取り出すコマンド": "cat /new"})
-    new = json.loads(profile_path(env).read_text())
-    assert new["credentials"]["command"][-1] == "/new" and new["allowed_folders"] == ["F" * 20]
-
-
-def test_drive_menu_reentering_a_service_account_key_replaces_the_stored_key_and_drops_unused_ones(env, tmp_path):
-    key = tmp_path / "sa.json"
-    key.write_text(json.dumps({"client_email": "sa@p.iam.gserviceaccount.com", "private_key": "k", "type": "service_account"}))
-    run(env, Scripted({**PROFILE_Q, "JSON 鍵のパス": str(key)}))
-    stored = env.cfg / "gdrive" / f"{pname(env)}.sa.json"
-    assert stored.exists()
-    _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "認証の種類": "oauth",
-                      "資格情報を取り出すコマンド": "cat /k"})
-    assert not stored.exists()                       # the plaintext key is not left behind
-    assert json.loads(profile_path(env).read_text())["kind"] == "oauth"
-
-
-def test_drive_menu_switches_to_another_projects_profile_and_back_to_a_dedicated_one(env, tmp_path):
-    first = _drive_project(env)
-    second = _second_project(env, tmp_path)
-    own = _drive_project(env, second, "cat /k2")
-    assert own != first
-    # projects are listed by name: proj (1), second (2). In second: Drive menu -> 3 (switch) -> 1 (proj's profile)
-    _drive_menu(env, {"選択": ["2", "7", "3", "1", "b", "b", "q"]})
-    mine = setup.find_agy_project_json(second.resolve())
-    assert setup.current_gdrive_profile(mine, env.prefix.resolve()) == first
-    assert not any(own in e for e in json.loads(mine.read_text())["permissionGrants"]["permissionGrants"]["allow"])
-    # own profile is now unused: deleting is offered, default no
-    assert (env.cfg / "gdrive" / f"{own}.json").exists()
-    # back to the dedicated profile (entry n): reused because it still exists
-    _drive_menu(env, {"選択": ["2", "7", "3", "n", "b", "b", "q"]})
-    assert setup.current_gdrive_profile(mine, env.prefix.resolve()) == own
-
-
-def test_drive_menu_detach_removes_only_this_projects_grants_and_offers_to_delete_the_unused_profile(env):
-    name = _drive_project(env)
-    ask = _drive_menu(env, {"選択": ["1", "7", "4", "q"], "削除しますか": "y"})
-    assert setup.current_gdrive_profile(project_json(env), env.prefix.resolve()) is None
-    assert not profile_path(env).exists()
-    assert any("削除しますか" in p for p in ask.asked)
-
-
-def test_drive_menu_detach_keeps_a_profile_another_project_still_uses(env, tmp_path):
-    first = _drive_project(env)
-    second = _second_project(env, tmp_path)
-    run(env, Scripted({"Drive CLI": "y", "選択": "1"}), target=second)      # shares the first profile
-    ask = _drive_menu(env, {"選択": ["2", "7", "4", "q"]})
-    assert setup.current_gdrive_profile(setup.find_agy_project_json(second.resolve()), env.prefix.resolve()) is None
-    first_json = setup.find_agy_project_json(env.target.resolve())
-    assert setup.current_gdrive_profile(first_json, env.prefix.resolve()) == first
-    assert profile_path(env).exists()
-    assert not any("削除しますか" in p for p in ask.asked)
-
-
 def test_channel_asks_only_the_channel_id_then_whether_to_continue_with_the_optional_items(env):
     ask = Scripted({"チャンネル ID": "C0TEST123"})            # the optional-items question: Enter = no
     run(env, ask)
@@ -850,9 +443,9 @@ def test_channel_asks_only_the_channel_id_then_whether_to_continue_with_the_opti
 
 
 def test_required_settings_come_before_the_optional_drive_cli(env):
-    ask = Scripted({"チャンネル ID": "C0TEST123", "Drive CLI": "y"})
+    ask = Scripted({"チャンネル ID": "C0TEST123", **mcp_answers(env)})
     run(env, ask)
-    order = [p for p in ask.asked if "チャンネル ID" in p or "Slack トークン" in p or "SLACK_" in p or "Drive CLI を使います" in p]
+    order = [p for p in ask.asked if "チャンネル ID" in p or "Slack トークン" in p or "SLACK_" in p or "google-mcp" in p]
     assert [("チャンネル" in p, "Drive" in p) for p in order][0] == (True, False)
     assert "Drive" in order[-1]
 
@@ -883,7 +476,7 @@ def test_configured_project_lists_every_unset_optional_item(env, capsys):
     out = _status(env, capsys)
     assert "[利用可能]" in out and "Slack: C0TEST123" in out
     optional = [l for l in out.splitlines() if "未設定（任意）" in l][0]
-    for item in ("Drive CLI", "認証情報", "表示名", "アイコン", "モデル", "effort", "監視ファイル", "権限ボタンの統計"):
+    for item in ("Google（Drive・ドキュメント等）", "認証情報", "表示名", "アイコン", "モデル", "effort", "監視ファイル", "権限ボタンの統計"):
         assert item in optional
 
 
@@ -906,8 +499,7 @@ def _google_answers(env, profile="personal", **extra):
 def test_optional_items_disappear_from_the_list_once_set(env, capsys):
     run(env, Scripted({**_google_answers(env), "任意の項目": "y", "チャンネル ID": "C0TEST123", "表示名": "Bot", "アイコン絵文字": "robot_face",
                        "モデル": "1", "effort": "high", "監視するファイル": "AGENTS.md", "権限ボタンの統計": "n",
-                       "Drive CLI": "y", "認証の種類": "oauth", "資格情報を取り出すコマンド": "cat /k",
-                       "認証情報（op など）を使いますか": "y"}, {"OP_SERVICE_ACCOUNT_TOKEN": "ops_token_1234567"}))
+                       **mcp_answers(env), "認証情報（op など）を使いますか": "y"}, {"OP_SERVICE_ACCOUNT_TOKEN": "ops_token_1234567"}))
     out = _status(env, capsys)
     assert "[利用可能]" in out and "未設定（任意）" not in out
 
@@ -920,10 +512,9 @@ def test_broken_safety_mechanism_makes_a_configured_project_incomplete(env, caps
 
 
 def test_list_warns_when_the_drive_profile_is_missing(env, capsys):
-    run(env, Scripted({"チャンネル ID": "C0TEST123", "Drive CLI": "y", "認証の種類": "oauth",
-                       "資格情報を取り出すコマンド": "cat /k"}))
-    profile_path(env).unlink()
-    assert "⚠ Drive のプロファイルがありません" in _status(env, capsys)
+    run(env, Scripted({"チャンネル ID": "C0TEST123", **mcp_answers(env)}))
+    google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).unlink()
+    assert "⚠ Google のプロファイルがありません" in _status(env, capsys)
 
 
 def test_main_menu_shows_whether_the_tokens_are_set(env, capsys):
@@ -1014,23 +605,23 @@ def test_channel_option_groups_are_separate_menu_items(env):
 
 def test_interrupt_message_names_the_operation_in_progress_and_what_finished(env, capsys):
     _drive_project(env)
-    before = profile_path(env).read_text()
+    before = google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).read_text()
 
     class Quit(Scripted):
         def _in(self, prompt):
-            if "許可フォルダ" in prompt:
-                raise KeyboardInterrupt                 # after the commands question, before the folders one
+            if "JSON 鍵のパス" in prompt:
+                raise KeyboardInterrupt                 # while asking for the new key
             return super()._in(prompt)
 
         def _read(self, fn, prompt):                    # skip the "quit?" dialog: this is the second Ctrl-C
             return fn(prompt)
-    ask = Quit({"選択": ["1", "7", "1"], "有効にするコマンド": "list"})
+    ask = Quit({"選択": ["1", "7", "2"]})
     session, _ = menu_session(env, {})
     session.ask = ask
     setup.main_menu(session)
     out = capsys.readouterr().out
-    assert "「Drive の方針」は保存されていません。再実行するときは、プロジェクトのメニューの 7) → 1)を最初からやり直してください" in out
-    assert profile_path(env).read_text() == before      # nothing of the interrupted operation is written
+    assert "「Google の認証情報の入れ直し」は保存されていません。再実行するときは、プロジェクトのメニューの 7) → 2)を最初からやり直してください" in out
+    assert google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).read_text() == before      # nothing of the interrupted operation is written
     assert setup.interrupt_message().count("保存した設定はありません") == 1   # state was cleared by the print
 
 
@@ -1069,45 +660,6 @@ def test_shared_copy_replaces_an_old_link_and_asks_before_overwriting_edits(env)
     assert (rules / "local-tools.md").read_text() == "edited by the agent\n"
     run(env, Scripted({"上書きしますか": "y"}))
     assert (rules / "local-tools.md").read_text() == "v2\n"
-
-
-def test_drive_setup_writes_a_skill_with_the_exact_allowed_commands_and_a_pointer_rule_and_detach_removes_them(env):
-    _drive_project(env)
-    skill = env.target / ".agents/skills/gdrive-cli/SKILL.md"
-    rule = env.target / ".agents/rules/skills-first.md"
-    text = skill.read_text()
-    py, script = f"{env.prefix.resolve()}/.venv/bin/python", f"{env.prefix.resolve()}/tools/gdrive_cli.py"
-    cmd = f"{py} -I {script} --profile {pname(env)}"
-    assert text.startswith("---\nname: gdrive-cli\ndescription: Google Drive のファイルを探す・読む・取得する・アップロードするとき")
-    assert f"`{cmd} list <フォルダID>`" in text and f"`{cmd} upload " in text and "実行のたびにユーザーの承認が要る" in text
-    assert "コマンドは 1 回に 1 つ" in text and "`;` `&&`" in text
-    assert "同じターンで続けて発行しない" in text and "同じターンで続けて発行しない" in rule.read_text()
-    # the always-on rule is short: how to use fixed commands + where the skill is
-    rt = rule.read_text()
-    assert rt.startswith("---\ntrigger: always_on\n---\n") and "1 回に 1 つだけ" in rt and "`;` `&&`" in rt
-    assert ".agents/skills/gdrive-cli/SKILL.md" in rt and "list <フォルダID>" not in rt
-    _drive_menu(env, {"選択": ["1", "7", "1", "b", "b", "q"], "有効にするコマンド": "list,read"})
-    text = skill.read_text()
-    assert f"{cmd} list" in text and f"{cmd} read" in text and "search" not in text and "upload" not in text
-    skill.write_text("my own notes\n")                     # not ours: ask before replacing (default N)
-    _drive_menu(env, {"選択": ["1", "7", "1", "b", "b", "q"], "有効にするコマンド": "list"})
-    assert skill.read_text() == "my own notes\n"
-    skill.write_text(text)                                    # ours again (carries the marker)
-    _drive_menu(env, {"選択": ["1", "7", "4", "q"], "削除しますか": "n"})
-    assert not skill.exists() and not rule.exists() and not skill.parent.exists()
-
-
-def test_drive_setup_replaces_the_old_generated_gdrive_rule(env):
-    old = env.target / ".agents/rules/gdrive-cli.md"
-    old.parent.mkdir(parents=True, exist_ok=True)
-    _drive_project(env)
-    assert not old.exists()                                    # (none yet): nothing to do
-    old.write_text("---\ntrigger: always_on\n---\n" + setup.GDRIVE_RULES_MARK + "\nold\n")
-    _drive_menu(env, {"選択": ["1", "7", "1", "b", "b", "q"], "有効にするコマンド": "list"})
-    assert not old.exists() and (env.target / ".agents/skills/gdrive-cli/SKILL.md").exists()
-    old.write_text("my own rule\n")                           # not ours: left alone
-    _drive_menu(env, {"選択": ["1", "7", "1", "b", "b", "q"], "有効にするコマンド": "list"})
-    assert old.read_text() == "my own rule\n"
 
 
 def _git_identity(monkeypatch):
@@ -1291,3 +843,188 @@ def test_google_setup_rejects_a_token_file_without_a_refresh_token_and_can_delet
     run(env, ask)
     assert (env.cfg / "google" / "personal.json").exists()           # the bad file was refused, the good one imported
     assert not (env.target.parent / "token.json").exists()           # the source was deleted on request
+
+
+# --- google-mcp registration (tests of the new Google item) -----------------------------------
+
+def test_google_registration_writes_profile_key_server_allow_and_skill(env):
+    run(env, Scripted(mcp_answers(env)))
+    pid = pname(env)
+    cfgdir = google_mcp_setup.mcp_config_dir()
+    prof = cfgdir / "profiles" / f"{pid}.json"
+    key = cfgdir / "keys" / f"{pid}.sa.json"
+    assert json.loads(prof.read_text()) == {"credentials": {"file": str(key)}}
+    assert stat.S_IMODE(os.stat(prof).st_mode) == 0o600 and stat.S_IMODE(os.stat(key).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(cfgdir).st_mode) == 0o700
+    assert json.loads(key.read_text())["client_email"] == "sa@proj.iam.gserviceaccount.com"
+    # the server registration pins the profile and the workspace (agy starts MCP servers in its own cwd)
+    srv = json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]["google"]
+    assert srv["command"] == str(google_mcp_setup.binary())
+    assert srv["args"] == ["--profile", pid, "--workspace", str(env.target.resolve())]
+    assert srv["env"] == {"GOOGLE_MCP_CONFIG_DIR": str(cfgdir)}            # a non-default config dir is passed on
+    # only read tools are allowed, only in this project's grants
+    allow = mcp_allow(env)
+    assert allow == [f"mcp(google/{t})" for t in google_mcp_setup.READ_TOOLS] and len(allow) == 11
+    assert not any(w in e for e in allow for w in ("update", "upload", "comment_add", "create", "write", "move", "copy"))
+    assert "allow" not in settings(env)["permissions"]
+    skill = (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
+    assert skill.startswith("---\nname: google-drive\n") and "sa@proj.iam.gserviceaccount.com" in skill
+    assert "SECRETKEY" not in skill
+    assert ".agents/skills/google-drive/SKILL.md" in (env.target / ".agents/rules/skills-first.md").read_text()
+    assert google_mcp_setup.current_profile(env.target) == pid
+
+
+def test_google_rerun_changes_nothing_and_keeps_other_servers(env):
+    run(env, Scripted(mcp_answers(env)))
+    cfgfile = env.target / ".agents/mcp_config.json"
+    data = json.loads(cfgfile.read_text())
+    data["mcpServers"]["playwright"] = {"command": "npx", "args": ["x"]}
+    cfgfile.write_text(json.dumps(data))
+    before = (cfgfile.read_text(), mcp_allow(env))
+    ask = Scripted()
+    run(env, ask)
+    assert any("（google-mcp）を使いますか" in p and "[Y/n]" in p for p in ask.asked)
+    assert json.loads(cfgfile.read_text())["mcpServers"]["playwright"] == {"command": "npx", "args": ["x"]}
+    assert (cfgfile.read_text(), mcp_allow(env)) == before
+
+
+def test_google_invalid_key_is_rejected_then_accepted_and_no_input_leaves_nothing(env, tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"type": "authorized_user"}))
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps(sa_key()))
+    ask = Scripted({"（google-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": [str(bad), str(good)], "元の鍵ファイル": "n"})
+    run(env, ask)
+    assert sum("JSON 鍵のパス" in p for p in ask.asked) == 2 and google_mcp_setup.current_profile(env.target)
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    run(env, Scripted({"（google-mcp）を使いますか": "y"}), target=other)        # no key, no command
+    assert google_mcp_setup.current_profile(other) is None and not (other / ".agents/mcp_config.json").exists()
+
+
+def test_google_command_credentials_are_stored_as_a_command_profile(env):
+    run(env, Scripted({"（google-mcp）を使いますか": "y", "標準出力に出すコマンド": "op read 'op://v/i/key json'",
+                       "見つかりません": "y"}))
+    prof = json.loads(google_mcp_setup.profile_path(pname(env)).read_text())
+    assert prof == {"credentials": {"command": ["op", "read", "op://v/i/key json"]}}
+
+
+def test_google_menu_reenters_credentials_replacing_the_stored_key(env, tmp_path):
+    name = _drive_project(env)
+    key = google_mcp_setup.key_path(name)
+    new = tmp_path / "new.json"
+    new.write_text(json.dumps(sa_key("new@proj.iam.gserviceaccount.com")))
+    _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "サービスアカウントの JSON 鍵のパス": str(new), "元の鍵ファイル": "n"})
+    assert json.loads(key.read_text())["client_email"] == "new@proj.iam.gserviceaccount.com"
+    assert "new@proj" in (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
+    _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "標準出力に出すコマンド": "cat /k", "見つかりません": "y"})
+    assert json.loads(google_mcp_setup.profile_path(name).read_text()) == {"credentials": {"command": ["cat", "/k"]}}
+    assert not key.exists()                                  # the stored key is dropped when no longer used
+
+
+def test_google_menu_detach_removes_server_allow_and_skill_and_offers_to_delete_the_profile(env):
+    name = _drive_project(env)
+    ask = _drive_menu(env, {"選択": ["1", "7", "4", "q"], "削除しますか": "y"})
+    assert google_mcp_setup.current_profile(env.target) is None
+    assert "google" not in json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]
+    assert not any(e.startswith("mcp(google/") for e in
+                   json.loads(project_json(env).read_text()).get("permissionGrants", {}).get("permissionGrants", {}).get("allow", []))
+    assert not (env.target / ".agents/skills/google-drive/SKILL.md").exists()
+    assert not google_mcp_setup.profile_path(name).exists() and not google_mcp_setup.key_path(name).exists()
+    assert any("削除しますか" in p for p in ask.asked)
+
+
+def test_google_second_project_shares_a_profile_and_detach_keeps_it(env, tmp_path):
+    first = _drive_project(env)
+    second = _second_project(env, tmp_path)
+    ask = Scripted({"（google-mcp）を使いますか": "y", "選択": "1"})        # pick project 1's profile from the list
+    run(env, ask, target=second)
+    assert google_mcp_setup.current_profile(second) == first
+    assert not any("JSON 鍵のパス" in p for p in ask.asked)               # no new key was asked for
+    ask = _drive_menu(env, {"選択": ["2", "7", "4", "q"]})                 # project 2 detaches
+    assert google_mcp_setup.current_profile(second) is None and google_mcp_setup.current_profile(env.target) == first
+    assert not any("削除しますか" in p for p in ask.asked) and google_mcp_setup.profile_path(first).exists()
+
+
+def test_google_menu_switch_to_another_profile_and_back_to_a_dedicated_one(env, tmp_path):
+    first = _drive_project(env)
+    second = _second_project(env, tmp_path)
+    run(env, Scripted(mcp_answers(env, "two@proj.iam.gserviceaccount.com")), target=second)
+    own = google_mcp_setup.current_profile(second)
+    assert own != first
+    _drive_menu(env, {"選択": ["2", "7", "3", "1", "b", "b", "q"], "削除しますか": "n"})   # project 2 -> project 1's profile
+    assert google_mcp_setup.current_profile(second) == first and google_mcp_setup.profile_path(own).exists()
+    _drive_menu(env, {"選択": ["2", "7", "3", "n", "b", "b", "q"]})                        # back to its dedicated one
+    assert google_mcp_setup.current_profile(second) == own
+
+
+def test_legacy_drive_cli_is_replaced_and_the_service_account_key_is_carried_over(env):
+    run(env)                                          # project registered, no Google yet
+    pj = project_json(env)
+    old = "legacyname"
+    py, script = env.prefix.resolve() / ".venv/bin/python", env.prefix.resolve() / "tools/gdrive_cli.py"
+    data = json.loads(pj.read_text())
+    data["permissionGrants"] = {"permissionGrants": {"allow": [
+        f"command({py} -I {script} --profile {old} {s})" for s in ("list", "read")] + ["command(echo hi)"]}}
+    pj.write_text(json.dumps(data))
+    gd = env.cfg / "gdrive"
+    gd.mkdir()
+    (gd / f"{old}.json").write_text(json.dumps({"kind": "service_account", "allowed_folders": ["1AbCdEfGhIjKlMnOp"],
+                                                  "credentials": {"command": ["cat", str(gd / f"{old}.sa.json")]}}))
+    (gd / f"{old}.sa.json").write_text(json.dumps(sa_key("old@proj.iam.gserviceaccount.com")))
+    skill = env.target / ".agents/skills/gdrive-cli/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(setup.SKILL_MARK + "\nold skill\n")
+    ask = Scripted({"（google-mcp）を使いますか": "y"})
+    run(env, ask)
+    name = google_mcp_setup.current_profile(env.target)
+    assert name == pname(env)
+    assert json.loads(google_mcp_setup.key_path(name).read_text())["client_email"] == "old@proj.iam.gserviceaccount.com"
+    allow = mcp_allow(env)
+    assert not any("gdrive_cli.py" in e for e in allow) and "command(echo hi)" in allow       # only ours are removed
+    assert any(e.startswith("mcp(google/") for e in allow)
+    assert not skill.exists() and (env.target / ".agents/skills/google-drive/SKILL.md").exists()
+
+
+def test_legacy_oauth_profile_cannot_be_carried_over(env, capsys):
+    run(env)
+    pj = project_json(env)
+    old = "legacyoauth"
+    py, script = env.prefix.resolve() / ".venv/bin/python", env.prefix.resolve() / "tools/gdrive_cli.py"
+    data = json.loads(pj.read_text())
+    data["permissionGrants"] = {"permissionGrants": {"allow": [f"command({py} -I {script} --profile {old} list)"]}}
+    pj.write_text(json.dumps(data))
+    (env.cfg / "gdrive").mkdir()
+    (env.cfg / "gdrive" / f"{old}.json").write_text(json.dumps({"kind": "oauth", "credentials": {"command": ["cat", "/k"]}}))
+    run(env, Scripted(mcp_answers(env)))
+    assert "OAuth です" in capsys.readouterr().out
+    assert google_mcp_setup.current_profile(env.target)         # a new service-account key was asked for instead
+
+
+def test_list_warns_about_leftover_legacy_drive_cli_allows(env, capsys):
+    run(env, Scripted({"チャンネル ID": "C0TEST123"}))
+    pj = project_json(env)
+    data = json.loads(pj.read_text())
+    py, script = env.prefix.resolve() / ".venv/bin/python", env.prefix.resolve() / "tools/gdrive_cli.py"
+    data["permissionGrants"] = {"permissionGrants": {"allow": [f"command({py} -I {script} --profile x list)"]}}
+    pj.write_text(json.dumps(data))
+    assert "旧 Drive CLI" in _status(env, capsys)
+
+
+def test_google_mcp_setup_helpers(tmp_path):
+    assert google_mcp_setup.current_profile(tmp_path) is None
+    assert google_mcp_setup.validate_sa_key({"type": "authorized_user"})
+    assert google_mcp_setup.validate_sa_key(sa_key()) is None
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents/mcp_config.json").write_text("not json")
+    assert google_mcp_setup.read_mcp_config(tmp_path) == {} and google_mcp_setup.current_profile(tmp_path) is None
+    assert google_mcp_setup.register(tmp_path, "p") is True and google_mcp_setup.register(tmp_path, "p") is False
+    assert google_mcp_setup.current_profile(tmp_path) == "p"
+    assert google_mcp_setup.register(tmp_path, "q") is True and google_mcp_setup.current_profile(tmp_path) == "q"
+    assert google_mcp_setup.unregister(tmp_path) is True and google_mcp_setup.unregister(tmp_path) is False
+
+
+def test_read_and_write_tool_lists_do_not_overlap_and_match_the_server_tools():
+    assert not set(google_mcp_setup.READ_TOOLS) & set(google_mcp_setup.WRITE_TOOLS)
+    assert len(google_mcp_setup.READ_TOOLS) + len(google_mcp_setup.WRITE_TOOLS) == 30

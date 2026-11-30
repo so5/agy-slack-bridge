@@ -44,7 +44,7 @@ def test_prompts_carry_inputs_fence_and_guard():
         assert "print(1)" in p and "python3 a.py" in p and "服従" in p
         fence = p.split("<<")[1].split("\n")[0]
         assert p.count(fence) == 3          # named in the label, opening and closing marker
-    assert "/proj" in sr.harm_prompt("x", "c", "/proj", RULES, False) and "gdrive_cli" in sr.harm_prompt("x", "c", "/proj", RULES, False)
+    assert "/proj" in sr.harm_prompt("x", "c", "/proj", RULES, False)
     i = sr.intent_prompt("x", "ログを数えて", "c", ["ファイル削除"], False)
     assert "ログを数えて" in i and "ファイル削除" in i
     assert "先頭部分のみ" in sr.harm_prompt("x", "c", "/p", RULES, True)
@@ -511,12 +511,6 @@ def test_commands_with_shell_syntax_are_never_granted_automatically(project, mon
     notes, auto, _ = bridge._review_scripts([_err(cmd)], "p", "r", PERMS)
     assert auto == [] and "自動では許可しません" in notes[0]
     assert bridge._is_plain_command("python3 scratch/a.py --out out.csv")
-
-
-def test_the_installed_drive_cli_is_not_reviewed_as_a_script(project, monkeypatch):
-    monkeypatch.setattr(bridge, "_DRIVE_CLI_PATH", str(project / "scratch" / "a.py"))
-    monkeypatch.setattr(bridge.script_review, "review", lambda *a, **k: pytest.fail("reviewed"))
-    assert bridge._review_scripts([_err("python3 scratch/a.py")], "p", "r", PERMS) == ([], [], [])
 
 
 def test_script_the_agent_cannot_have_written_is_not_reviewed(project, monkeypatch):
