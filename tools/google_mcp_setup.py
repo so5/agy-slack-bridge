@@ -1,4 +1,4 @@
-"""google-mcp(Drive / Docs / Sheets / Slides の MCP サーバー。別リポジトリ so5/google-mcp)を、
+"""google-mcp(Drive / Docs / Sheets / Slides の MCP サーバー。別リポジトリ so5/google-sa-mcp)を、
 agy プロジェクトに登録するための部品。setup_agy_project.py が使う。
 
 - プロジェクトの `.agents/mcp_config.json` に、サーバー(名前 SERVER_NAME)を 1 つ登録する。

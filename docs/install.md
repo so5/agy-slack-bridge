@@ -25,7 +25,7 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--prefix DIR` | インストール先（既定 `~/.local/share/agy-slack-bridge`） |
 | `--config-dir DIR` | 設定ディレクトリ（既定 `~/.config/agy-slack-bridge`） |
 | `--with-gdrive` | Google カレンダー・メールの CLI 用の Google 系パッケージ（PDF 添付用の `pypdf` を含む）も入れる |
-| `--with-google-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-mcp`）に入れる。`--google-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-mcp.git`。private なので git の認証が要る）を指定する。このインストール先と、google-mcp の設定ディレクトリ（既定 `~/.config/google-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
+| `--with-google-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-mcp`）に入れる。`--google-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-sa-mcp.git`）を指定する。このインストール先と、google-mcp の設定ディレクトリ（既定 `~/.config/google-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
 | `--no-setup` | 最後の「続けてセットアップするか」の確認を出さない |
 | `--no-settings` | agy の `settings.json` と `hooks.json` を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |

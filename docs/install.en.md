@@ -26,7 +26,7 @@ permission model relies on must live where the agent cannot write (see
 | `--prefix DIR` | install location (default `~/.local/share/agy-slack-bridge`) |
 | `--config-dir DIR` | config directory (default `~/.config/agy-slack-bridge`) |
 | `--with-gdrive` | also install the Google client libraries for the Google Calendar/Mail CLIs (including `pypdf` for PDF attachments) |
-| `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-mcp.git`, private, so git authentication is needed). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
+| `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-sa-mcp.git`). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
 | `--no-setup` | skip the final "run the project setup now?" prompt |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |

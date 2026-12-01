@@ -20,7 +20,7 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      GOOGLE_MCP_CONFIG_DIR で変更)も、エージェントに読み書きさせない deny の対象になる
                      (この指定が無くても、deny は足す)。
   --google-mcp-src SRC  google-mcp の入手元(pip に渡す。ローカルのディレクトリか git の URL)。
-                     既定: git+https://github.com/so5/google-mcp.git(private のとき、git の認証が要る)。
+                     既定: git+https://github.com/so5/google-sa-mcp.git。
   --no-venv          venv の作成とパッケージのインストールを行わない。
   --no-config        設定ディレクトリを作らない。
   --config-only      インストール先には触れず、設定ディレクトリと settings.json だけ
@@ -160,7 +160,7 @@ def install_venv(prefix: Path, with_gdrive: bool) -> None:
     print("  [OK] パッケージ" + (" (gdrive 含む)" if with_gdrive else ""))
 
 
-GOOGLE_MCP_SRC_DEFAULT = "git+https://github.com/so5/google-mcp.git"
+GOOGLE_MCP_SRC_DEFAULT = "git+https://github.com/so5/google-sa-mcp.git"
 
 
 def install_google_mcp(mcp_home: Path, src: str, run=subprocess.run) -> None:

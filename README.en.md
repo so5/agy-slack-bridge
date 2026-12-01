@@ -12,6 +12,17 @@ can talk to your agy agents from Slack.
 - Switching models, checking quota and running agy's slash commands also work from Slack.
 - Images, PDFs, CSVs etc. that agy generates are uploaded to the thread; Mermaid diagrams become images.
 
+## Related project: google-sa-mcp
+
+[google-sa-mcp](https://github.com/so5/google-sa-mcp) is an MCP server that lets an AI agent work with Google Drive. It lives in its own repository and can be used on its own (with any agent that speaks stdio MCP).
+
+- It runs on a **service account key alone**. What the agent can see is decided by Drive sharing: only the folders and files shared with the service account's email address are visible, Viewer means read-only, Editor means it can edit too. Unlike a user OAuth token, it never reaches the user's whole Drive.
+- 30 tools for Drive, Docs, Sheets and Slides (11 read, 19 write), including search across shared drives.
+- Nothing irreversible is implemented: no deletion, no permission changes, no sending mail.
+- In this bridge a write tool runs once, and only when you press the permission button in Slack. Item 7 of `setup_agy_project.py` sets up the per-project registration and the key location.
+
+See the [google-sa-mcp overview](https://github.com/so5/google-sa-mcp/blob/master/docs/overview.en.md).
+
 ## How it looks
 
 ![Driving agy from Slack](docs/images/overview.en.svg)
@@ -166,7 +177,7 @@ The tokens are saved to `~/.config/agy-slack-bridge/env` (0600). Ones already se
 
 #### 3-4. Google Drive, Docs, Sheets and Slides (google-mcp; optional, skip if unused)
 
-Drive, Docs, Sheets and Slides are used through **google-mcp** ([so5/google-mcp](https://github.com/so5/google-mcp)), an MCP server in its own repository that works only with service accounts. It replaces the former `gdrive_cli.py`, which has been removed.
+Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-sa-mcp](https://github.com/so5/google-sa-mcp), command name `google-mcp`), an MCP server in its own repository that works only with service accounts. It replaces the former `gdrive_cli.py`, which has been removed.
 
 - **The range of access is decided by Google Drive sharing.** Only what you share with the service account (SA) is visible: Viewer means read only, Commenter means comments too, Editor means editing too. The bridge has no allowed-folder or command narrowing (to separate ranges, use one SA per project).
 - Deleting, changing sharing permissions and sending mail are not possible. An SA has no storage quota, so **it cannot create or copy files in My Drive** (only inside shared drives). A human creates an empty file and shares it with the SA as Editor, and the agent updates it.

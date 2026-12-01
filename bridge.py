@@ -446,6 +446,102 @@ def markdown_to_mrkdwn(text: str) -> str:
     return text
 
 
+# Slack "markdown" blocks render GFM as it is (tables, links, bold, lists) and are copy-pasteable;
+# the total of all markdown blocks in one post is capped at 12,000 chars.
+MARKDOWN_BLOCK_POST_MAX_CHARS = 11500
+
+
+def _gfm_units(text: str) -> list[tuple[str, list[str]]]:
+    """Cut GFM into ("fence"|"table"|"line", lines) units that must not be split apart."""
+    lines = text.split("\n")
+    units: list[tuple[str, list[str]]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("```"):
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith("```"):
+                j += 1
+            units.append(("fence", lines[i:j + 1]))
+            i = j + 1
+        elif (_TABLE_ROW_RE.match(lines[i]) and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1])):
+            j = i + 2
+            while j < len(lines) and _TABLE_ROW_RE.match(lines[j]):
+                j += 1
+            units.append(("table", lines[i:j]))
+            i = j
+        else:
+            units.append(("line", [lines[i]]))
+            i += 1
+    return units
+
+
+def _has_gfm_table(text: str) -> bool:
+    return any(kind == "table" for kind, _ in _gfm_units(text or ""))
+
+
+def _split_gfm(text: str, limit: int = MARKDOWN_BLOCK_POST_MAX_CHARS) -> list[str]:
+    """Split GFM into pieces of at most `limit` chars (one Slack post each), never inside a table
+    or a code fence unless that one alone is too long (then at row/line boundaries, the table's
+    header repeated and the fence re-opened)."""
+    pieces: list[str] = []
+    for kind, ulines in _gfm_units(text):
+        body = "\n".join(ulines)
+        if len(body) <= limit:
+            pieces.append(body)
+        elif kind == "table":
+            head, rows = ulines[:2], ulines[2:]
+            cur = list(head)
+            for r in rows:
+                if len("\n".join(cur + [r])) > limit and len(cur) > 2:
+                    pieces.append("\n".join(cur))
+                    cur = list(head)
+                cur.append(r)
+            pieces.append("\n".join(cur))
+        elif kind == "fence":
+            cur = [ulines[0]]
+            for r in ulines[1:-1] if ulines[-1].lstrip().startswith("```") else ulines[1:]:
+                if len("\n".join(cur + [r, "```"])) > limit and len(cur) > 1:
+                    pieces.append("\n".join(cur + ["```"]))
+                    cur = [ulines[0]]
+                cur.append(r)
+            pieces.append("\n".join(cur + ["```"]))
+        else:
+            pieces.extend(body[k:k + limit] for k in range(0, len(body), limit))
+    groups: list[str] = []
+    cur_s = ""
+    for pc in pieces:
+        if cur_s and len(cur_s) + 1 + len(pc) > limit:
+            groups.append(cur_s)
+            cur_s = pc
+        else:
+            cur_s = cur_s + "\n" + pc if cur_s else pc
+    groups.append(cur_s)
+    return [g for g in groups if g.strip()]
+
+
+def _markdown_last_blocks(group: str, extra: str) -> list[dict]:
+    """The last post of a markdown-block reply: the text, then the bridge's own notices (mrkdwn sections)."""
+    return [{"type": "markdown", "text": group}] + (_text_to_section_blocks(extra) if extra else [])
+
+
+def _reply_posts(outgoing_text: str, blocks: "list[dict] | None", md_groups: "list[str] | None",
+                 md_extra: str) -> list[tuple[str, "list[dict] | None"]]:
+    """(fallback text, blocks) per Slack post. Without md_groups: one post as before. With them:
+    one post per group (markdown blocks), the notices and any buttons on the last one. The `text`
+    of each post is the mrkdwn version, for notifications and for clients that ignore blocks."""
+    if not md_groups:
+        return [(outgoing_text, blocks)]
+    posts: list[tuple[str, "list[dict] | None"]] = []
+    for gi, g in enumerate(md_groups):
+        if gi < len(md_groups) - 1:
+            posts.append((markdown_to_mrkdwn(g), [{"type": "markdown", "text": g}]))
+        else:
+            text = outgoing_text if len(md_groups) == 1 else \
+                markdown_to_mrkdwn(g) + (f"\n\n{md_extra}" if md_extra else "")
+            posts.append((text, blocks or _markdown_last_blocks(g, md_extra)))
+    return posts
+
+
 def _persona_kwargs(channel_cfg: dict) -> dict:
     """Per-channel display name/icon override for chat.postMessage, so the
     same bot token can look like a different persona in each channel (e.g.
@@ -2138,7 +2234,8 @@ def _review_scripts(permission_errors: list[dict], project_id: str, user_request
 
 def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: str,
                         summary_entries: "list[str] | tuple" = (),
-                        refused_entries: "set[str] | frozenset" = frozenset()) -> list[dict]:
+                        refused_entries: "set[str] | frozenset" = frozenset(),
+                        base_blocks: "list[dict] | None" = None) -> list[dict]:
     """Reply blocks for a turn that hit at least one grantable denial: the
     text as usual, plus one pair of grant/retry buttons per distinct
     denied entry, and - only when 2 or more distinct entries showed up in
@@ -2149,8 +2246,9 @@ def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: s
     permissions.allow entry (see _grantable_entry) stay text-only. An entry in
     `summary_entries` also gets a "show summary" button (the script review's stage 3). An entry in
     `refused_entries` (the person refused it earlier in this conversation) gets only an
-    "allow after all" button, and is left out of the grant-all pair."""
-    blocks = _text_to_section_blocks(outgoing_text)
+    "allow after all" button, and is left out of the grant-all pair. `base_blocks`, when given,
+    replaces the section blocks made from `outgoing_text` (a reply shown as markdown blocks)."""
+    blocks = list(base_blocks) if base_blocks is not None else _text_to_section_blocks(outgoing_text)
     entries: list[dict] = []
     seen: set[str] = set()
     for err in tool_errors:
@@ -2522,6 +2620,9 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
     # already explains why the response was empty.
     parts: list[str] = []
     response_text = markdown_to_mrkdwn(raw_response)
+    # A reply with a table is shown as Slack markdown blocks (a real table, copy-pasteable);
+    # everything else keeps the mrkdwn sections. The mrkdwn text stays as the fallback `text`.
+    gfm_reply = _normalize_fences(raw_response) if raw_response and _has_gfm_table(_normalize_fences(raw_response)) else None
     if response_text:
         parts.append(response_text)
     if failure_text:
@@ -2809,38 +2910,55 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         store.log_permission(channel_id, conversation_id,
                               "throttled" if buttons_throttled else "requested", asked)
 
+    secrets = cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent))
+    md_groups = None
+    md_extra = ""
+    if gfm_reply is not None:
+        md_groups = _split_gfm(cred_profiles.mask(gfm_reply, secrets))
+        md_extra = cred_profiles.mask("\n\n".join(parts[1:]), secrets) if response_text else outgoing_text
+        if not md_groups:
+            md_groups = None
+
     blocks = None
     button_errors = ([] if buttons_throttled else list(permission_errors)) + refused_offer
     if button_errors:
         retry_id = uuid.uuid4().hex[:12]
         store.put_retry(retry_id, channel_id, thread_key, project_id, conversation_id,
                          remember_text if remember_text is not None else text)
-        blocks = _build_reply_blocks(
-            outgoing_text, button_errors, retry_id, summary_entries,
-            refused_entries={(_grantable_entry(e) or {}).get("entry") for e in refused_offer})
+        refused = {(_grantable_entry(e) or {}).get("entry") for e in refused_offer}
+        if md_groups:
+            blocks = _build_reply_blocks(
+                outgoing_text, button_errors, retry_id, summary_entries, refused_entries=refused,
+                base_blocks=_markdown_last_blocks(md_groups[-1], md_extra))
+        else:
+            blocks = _build_reply_blocks(
+                outgoing_text, button_errors, retry_id, summary_entries, refused_entries=refused)
 
-    log.info("posting to slack text=%r", outgoing_text)
-    try:
-        client.chat_postMessage(
-            channel=channel_id, thread_ts=thread_key,
-            text=outgoing_text, blocks=blocks, **persona_kwargs,
-        )
-    except Exception:
-        # Confirmed by testing: a malformed block (e.g. a confirm dialog
-        # that used to embed an arbitrarily long command and blew past
-        # Slack's 300-char limit) makes this call fail outright and the
-        # *entire* reply silently never reaches Slack - no buttons, no
-        # text, nothing. A plain-text-only retry is worth far more than
-        # losing real progress to a formatting bug - kept as a backstop
-        # even now that the confirm dialogs are fixed-length by design.
-        log.exception("failed to post reply with blocks, retrying as plain text")
+    posts = _reply_posts(outgoing_text, blocks, md_groups, md_extra)
+
+    for post_text, post_blocks in posts:
+        log.info("posting to slack text=%r", post_text)
         try:
             client.chat_postMessage(
                 channel=channel_id, thread_ts=thread_key,
-                text=outgoing_text, **persona_kwargs,
+                text=post_text, blocks=post_blocks, **persona_kwargs,
             )
         except Exception:
-            log.exception("plain-text fallback post also failed")
+            # Confirmed by testing: a malformed block (e.g. a confirm dialog
+            # that used to embed an arbitrarily long command and blew past
+            # Slack's 300-char limit) makes this call fail outright and the
+            # *entire* reply silently never reaches Slack - no buttons, no
+            # text, nothing. A plain-text-only retry is worth far more than
+            # losing real progress to a formatting bug - kept as a backstop
+            # even now that the confirm dialogs are fixed-length by design.
+            log.exception("failed to post reply with blocks, retrying as plain text")
+            try:
+                client.chat_postMessage(
+                    channel=channel_id, thread_ts=thread_key,
+                    text=post_text, **persona_kwargs,
+                )
+            except Exception:
+                log.exception("plain-text fallback post also failed")
 
     # agy often reports a generated artifact (a chart, a report PDF, ...)
     # as a file:// link, which nothing in Slack can actually open - upload

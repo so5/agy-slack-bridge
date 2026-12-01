@@ -88,6 +88,10 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   converted to Slack's own `mrkdwn` dialect before posting, since Slack
   doesn't render standard Markdown as-is (e.g. it has no table syntax, and
   uses `*bold*`/`_italic_` instead of `**bold**`/`*italic*`).
+  The exception is a **reply that contains a table**: the whole body is posted as Slack markdown
+  blocks, so the table is a real table, links and bold work, and it can be copy-pasted (the
+  notification text is the usual converted one). Markdown blocks are capped at 12,000 characters
+  per post, so a long reply is split over several posts, never in the middle of a table.
 - While `agy` is working, the thread shows Slack's native "is thinking..."
   status indicator (`assistant.threads.setStatus`) instead of going quiet —
   useful since a real task can run for many minutes. No extra Slack scope
