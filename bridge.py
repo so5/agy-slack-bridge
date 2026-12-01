@@ -1883,6 +1883,24 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
             if "auto-denied" not in proc.stderr and idx != last_idx:
                 continue
             info = step.get("tool_info") or {}
+            # An MCP call headless agy auto-denied: the same silent form (DONE, no output),
+            # with the stderr naming the "mcp" permission. The server/tool are in the
+            # parameters, so report it like the loud form (message carries mcp(server/tool),
+            # which _grantable_entry reads) and the grant button appears.
+            if (step.get("tool_name") == "call_mcp_tool" and step.get("state") == "DONE"
+                    and "output" not in info and 'required the "mcp" permission' in proc.stderr):
+                p = info.get("parameters") or {}
+                server, tool = p.get("ServerName"), p.get("ToolName")
+                if server and tool and f"mcp({server}/{tool})" not in already_allowed:
+                    tool_errors.append({
+                        "tool_name": "call_mcp_tool",
+                        "parameters": p,
+                        "message": f'permission check failed for mcp "{server}/{tool}": '
+                                   f"user denied permission for mcp({server}/{tool})\n"
+                                   "(inferred: agy auto-denied the MCP call in headless mode)",
+                    })
+                    tool_steps.discard(idx)
+                continue
             cmd = (info.get("parameters") or {}).get("CommandLine")
             if not (step.get("tool_name") == "run_command" and step.get("state") == "DONE"
                     and "output" not in info and cmd):

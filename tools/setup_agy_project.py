@@ -1133,6 +1133,7 @@ def legacy_credentials(config_dir: Path, legacy: str, profile: str) -> "dict | N
         out = {"command": [str(x) for x in cred["command"]]}
         if cred.get("paths"):
             out["paths"] = [str(x) for x in cred["paths"]]
+        print("  [引継] 旧プロファイルの鍵の取得コマンドを引き継ぎました（鍵のファイルは作りません）")
         return out
     return None
 
@@ -1656,7 +1657,10 @@ class Session:
         existing = [p for p in google_mcp_setup.list_profiles() if p != new]
         if not existing:
             return new
-        options = [("n", f"新しいプロファイルを作る（{new}）")]
+        label = f"新しいプロファイルを作る（{new}）"
+        if legacy:
+            label += "（旧 Drive CLI の設定があれば引き継ぐ）"
+        options = [("n", label)]
         names = {}
         for i, name in enumerate(existing, 1):
             users = profile_users(name, self.project_id)

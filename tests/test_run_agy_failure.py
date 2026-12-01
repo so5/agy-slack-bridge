@@ -129,3 +129,33 @@ def test_denial_without_a_later_success_or_for_another_command_is_kept(monkeypat
     out = "\n".join([_step(1, "python3 a.py", "DONE", output="hi"),
                      _step(2, "python3 a.py", "ERROR", err="denied"), _result()])   # success came first
     assert len(_run(monkeypatch, out, "", 0)["_tool_errors"]) == 1
+
+
+def _mcp_stream(output=None):
+    import json
+    info = {"name": "call_mcp_tool", "parameters": {
+        "Arguments": {"name": "x"}, "ServerName": "google", "ToolName": "docs_create"}}
+    done = {"event": "step_update", "step_update": {
+        "step_index": 7, "state": "DONE", "step_type": "tool", "tool_name": "call_mcp_tool",
+        "tool_info": dict(info, **({"output": output} if output else {}))}}
+    res = {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "c",
+                                          "denied_actions": [{"action": "mcp"}]}}
+    return "\n".join(json.dumps(e) for e in (done, res))
+
+
+MCP_STDERR = ('jetski: no output produced - a tool required the "mcp" permission that headless '
+              'mode cannot prompt for, so it was auto-denied.')
+
+
+def test_silent_mcp_denial_becomes_a_grantable_tool_error(monkeypatch):
+    r = _run(monkeypatch, _mcp_stream(), MCP_STDERR, 0)
+    errs = r["_tool_errors"]
+    assert len(errs) == 1 and errs[0]["tool_name"] == "call_mcp_tool"
+    assert bridge._is_permission_error(errs[0])
+    assert bridge._grantable_entry(errs[0])["entry"] == "mcp(google/docs_create)"
+    assert r["_tool_steps"] == 0
+
+
+def test_mcp_call_with_output_or_without_stderr_is_not_a_denial(monkeypatch):
+    assert _run(monkeypatch, _mcp_stream("ok"), MCP_STDERR, 0)["_tool_errors"] == []
+    assert _run(monkeypatch, _mcp_stream(), "", 0)["_tool_errors"] == []
