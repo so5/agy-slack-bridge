@@ -208,6 +208,26 @@ def create_config(prefix: Path, config_dir: Path) -> None:
         print(f"  [作成] {dest}")
 
 
+def check_bwrap(run=subprocess.run, which=shutil.which) -> bool:
+    """ブリッジは agy を必ず bwrap の中で動かす。使えるかを確かめて、使えなければ警告する。"""
+    bwrap = which("bwrap")
+    if not bwrap:
+        problem = "bwrap が見つかりません（bubblewrap パッケージを入れてください）"
+    else:
+        try:
+            run([bwrap, "--version"], check=True, capture_output=True, timeout=30)
+            run([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "true"],
+                check=True, capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = getattr(exc, "stderr", None)
+            problem = "bwrap を起動できません: " + (detail.decode(errors="replace").strip() if detail else str(exc))
+        else:
+            print(f"  [OK] bwrap（{bwrap}）")
+            return True
+    print(f"  [警告] {problem}。このままでは、ブリッジは agy を実行しません。")
+    return False
+
+
 def apply_settings(prefix: Path, config_dir: Path) -> None:
     agy_settings.update_settings(agy_settings.machine_wide_deny_rules(prefix, config_dir, Path.home()))
     agy_settings.remove_global_hook()
@@ -273,6 +293,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         if not args.no_venv:
             install_venv(prefix, args.with_gdrive)
         write_systemd_unit(prefix, config_dir)
+        print("=== 隔離（bwrap） ===")
+        check_bwrap()
         if args.with_google_mcp:
             print("=== google-mcp ===")
             install_google_mcp(agy_settings.google_mcp_dirs()[0], args.google_mcp_src, runner)

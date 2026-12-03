@@ -42,6 +42,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 import cred_profiles  # noqa: E402
+import sandbox  # noqa: E402
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -448,12 +449,30 @@ def _warn_removed_keys(cfg: dict, channel_map: dict) -> None:
                 log.warning("config.yaml channels.%s: %r is no longer supported and is ignored", channel_id, key)
 
 
+PERMISSION_MODES = ("ask", "relaxed")
+
+
+def _channel_problem(entry: dict) -> Optional[str]:
+    mode = entry.get("permission_mode", "ask")
+    if mode not in PERMISSION_MODES:
+        return f"permission_mode は {' か '.join(PERMISSION_MODES)} です: {mode!r}"
+    return sandbox.config_problem(entry.get("sandbox"))
+
+
+def _is_relaxed(channel_cfg: Optional[dict]) -> bool:
+    return (channel_cfg or {}).get("permission_mode") == "relaxed"
+
+
 def load_channel_map() -> dict:
     with CONFIG_PATH.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
     apply_permission_throttle(cfg.get("permission_throttle"))
     channel_map = cfg.get("channels") or {}
     _warn_removed_keys(cfg, channel_map)
+    for channel_id, entry in channel_map.items():
+        problem = _channel_problem(entry or {})
+        if problem:
+            raise SystemExit(f"channels.{channel_id}: {problem} ({CONFIG_PATH})")
     if not channel_map:
         raise SystemExit(f"No channels configured in {CONFIG_PATH}")
     for channel_id, entry in channel_map.items():
@@ -950,6 +969,12 @@ ATTACHMENT_OVERFLOW_HINT = (
 )
 
 
+def _stays_inside(path: Path, root: Path) -> bool:
+    """Whether `path` (which may not exist yet) resolves to somewhere under `root`."""
+    real, base = Path(os.path.realpath(path)), Path(os.path.realpath(root))
+    return base in real.parents
+
+
 def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tuple[Optional[str], Optional[str]]:
     """Downloads a message's Slack attachments into this project's
     `inbox/<thread>/` directory so agy can read them as ordinary workspace
@@ -965,6 +990,10 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tu
     if not root:
         return None, "添付ファイルの保存先となるプロジェクトが見つからず、添付は取得できなかった。"
     dest_dir = root / INBOX_DIR_NAME / thread_key
+    # The agent can write the project, and this code runs outside its sandbox: a symlink it left
+    # at inbox/ (or at a file name) must not redirect the download somewhere it cannot write.
+    if not _stays_inside(dest_dir, root):
+        return None, f":warning: `{INBOX_DIR_NAME}/` がプロジェクトの外を指しているため、添付は取り込めませんでした。"
     token = os.environ["SLACK_BOT_TOKEN"]
     saved, failed = [], []
     overflow = len(files) > INBOX_MAX_FILES
@@ -986,7 +1015,11 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tu
                 failed.append(name)
                 continue
             dest_dir.mkdir(parents=True, exist_ok=True)
-            (dest_dir / name).write_bytes(data)
+            if not _stays_inside(dest_dir, root):
+                raise OSError("inbox points outside the project")
+            fd = os.open(dest_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
             saved.append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
         except Exception:
             log.exception("failed to download Slack attachment %s", name)
@@ -1098,9 +1131,20 @@ def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
     return tail[-max_chars:]
 
 
+def _sandboxed(cmd: list, root: Optional[Path], sandbox_cfg: Optional[dict]) -> list:
+    """agy's command wrapped in bwrap (tools/sandbox.py). Raises sandbox.SandboxError: agy is
+    never run without it."""
+    return sandbox.wrap(cmd, root, sandbox_cfg, prefix=Path(__file__).resolve().parent,
+                        config_dir=CONFIG_PATH.resolve().parent, state_db=STATE_PATH.resolve())
+
+
+SANDBOX_FAILED_PREFIX = "隔離(bwrap)を用意できないため agy を実行しません"
+
+
 def run_agy(text: str, project_id: str, conversation_id: Optional[str],
             model: Optional[str] = None, effort: Optional[str] = None,
-            permissions: Optional["ProjectPermissionsFile"] = None) -> dict:
+            permissions: Optional["ProjectPermissionsFile"] = None,
+            channel_cfg: Optional[dict] = None) -> dict:
     # --output-format json only gives denied_actions as a bare
     # {"action": "command", "display_name": "RunCommand"} - not what was
     # actually denied. stream-json emits a step_update per tool call, so a
@@ -1112,8 +1156,10 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
         "--project", project_id,
         "--output-format", "stream-json",
         "--print-timeout", "0",
-        "--mode", "accept-edits",
     ]
+    # relaxed: agy asks nothing. The boundary is the sandbox below, which both modes run in.
+    relaxed = _is_relaxed(channel_cfg)
+    cmd += ["--dangerously-skip-permissions"] if relaxed else ["--mode", "accept-edits"]
     if conversation_id:
         cmd += ["--conversation", conversation_id]
     if model:
@@ -1125,8 +1171,11 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
     # bridge's own (the install dir under systemd), so relative paths and
     # `scratch/` would act on the install dir instead of the project.
     root = _project_root(project_id)
-    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             cwd=str(root) if root is not None and root.is_dir() else None)
+    if root is not None and not root.is_dir():
+        root = None
+    boxed = _sandboxed(cmd, root, (channel_cfg or {}).get("sandbox"))
+    child = subprocess.Popen(boxed, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             cwd=str(root) if root is not None else None)
     try:
         out, err = child.communicate(timeout=AGY_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
@@ -1234,7 +1283,7 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
     # alone says nothing about this run).
     ended_in_error = proc.returncode != 0 and bool(result.get("denied_actions"))
     last_idx = max(last_tool_step) if last_tool_step else None
-    if "auto-denied" in proc.stderr or ended_in_error:
+    if not relaxed and ("auto-denied" in proc.stderr or ended_in_error):
         for idx, step in last_tool_step.items():
             if "auto-denied" not in proc.stderr and idx != last_idx:
                 continue
@@ -1474,6 +1523,8 @@ def _agy_failure_text(err: str, model: Optional[str] = None,
     """Slack text for a failed agy invocation. A model-quota 429 is common
     enough to deserve its own explanation instead
     of the generic "check the logs"."""
+    if SANDBOX_FAILED_PREFIX in err:
+        return f":no_entry: {err}"
     if "timed out after" in err:
         minutes = AGY_TIMEOUT_SEC // 60
         return (f":x: agy が {minutes} 分で打ち切られました。途中で止まっていた処理（認証待ちなど）が無いか確認してください。"
@@ -1501,7 +1552,8 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
                     remember_text: Optional[str] = None,
                     auto_retries_left: int = GREY_QUESTION_AUTO_RETRIES,
                     progress_retries_left: int = GREY_QUESTION_PROGRESS_RETRIES,
-                    model: Optional[str] = None, effort: Optional[str] = None) -> None:
+                    model: Optional[str] = None, effort: Optional[str] = None,
+                    channel_cfg: Optional[dict] = None) -> None:
     """Runs one agy turn and posts the reply, attaching permission-grant
     buttons if a run_command call got denied. Shared by the normal message
     handler and by the grant_once/grant_permanent retry flow.
@@ -1515,8 +1567,13 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         result = _run_with_status(
             client, channel_id, thread_key, status_text, persona_kwargs,
             run_agy, text, project_id, conversation_id,
-            model=model, effort=effort, permissions=permissions,
+            model=model, effort=effort, permissions=permissions, channel_cfg=channel_cfg,
         )
+    except sandbox.SandboxError as exc:
+        log.error("sandbox unavailable: %s", exc)
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
+                                text=_agy_failure_text(f"{SANDBOX_FAILED_PREFIX}: {exc}"), **persona_kwargs)
+        return
     except Exception as exc:
         log.exception("agy invocation failed")
         client.chat_postMessage(
@@ -1557,9 +1614,12 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
     # behind is plain prose, not something markdown_to_mrkdwn needs to
     # touch, and the images themselves are uploaded below, after the text
     # post, same as any other generated-file upload.
-    raw_response, mermaid_images = _extract_and_render_mermaid(
-        result.get("response"), AGY_BRAIN_DIR / conversation_id / "scratch" / "mermaid"
-    )
+    mermaid_dir = AGY_BRAIN_DIR / conversation_id / "scratch" / "mermaid"
+    if _stays_inside(mermaid_dir, AGY_BRAIN_DIR):
+        raw_response, mermaid_images = _extract_and_render_mermaid(result.get("response"), mermaid_dir)
+    else:
+        log.warning("not rendering mermaid: %s points outside the brain dir", mermaid_dir)
+        raw_response, mermaid_images = result.get("response") or "", []
     # Built up as separate parts and joined at the end, so "(empty
     # response)" only ever shows up when there's truly nothing else to
     # say - not as noise sitting above a warning/error section that
@@ -1575,7 +1635,8 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         parts.append(failure_text)
 
     tool_errors = result.get("_tool_errors") or []
-    if not tool_errors:
+    relaxed = _is_relaxed(channel_cfg)   # no buttons, no grants: whatever failed is just reported
+    if not tool_errors and not relaxed:
         # A turn with no fresh tool denials is our signal that whatever
         # this conversation needed permissions for is done (for now) -
         # release any temp grants it's been holding since an earlier
@@ -1608,10 +1669,10 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
             out.append(e)
         return out
 
-    permission_candidates = _dedupe([e for e in tool_errors if _is_permission_error(e)])
+    permission_candidates = [] if relaxed else _dedupe([e for e in tool_errors if _is_permission_error(e)])
     blocked_errors = _dedupe([e for e in tool_errors if _is_deny_rule_error(e)])
     other_errors = _dedupe([e for e in tool_errors
-                             if not _is_permission_error(e) and not _is_deny_rule_error(e)])
+                             if (relaxed or not _is_permission_error(e)) and not _is_deny_rule_error(e)])
 
     # Split off denials that only *look* like an ordinary permission gap -
     # a button offering to "grant and retry" would be actively misleading
@@ -1728,7 +1789,7 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
                 remember_text=remember_text if remember_text is not None else text,
                 auto_retries_left=auto_retries_left if made_progress else auto_retries_left - 1,
                 progress_retries_left=progress_retries_left - 1 if made_progress else progress_retries_left,
-                model=model, effort=effort,
+                model=model, effort=effort, channel_cfg=channel_cfg,
             )
             return
 
@@ -1966,7 +2027,7 @@ def build_app() -> App:
             _run_and_reply(
                 client, store, permissions, channel_id, thread_key, project_id,
                 conversation_id, text, _persona_kwargs(channel_cfg),
-                model=model, effort=effort,
+                model=model, effort=effort, channel_cfg=channel_cfg,
             )
 
     def _grant_and_retry(body: dict, client, permanent: bool) -> None:
@@ -2000,6 +2061,13 @@ def build_app() -> App:
 
         channel_cfg = channel_map.get(ctx["channel_id"], {})
         persona = _persona_kwargs(channel_cfg)
+        if _is_relaxed(channel_cfg):    # a button left from before the channel was relaxed grants nothing
+            if message_ts:
+                client.chat_update(channel=origin_channel_id, ts=message_ts, blocks=[],
+                                   text=":information_source: このチャンネルは `permission_mode: relaxed` のため、"
+                                        "許可ボタンは使いません。もう一度メッセージを送ってください。")
+            store.delete_retry(retry_id)
+            return
         label = "恒久的に許可" if permanent else "今回だけ許可"
         conversation_id = ctx["conversation_id"]
         _reset_denial_throttle(conversation_id)
@@ -2044,7 +2112,7 @@ def build_app() -> App:
                 ctx["project_id"], conversation_id, retry_prompt, persona,
                 status_text="許可して再実行しています...",
                 remember_text=ctx["prompt_text"],
-                model=model, effort=effort,
+                model=model, effort=effort, channel_cfg=channel_cfg,
             )
         finally:
             store.delete_retry(retry_id)
