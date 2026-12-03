@@ -328,9 +328,10 @@ but these make the easy mistakes (and easy probing) fail loudly:
   `permission_throttle:` (`button_limit`, `window_seconds`) in `config.yaml`. Granting
   something yourself in that conversation resets the count.
 - **A shared rules file in each project** (`.agents/rules/agent-safety-rules.md`, linked
-  by `tools/setup_agy_project.py`) telling the agent not to investigate the
-  bridge/agy internals, to just report a cancelled/denied tool instead of
-  working around it, and not to delete or disable the rules file itself.
+  by `tools/setup_agy_project.py`) covering what the sandbox cannot, in the form "get permission
+  before doing X" (looking into the bridge/agy internals, doing a refused operation another way,
+  running commands the task does not need, starting other agents, changing the rules, ...). A
+  headless run ends with its reply, so permission is asked in a reply and given in the next one.
 - **Silent denials**: agy sometimes ends a denied `run_command` step as DONE
   with no error and no output (its stderr says "auto-denied"). The bridge
   recovers the command from the step itself and offers the normal grant

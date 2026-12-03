@@ -11,7 +11,7 @@ there** (reasons below).
 | `setup_agy_project.py` | Configures an agy project (interactive, idempotent). Run it from the install location |
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
-| `agent-safety-rules.md` | Behavioral rules for agents (do not inspect the bridge internals, do not work around a denial, etc.) |
+| `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
 | `sandbox.py` | Builds the bubblewrap command agy runs in (used by `bridge.py`). See "Isolation (bwrap) and permission_mode" in docs/usage.en.md |
 | `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
 | `cred_run.py` | A prefix that runs a command with a credential profile's environment variables (`<config dir>/credentials/NAME.json`) and masks their values as `***` in its output. `cred_profiles.py` is the shared part. See README 3-5 and "Credentials" in docs/permissions.en.md |
@@ -108,7 +108,7 @@ Rule files in `.agents/rules/` need frontmatter at the top (`---` / `trigger: al
 Rules in `.agents/rules/` (both regular files and symbolic links) and the per-file
 `write_file` deny have been confirmed to work on a real agy. Deletion or moving via the shell
 (`rm` / `mv`, etc.) is outside the scope of deny; it is guarded by the normal approval flow
-and by safety rule 9.
+and by safety rule 7.
 
 ## About the scope of permissions
 

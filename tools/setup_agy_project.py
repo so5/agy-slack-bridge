@@ -410,7 +410,7 @@ def ensure_ignored(target_dir: Path, name: str, comment: str) -> None:
 
 
 def ensure_scratch_ignored(target_dir: Path) -> None:
-    """scratch/ は使い捨て置き場(agent-safety-rules.md #8)で、git で追跡する必要は無い。"""
+    """scratch/ は使い捨て置き場(agent-safety-rules.md)で、git で追跡する必要は無い。"""
     ensure_ignored(target_dir, "scratch", "使い捨て作業ファイル置き場（恒久的な許可の対象にはしないこと）")
 
 

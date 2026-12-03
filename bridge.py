@@ -2149,7 +2149,7 @@ def build_app() -> App:
         # button was attached to already told agy everything it knows about
         # the denial. Sending it a "you were denied" prompt just invited it
         # to guess at a workaround on its own initiative (exactly what
-        # agent-safety-rules.md #2 tells it not to do) instead of waiting
+        # agent-safety-rules.md #2 asks it to get permission first) instead of waiting
         # for one from the user - so the thread simply sits here until the
         # user replies with what to do next.
         if message_ts:

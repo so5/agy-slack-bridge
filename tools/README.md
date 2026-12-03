@@ -10,7 +10,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | `setup_agy_project.py` | agy プロジェクトの設定(対話式、冪等)。インストール先から実行する |
 | `agy_settings.py` | agy の machine-wide な `settings.json` の読み書き(deny / trustedWorkspaces のみ)。install と setup が共有 |
 | `bridge_config.py` | `config.yaml` / `env` を、コメントを残したまま書き換える部品 |
-| `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べない、拒否を迂回しない、など) |
+| `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る) |
 | `sandbox.py` | agy を bubblewrap の中で動かすための起動引数(`bridge.py` が使う)。内容は docs/usage.md の「隔離(bwrap)と permission_mode」 |
 | `google_mcp_setup.py` | google-mcp(別リポジトリの MCP サーバー。Drive・ドキュメント・スプレッドシート・スライド)を、プロジェクトに登録するための部品(`setup_agy_project.py` が使う) |
 | `cred_run.py` | 認証情報のプロファイル（`<設定ディレクトリ>/credentials/NAME.json`。環境変数の名前と値）をコマンドに渡す前置き。出力の中の値を `***` にする。`cred_profiles.py` が共通部分。README 3-5 と docs/permissions.md「認証情報」 |
@@ -113,7 +113,7 @@ N なら後で実行するコマンドを表示)。`--no-setup` で確認を省�
 `setup_agy_project.py` が警告します。
 `.agents/rules/` のルール(通常のファイル、シンボリックリンクとも)と、ファイル単位の
 `write_file` の deny は、実機で動作を確認済みです。シェル(`rm` / `mv` など)による削除・移動は
-deny の対象外で、通常の許可フローと、安全規則 9 で防ぎます。
+deny の対象外で、通常の許可フローと、安全規則 7 で扱います。
 
 ## 許可の範囲について
 
