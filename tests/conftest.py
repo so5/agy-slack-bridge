@@ -15,6 +15,11 @@ for _name in list(os.environ):
 os.environ["HOME"] = FAKE_HOME
 os.environ["AGY_BIN"] = os.path.join(FAKE_HOME, "no-real-agy")        # テストは本物の agy を起動しない
 Path(FAKE_HOME, ".gitconfig").write_text("[user]\n\tname = test\n\temail = test@example.com\n")
+# セットアップが置くコミット検査フックは gitleaks が無いと止めるので、何も検出しない偽物を置く
+_fake_bin = Path(FAKE_HOME, ".local", "bin")
+_fake_bin.mkdir(parents=True)
+(_fake_bin / "gitleaks").write_text("#!/bin/sh\nexit 0\n")
+(_fake_bin / "gitleaks").chmod(0o755)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -32,6 +37,13 @@ def _isolated_agy_settings(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(agy_settings, "GLOBAL_HOOKS_PATH", home / "hooks.json")
     monkeypatch.setenv("GOOGLE_MCP_HOME", str(home / "google-mcp-home"))
     monkeypatch.setenv("GOOGLE_MCP_CONFIG_DIR", str(home / "google-mcp-config"))
+
+
+@pytest.fixture(autouse=True)
+def _no_downloads(monkeypatch):
+    """No test downloads anything (tests of the gitleaks installer pass their own fetch function)."""
+    import commit_check
+    monkeypatch.setattr(commit_check.urllib.request, "urlopen", lambda *a, **k: pytest.fail("network access"))
 
 
 @pytest.fixture(autouse=True)

@@ -219,6 +219,33 @@ channels:
   boundary is the sandbox. Buttons, temporary grants and the denial interpretation/recovery are not used (tool failures
   are reported as they are). Do not use it for a channel that needs a way to stop external effects.
 
+## Secret check on commits
+
+`setup_agy_project.py` places hooks in the project's `.git/hooks/` that stop commits containing secrets. The content
+is checked by [gitleaks](https://github.com/gitleaks/gitleaks); file names such as `.env`, `*.pem` and `token*.json`
+are refused as well.
+
+- **Two hooks:** `pre-commit`, and `reference-transaction`, a link to the same script. The latter stops commits made by
+  paths that skip `pre-commit` (`git rebase --continue`, `--no-verify`, `commit-tree`, ...) before they reach a branch
+  or `HEAD`.
+- **gitleaks:** `~/.local/bin/gitleaks` (else `/usr/local/bin`, `/usr/bin`). The version `install.py` installs is pinned
+  in `tools/gitleaks_release.json`. To change it, run `install.py --gitleaks-version X.Y.Z` (the download is verified
+  against that release's `checksums.txt`), or edit the version and checksums in that file. A version you installed or
+  upgraded yourself is used as it is (8.19 or later, which has `gitleaks git`; tested with 8.30.1 only).
+  When gitleaks is missing or the check fails, the commit is stopped.
+- **Tamper protection:** inside the sandbox `~/.local/bin` and `.git/hooks/` are read-only. `sandbox.rw` cannot make
+  `~/.local/bin` writable. Do not list anything under `.git/hooks/` in `sandbox.rw`.
+- **Exceptions (edited by a human):** add false positives to `[[allowlists]]` in `.git/hooks/gitleaks.toml`, or file
+  name exceptions to `.git/hooks/secret-allow` (one path per line). A `.gitleaksignore` at the project root and inline
+  `gitleaks:allow` do not work. Both kinds of exceptions survive re-running setup.
+- **Not placed:** in a project with another `pre-commit` / `reference-transaction`, with `core.hooksPath` set, or whose
+  `.git` is not a directory (worktrees etc.); setup warns instead. With git older than 2.31 only `pre-commit` is placed.
+
+**Limits:** this prevents accidents. It can be bypassed, e.g. by disabling hooks (`git -c core.hooksPath=…`; the agent
+safety rules say not to work around the check). A commit first put on a tag or stash is not checked when it later
+reaches a branch. Secrets in forms that are not detected pass. In a repository whose history already holds a secret,
+recreating that commit (`rebase` etc.) is stopped.
+
 ## Tool permissions
 
 **Tool permissions**: there's no human present in a headless `agy -p` call to

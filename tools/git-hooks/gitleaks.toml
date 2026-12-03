@@ -1,0 +1,18 @@
+# 置き場所: <project>/.git/hooks/gitleaks.toml。誤検知の例外は、人間がここに [[allowlists]] を足す。
+[extend]
+useDefault = true
+
+[[rules]]
+id = "local-google-client-secret"
+description = "Google OAuth client secret"
+regex = '''GOCSPX-[0-9A-Za-z_-]{20,}'''
+
+[[rules]]
+id = "local-google-oauth-token"
+description = "Google OAuth access/refresh token"
+regex = '''(ya29\.[0-9A-Za-z_-]{30,}|1//0[0-9A-Za-z_-]{30,})'''
+
+[[rules]]
+id = "local-slack-webhook"
+description = "Slack incoming webhook URL"
+regex = '''hooks\.slack\.com/services/T[0-9A-Z]+/B[0-9A-Z]+/[0-9A-Za-z]{20,}'''

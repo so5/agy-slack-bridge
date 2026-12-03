@@ -27,6 +27,8 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--config-dir DIR` | 設定ディレクトリ（既定 `~/.config/agy-slack-bridge`） |
 | `--with-gdrive` | Google カレンダー・メールの CLI 用の Google 系パッケージ（PDF 添付用の `pypdf` を含む）も入れる |
 | `--with-google-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-mcp`）に入れる。`--google-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-sa-mcp.git`）を指定する。このインストール先と、google-mcp の設定ディレクトリ（既定 `~/.config/google-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
+| `--gitleaks-version X.Y.Z` | 機密情報のコミット検査に使う gitleaks を、この版にする（`~/.local/bin/gitleaks` を置き換える） |
+| `--no-gitleaks` | gitleaks を確認も導入もしない |
 | `--no-setup` | 最後の「続けてセットアップするか」の確認を出さない |
 | `--no-settings` | agy の `settings.json` と `hooks.json` を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |
@@ -40,6 +42,7 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
   エージェントに読み書きさせない `deny` を足す。以前の版が `~/.gemini/config/hooks.json` に登録した
   script-integrity フックは、廃止したので外す（他のフックは残す）。`allow` は書かない。
 - `bwrap` が起動できるかを確かめる（できなければ警告。そのままでは、ブリッジは agy を実行しない）。
+- gitleaks が無ければ、端末で確かめてから、固定の版をダウンロードして `~/.local/bin/gitleaks` に入れる（チェックサムを照合する。端末でなければ入れず、警告する）。すでにあれば、版に関わらず触らない（[usage.md](usage.md) の「機密情報のコミット検査」）。
 - 起動用の systemd ユニット（`<prefix>/systemd/agy-slack-bridge.service`）を生成する。
   `agy` の絶対パスを `AGY_BIN` として書く（見つからなければ警告）。
 - 最後に、続けてセットアップ（次の節）を実行するか確認する（Y でそのまま実行、N なら後で実行する
@@ -72,6 +75,7 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
    ディレクトリが git リポジトリでなければ `git init` します（git 管理は必須です）。`git init` したリポジトリには、セットアップが作ったファイル（`.agents/`、`.gitignore`）をコミットします。既存のリポジトリには勝手にコミットせず、コミットしていないファイルがあれば、コミットしてよいかを聞きます（既定は Yes。これらのファイルだけをコミットします。No なら、あとでコミットするコマンドを表示します）。`.gitignore` がある場合は、`scratch/` と `inbox/`（Slack の添付の保存先）の除外を足します（すでに記載があれば触りません）。
 2. 未登録なら `agy --new-project` で登録（モデルを 1 回呼びます）。
 3. 安全規則（`.agents/rules/agent-safety-rules.md`）と trustedWorkspaces。安全規則のリンクの場所に別のリンクや実体のファイルが既にあれば、置き換えてよいかを聞きます（既定は No。ディレクトリは置き換えません）。確認の文には、元に戻せるか（git でコミット済みなら戻せる。未コミット・追跡外・git の外は戻せない）が出ます。バックアップは作りません。あわせて、プロジェクトの `.agents/mcp_config.json` と `.agents/hooks.json`（MCP サーバーとフックの設定）への書き込みを禁じる deny を足します（ファイルがまだ無くても。エージェントが書けると、次のセッションで承認なしに任意のコマンドが起動するため）。既存のプロジェクトは、セットアップをもう一度実行すると反映されます。
+   機密情報のコミット検査の git フックも置きます（別のフックや `core.hooksPath` があるプロジェクトには置かず、警告します）。
 4. Slack チャンネルとの対応づけ（必須はチャンネル ID だけ。表示名・アイコン・モデルなどの任意項目は、続けるかを聞かれます）。
 5. Slack のトークン（未設定のとき）。
 6. （任意）Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使うなら、プロファイル（サービスアカウントの鍵）の作成と、
@@ -154,6 +158,7 @@ systemctl --user restart agy-slack-bridge.service
 | 「権限がない」と表示される | 正常な動作。ボタンで許可する。恒久的に必要なら、プロジェクトの許可ファイルに足す |
 | 「隔離(bwrap)を用意できないため agy を実行しません」 | 表示された理由を確認する。`bwrap` の有無、`sandbox` に指定したパスの存在、`~/.gemini/antigravity-cli/settings.json` の有無（`install.py` が作る） |
 | agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
+| コミットが「検査ができません」で止まる | gitleaks が無い。`install.py --gitleaks-version X.Y.Z`、または手で `~/.local/bin/gitleaks` に入れる（[usage.md](usage.md) の「機密情報のコミット検査」） |
 | 設定を変えたのに反映されない | ブリッジを再起動する |
 | 安全規則が効いていない | `.agents/rules/agent-safety-rules.md` のリンクがあるか（`setup_agy_project.py` を再実行）。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
 | Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。`mcp` の許可が無いと、ヘッドレスでは自動で拒否される |

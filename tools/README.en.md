@@ -13,6 +13,7 @@ there** (reasons below).
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
 | `sandbox.py` | Builds the bubblewrap command agy runs in (used by `bridge.py`). See "Isolation (bwrap) and permission_mode" in docs/usage.en.md |
+| `commit_check.py` | Secret check on commits: installs gitleaks (`install.py`) and places the git hooks in `git-hooks/` (`setup_agy_project.py`). Version and checksums are in `gitleaks_release.json`. See "Secret check on commits" in docs/usage.en.md |
 | `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
 | `cred_run.py` | A prefix that runs a command with a credential profile's environment variables (`<config dir>/credentials/NAME.json`) and masks their values as `***` in its output. `cred_profiles.py` is the shared part. See README 3-5 and "Credentials" in docs/permissions.en.md |
 
@@ -108,7 +109,7 @@ Rule files in `.agents/rules/` need frontmatter at the top (`---` / `trigger: al
 Rules in `.agents/rules/` (both regular files and symbolic links) and the per-file
 `write_file` deny have been confirmed to work on a real agy. Deletion or moving via the shell
 (`rm` / `mv`, etc.) is outside the scope of deny; it is guarded by the normal approval flow
-and by safety rule 7.
+and by safety rule 6.
 
 ## About the scope of permissions
 

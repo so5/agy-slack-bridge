@@ -204,6 +204,34 @@ channels:
   隔離だけです。許可ボタン、一時許可、拒否の解釈と復元は使いません(ツールの失敗は、そのまま報告します)。
   外部に影響する操作を止める手段が要るチャンネルには、使わないでください。
 
+## 機密情報のコミット検査
+
+`setup_agy_project.py` は、プロジェクトの `.git/hooks/` に、機密情報のコミットを止めるフックを置きます。
+中身の検査は [gitleaks](https://github.com/gitleaks/gitleaks) で、加えて、`.env`、`*.pem`、`token*.json` のような
+ファイル名を拒否します。
+
+- **2 つのフック:** `pre-commit` と、同じスクリプトへのリンク `reference-transaction`。後者は、`pre-commit` が動かない
+  経路(`git rebase --continue`、`--no-verify`、`commit-tree` など)で作られたコミットを、ブランチや `HEAD` に
+  載る前に止めます。
+- **gitleaks:** `~/.local/bin/gitleaks`(無ければ `/usr/local/bin`、`/usr/bin`)。`install.py` が入れる版は
+  `tools/gitleaks_release.json` で固定しています。版を変えるには、`install.py --gitleaks-version X.Y.Z`
+  (ダウンロードを、そのリリースの `checksums.txt` と照合します)か、このファイルの版とチェックサムを直します。
+  自分で入れた・更新した版も、そのまま使います(`gitleaks git` がある 8.19 以降。確かめたのは 8.30.1)。
+  gitleaks が無い、または検査が失敗するときは、コミットを止めます。
+- **書き換えの防止:** 隔離の中では、`~/.local/bin` と `.git/hooks/` は読み取り専用です。`~/.local/bin` は、
+  `sandbox.rw` でも書き込み可にできません。`.git/hooks/` の中を `sandbox.rw` に指定しないでください。
+- **例外(人が編集する):** 誤検知は、`.git/hooks/gitleaks.toml` の `[[allowlists]]` か、ファイル名の例外
+  `.git/hooks/secret-allow`(1 行 1 パス)に足します。プロジェクト直下の `.gitleaksignore` と、行内の
+  `gitleaks:allow` は使えません。setup を再実行しても、この 2 つの例外は残ります。
+- **置かない場合:** 別の `pre-commit` / `reference-transaction` がある、`core.hooksPath` が設定されている、
+  `.git` がディレクトリでない(worktree など)プロジェクトには置かず、警告します。git が 2.31 より古いと、
+  `pre-commit` だけを置きます。
+
+**限界:** 事故防止の範囲です。フックを無効にする指定(`git -c core.hooksPath=…`)などで回避できます
+(エージェントの安全規則で「回避しない」としています)。先にタグや stash に載せたコミットは、ブランチに載せても
+検査されません。検出できない形の秘密は通ります。過去の履歴に秘密があるリポジトリでは、`rebase` などで
+そのコミットを作り直すと止まります。
+
 ## Tool permissions
 
 **ツールの権限(Tool permissions)**: ヘッドレスの `agy -p` 呼び出しには、ツールの

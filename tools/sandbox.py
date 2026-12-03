@@ -5,7 +5,7 @@ agy を実行しない。目的は事故と暴走への備えで、悪意への�
 渡した認証情報は読める)。
 
 既定の見え方: ファイルシステム全体は読み取り専用。ホーム、/tmp、/run/user/<uid> は空の tmpfs。
-ホームのうち戻すのは、~/.local/bin、git の設定ファイル(GIT_CONFIG_FILES。読み取り専用)、ブリッジの
+ホームのうち戻すのは、~/.local/bin(読み取り専用。コミット検査の gitleaks もここ)、git の設定ファイル(GIT_CONFIG_FILES。読み取り専用)、ブリッジの
 インストール先、agy 本体、~/.gemini(読み取り専用)と
 ~/.gemini/antigravity-cli(書き込み可。ただし settings.json と builtin/ は読み取り専用、bin/ は tmpfs)。
 プロジェクトのディレクトリは書き込み可。ただし PROJECT_RO の場所と .agents/(AGENTS_RW を除く)は
@@ -142,7 +142,18 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
         raise SandboxError(f"{cli / 'settings.json'} がありません。tools/install.py を実行してください")
 
     mounts = _Mounts()
-    mounts.add(home / ".local" / "bin", True, optional=True)
+    # ~/.local/bin(コミット検査の gitleaks など)は、書き換えも、差し替えもさせない。無ければ作って
+    # 読み取り専用にする(無いと、隔離の中で作れてしまう)。
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    mounts.add(local_bin, True)
+    tools = _forms(local_bin)
+    gitleaks = local_bin / "gitleaks"
+    if gitleaks.is_symlink() and gitleaks.exists():
+        target = Path(os.path.realpath(gitleaks))
+        tools.add(target)
+        if _within(target, home) and not _within(target, local_bin):
+            mounts.add(target, True)
     for name in GIT_CONFIG_FILES:
         mounts.add(home / name, True, optional=True)
     mounts.add(prefix, True)
@@ -164,12 +175,14 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
                 if not ro and (_overlaps(form, prefix) or _within(gemini, form)
                                or _within(form, gemini / "config") or form == cli / "settings.json"):
                     raise SandboxError(f"sandbox.rw の {value} は、ブリッジや agy の設定を書き換えられるため使えません")
+                if not ro and any(_overlaps(form, tool) for tool in tools):
+                    raise SandboxError(f"sandbox.rw の {value} は、~/.local/bin の実行ファイルを書き換えられるため使えません")
             mounts.add(path, ro)
 
     chdir = Path("/tmp")
     if root is not None:
         root = Path(os.path.realpath(root))
-        for guarded in (config_dir, prefix, gemini):
+        for guarded in (config_dir, prefix, gemini, *sorted(tools)):
             if _overlaps(root, guarded):
                 raise SandboxError(f"プロジェクトのディレクトリ {root} が {guarded} と重なっているため実行しません")
         if _within(home, root):
@@ -192,12 +205,23 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
             if path not in mounts.items:
                 mounts.add(path, mounts.mode_above(path))
 
+    # 読み取り専用の実行ファイルより上(ホームより下)のディレクトリは、それ自体をマウントポイントにする。
+    # そうしないと、隔離の中で親を rename して、同じ名前で作り直せる。
+    pinned = set()
+    for tool in tools:
+        if _within(tool, home):
+            pinned |= {a for a in tool.parents if home in a.parents and a not in mounts.items
+                       and not any(p in mounts.items for p in a.parents)}
+
     argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     run_user = Path(f"/run/user/{uid}")
     if run_user.is_dir():
         argv += ["--tmpfs", str(run_user)]       # 書き込み可(`op` が使う)
     argv += ["--tmpfs", str(home)]
-    for dest in sorted(mounts.items, key=lambda p: (len(p.parts), str(p))):
+    for dest in sorted({*mounts.items, *pinned}, key=lambda p: (len(p.parts), str(p))):
+        if dest in pinned:
+            argv += ["--tmpfs", str(dest)]
+            continue
         ro, optional = mounts.items[dest]
         argv += [("--ro-bind" if ro else "--bind") + ("-try" if optional else ""), str(dest), str(dest)]
         if dest == cli:

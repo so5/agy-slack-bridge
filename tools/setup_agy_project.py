@@ -48,6 +48,8 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
      .gitignore に scratch/ と inbox/(Slack の添付の保存先)の除外を追記(それぞれ、何も書かれていない場合のみ)。
      作ったファイル(.agents/、.gitignore)は、このスクリプトが git init したリポジトリならコミットし、
      既存のリポジトリなら、コミットしていないことを警告してコマンドを示す。
+     機密情報のコミット検査の git フック(.git/hooks/ の pre-commit と reference-transaction、gitleaks.toml)も置く。
+     別のフックや core.hooksPath があるプロジェクトには置かず、警告する。
   5. Slack チャンネルとの対応づけ(config.yaml の channels。必須はチャンネル ID だけで、
      その後に任意の項目(表示名、アイコン、モデル、effort)を
      設定するかを聞く)。
@@ -94,6 +96,7 @@ sys.path.insert(0, str(HERE))
 import agy_models  # noqa: E402
 import agy_settings  # noqa: E402
 import bridge_config  # noqa: E402
+import commit_check  # noqa: E402
 import cred_profiles  # noqa: E402
 import google_mcp_setup  # noqa: E402
 import google_common  # noqa: E402
@@ -1485,6 +1488,8 @@ class Session:
         remove_project_hook(target_dir)
         ensure_scratch_ignored(target_dir)
         ensure_inbox_ignored(target_dir)
+        print("-- コミットの検査 --")
+        commit_check.place_hooks(target_dir)
         finish_git(self.ask, target_dir, self.git_inited)
 
         print("-- agy 全体の設定 --")
@@ -1878,6 +1883,8 @@ class Session:
                                ("モデル", ("model",)), ("effort", ("effort",))):
                 if not any(e.get(k) for e in entries for k in keys):
                     optional.append(name)
+        if folder and folder.is_dir() and not commit_check.installed(folder):
+            warnings.append("コミット検査のフックがありません（メニューの 2)。別のフックがあるプロジェクトには置きません）")
         profile = google_mcp_setup.current_profile(folder)
         if profile and not google_mcp_setup.profile_path(profile).exists():
             warnings.append(f"Google のプロファイルがありません（{profile}）")

@@ -28,6 +28,8 @@ permission model relies on must live where the agent cannot write (see
 | `--config-dir DIR` | config directory (default `~/.config/agy-slack-bridge`) |
 | `--with-gdrive` | also install the Google client libraries for the Google Calendar/Mail CLIs (including `pypdf` for PDF attachments) |
 | `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-sa-mcp.git`). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
+| `--gitleaks-version X.Y.Z` | install this version of gitleaks, used by the secret check on commits (replaces `~/.local/bin/gitleaks`) |
+| `--no-gitleaks` | neither check nor install gitleaks |
 | `--no-setup` | skip the final "run the project setup now?" prompt |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
@@ -41,6 +43,7 @@ What it does:
   install dir and config dir for the agent). The script-integrity hook that earlier versions registered in
   `~/.gemini/config/hooks.json` is retired and removed (other hooks stay). It never writes an `allow`.
 - Checks that `bwrap` can start (a warning if not; the bridge will not run agy that way).
+- When gitleaks is missing, asks on a terminal, then downloads the pinned version into `~/.local/bin/gitleaks` (checksum verified; without a terminal it installs nothing and warns). An existing gitleaks is left alone whatever its version ("Secret check on commits" in [usage.en.md](usage.en.md)).
 - Generates the systemd unit (`<prefix>/systemd/agy-slack-bridge.service`) with the absolute
   path of `agy` as `AGY_BIN` (a warning if it cannot find it).
 - Finally asks whether to run the project setup (next section) right away (Y runs it; N prints
@@ -75,6 +78,7 @@ in order without showing the menu.
    A directory that is not a git repository gets `git init` (git is mandatory), and the files setup created (`.agents/`, `.gitignore`) are committed there. An existing repository is never committed to without asking: if files are uncommitted it asks whether to commit them (default Yes; only those files are committed; on No it prints the command to run later). If a `.gitignore` exists, `scratch/` and `inbox/` (where Slack attachments are saved) are added to it (left alone if already mentioned).
 2. Registers it with agy (`agy --new-project`, one model call) if needed.
 3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`) and trustedWorkspaces. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
+   It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
 5. Asks for the Slack tokens if they are not set yet.
 6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
@@ -156,6 +160,7 @@ Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untou
 | "Permission denied" shows up | Normal. Grant it with the button; add what is needed permanently to the project's permission file |
 | "隔離(bwrap)を用意できないため agy を実行しません" (cannot set up the sandbox) | Read the reason shown: is `bwrap` there, do the paths in `sandbox` exist, is there a `~/.gemini/antigravity-cli/settings.json` (`install.py` creates it)? |
 | agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
+| A commit is stopped with "検査ができません" (cannot check) | gitleaks is missing. Run `install.py --gitleaks-version X.Y.Z`, or put it at `~/.local/bin/gitleaks` by hand ("Secret check on commits" in [usage.en.md](usage.en.md)) |
 | A config change has no effect | Restart the bridge |
 | The safety rules do not seem to apply | Is the `.agents/rules/agent-safety-rules.md` link there (re-run `setup_agy_project.py`)? A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
 | The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; without an `mcp` permission, headless runs deny them automatically |

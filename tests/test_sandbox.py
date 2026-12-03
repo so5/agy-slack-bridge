@@ -247,3 +247,30 @@ def test_real_timeout_kill_reaches_inside_the_sandbox(world):
     child.communicate(timeout=10)
     time.sleep(2)
     assert not marker.exists()
+
+
+def test_local_bin_cannot_be_made_writable(world):
+    w = world
+    (w.home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+    for cfg in ({"rw": [str(w.home / ".local" / "bin")]}, {"rw": [str(w.home / ".local")]}):
+        with pytest.raises(sandbox.SandboxError):
+            build(w, cfg)
+    elsewhere = w.home / "tools" / "gitleaks"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("x")
+    (w.home / ".local" / "bin" / "gitleaks").symlink_to(elsewhere)
+    m = mounts(build(w))
+    assert m[str(elsewhere)] == "ro-bind" and m[str(w.home / "tools")] == "tmpfs"
+    with pytest.raises(sandbox.SandboxError):
+        build(w, {"rw": [str(w.home / "tools")]})
+
+
+@real
+def test_real_gitleaks_cannot_be_replaced(world):
+    w = world
+    local = w.home / ".local"
+    assert sh(w, f"echo y > {local}/bin/gitleaks").returncode != 0       # also when ~/.local/bin did not exist
+    (local / "bin" / "gitleaks").write_text("real")
+    for bad in (f"echo y > {local}/bin/gitleaks", f"mv {local}/bin {local}/old", f"mv {local} {w.home}/old"):
+        assert sh(w, bad).returncode != 0, bad
+    assert (local / "bin" / "gitleaks").read_text() == "real"

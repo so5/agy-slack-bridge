@@ -21,6 +21,11 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      (この指定が無くても、deny は足す)。
   --google-mcp-src SRC  google-mcp の入手元(pip に渡す。ローカルのディレクトリか git の URL)。
                      既定: git+https://github.com/so5/google-sa-mcp.git。
+  --gitleaks-version X.Y.Z
+                     機密情報のコミット検査に使う gitleaks を、この版にする(~/.local/bin/gitleaks を置き換える)。
+                     指定が無ければ、すでにある gitleaks は版に関わらず触らず、無いときだけ、端末で確かめて
+                     固定の版(tools/gitleaks_release.json)を入れる。ダウンロードはチェックサムを確かめる。
+  --no-gitleaks      gitleaks を確認も導入もしない。
   --no-venv          venv の作成とパッケージのインストールを行わない。
   --no-config        設定ディレクトリを作らない。
   --config-only      インストール先には触れず、設定ディレクトリと settings.json だけ
@@ -59,6 +64,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_settings  # noqa: E402
+import commit_check  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PREFIX = Path("~/.local/share/agy-slack-bridge").expanduser()
@@ -271,6 +277,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--with-gdrive", action="store_true")
     ap.add_argument("--with-google-mcp", action="store_true")
     ap.add_argument("--google-mcp-src", default=GOOGLE_MCP_SRC_DEFAULT)
+    ap.add_argument("--gitleaks-version")
+    ap.add_argument("--no-gitleaks", action="store_true")
     ap.add_argument("--no-venv", action="store_true")
     ap.add_argument("--no-config", action="store_true")
     ap.add_argument("--config-only", action="store_true")
@@ -300,6 +308,11 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
             install_google_mcp(agy_settings.google_mcp_dirs()[0], args.google_mcp_src, runner)
     elif not (prefix / "config.example.yaml").exists():
         sys.exit(f"エラー: {prefix} にインストールされていません。先に install.py を実行してください。")
+
+    if not args.no_gitleaks and not as_root:
+        print("=== gitleaks（機密情報のコミット検査） ===")
+        interactive = input_fn is not input or sys.stdin.isatty()
+        commit_check.ensure_gitleaks(args.gitleaks_version, input_fn if interactive else None)
 
     if not skip_config:
         print(f"=== 設定ディレクトリ: {config_dir} ===")
