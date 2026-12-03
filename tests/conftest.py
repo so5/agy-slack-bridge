@@ -1,5 +1,20 @@
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
+
+# テストは、実際の HOME(~/.gemini、~/.config、~/.local など。稼働中のブリッジと同じマシンのことがある)を
+# 読み書きしない。モジュールの定数は import 時に HOME から決まるので、何かを import する前に差し替える。
+FAKE_HOME = tempfile.mkdtemp(prefix="agy-test-home-")
+atexit.register(shutil.rmtree, FAKE_HOME, ignore_errors=True)
+for _name in list(os.environ):
+    if _name.startswith(("AGY_", "GOOGLE_MCP_", "SLACK_", "XDG_", "GIT_")):
+        del os.environ[_name]
+os.environ["HOME"] = FAKE_HOME
+os.environ["AGY_BIN"] = os.path.join(FAKE_HOME, "no-real-agy")        # テストは本物の agy を起動しない
+Path(FAKE_HOME, ".gitconfig").write_text("[user]\n\tname = test\n\temail = test@example.com\n")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -10,11 +25,12 @@ import pytest  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _isolated_agy_settings(tmp_path_factory, monkeypatch):
-    """No test may read or write the real agy settings.json."""
+    """Each test gets its own agy settings.json / hooks.json (on top of the fake HOME above)."""
     import agy_settings
     home = tmp_path_factory.mktemp("agy-home")
     monkeypatch.setattr(agy_settings, "GLOBAL_SETTINGS_PATH", home / "settings.json")
-    monkeypatch.setenv("GOOGLE_MCP_HOME", str(home / "google-mcp-home"))          # nor the real google-mcp dirs
+    monkeypatch.setattr(agy_settings, "GLOBAL_HOOKS_PATH", home / "hooks.json")
+    monkeypatch.setenv("GOOGLE_MCP_HOME", str(home / "google-mcp-home"))
     monkeypatch.setenv("GOOGLE_MCP_CONFIG_DIR", str(home / "google-mcp-config"))
 
 
