@@ -61,13 +61,3 @@ def test_several_posts_keep_buttons_on_the_last():
     posts = bridge._reply_posts("fb", buttons, ["A", "B"], "")
     assert posts[0][1] == [{"type": "markdown", "text": "A"}]
     assert posts[1][1] == buttons and posts[1][0]
-
-
-def test_buttons_follow_markdown_base_blocks():
-    err = {"tool_name": "run_command", "parameters": {"CommandLine": "ls"},
-           "message": "permission check failed: user denied permission to run command:\nls"}
-    base = bridge._markdown_last_blocks(TABLE, ":warning: x")
-    blocks = bridge._build_reply_blocks("ignored", [err], "rid", base_blocks=base)
-    assert blocks[0]["type"] == "markdown" and blocks[0]["text"] == TABLE
-    assert blocks[1]["type"] == "section"
-    assert any(b["type"] == "actions" for b in blocks)

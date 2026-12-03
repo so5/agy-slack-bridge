@@ -293,6 +293,14 @@ def test_tokens_filled_only_when_unset_and_file_stays_private(env):
     assert "SLACK_BOT_TOKEN=xoxb-real" in (env.cfg / "env").read_text()
 
 
+def test_the_owner_is_asked_with_the_tokens_and_bad_ids_are_refused(env):
+    run(env, Scripted({"owner の Slack ユーザー ID": ["@me", "U0OWNER1"], "チャンネル ID": "C0TEST123"}))
+    data = yaml.safe_load((env.cfg / "config.yaml").read_text())
+    assert data["owner"] == "U0OWNER1" and "C0TEST123" in data["channels"]
+    run(env)                                                   # Enter keeps it
+    assert yaml.safe_load((env.cfg / "config.yaml").read_text())["owner"] == "U0OWNER1"
+
+
 # --- picking an existing agy project -----------------------------------------------
 
 def _existing_project(env, name, folder, pid=None):
@@ -511,6 +519,9 @@ def test_main_menu_shows_whether_the_tokens_are_set(env, capsys):
     out = _status(env, capsys)
     assert "未設定（必須）: SLACK_BOT_TOKEN, SLACK_APP_TOKEN" in out
     (env.cfg / "env").write_text("SLACK_BOT_TOKEN=xoxb-real\nSLACK_APP_TOKEN=xapp-real\n")
+    assert "未設定（必須）: owner" in _status(env, capsys)
+    config = env.cfg / "config.yaml"
+    config.write_text("owner: U0OWNER\n" + config.read_text())
     assert "[設定済み]" in _status(env, capsys)
 
 

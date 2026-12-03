@@ -33,6 +33,7 @@ If you configure the app by hand instead, or want to review it later:
 | Socket Mode | enabled | run with an outbound connection only |
 | Bot Token Scopes | `chat:write` | post replies (required) |
 | | `channels:history` / `groups:history` | receive messages in public / private channels (match the channels you bridge) |
+| | `channels:read` / `groups:read` | check that the channel is private and nobody but the owner is in it (**required**; without them the bridge does not react) |
 | | `files:read` | take in files attached to messages (optional) |
 | | `files:write` | upload files agy generated (optional) |
 | | `chat:write.customize` | per-channel display name and icon (optional) |
@@ -43,6 +44,11 @@ Drop the scopes of features you don't use. Delete the slash commands, shortcut a
 
 ## Security note
 
-Anyone who can post in a bridged channel can direct the corresponding `agy` project to act on
-this machine (run commands, edit files, send email, etc., within what that project's
-permissions allow). Use private channels with a membership you trust, not public ones.
+The bridge takes instructions only from `owner` in `config.yaml`, and reacts only in private channels whose members
+are the owner, this app and `allowed_bots` ("Who may use it" in [usage.en.md](usage.en.md)).
+
+## Updating an app made for an earlier version
+
+1. Open the app at <https://api.slack.com/apps> and add `channels:read` and `groups:read` to the Bot Token Scopes
+   under **OAuth & Permissions** (or apply the new `slack-app-manifest.yaml` under **App Manifest**).
+2. **Reinstall** it to the workspace when prompted. If the Bot token changed, update `env`.

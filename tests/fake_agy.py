@@ -1,0 +1,159 @@
+"""A stand-in for `agy` in the tests: the headless `-p` call and `agy acp`, shaped like the real
+protocol (agy 1.5.23). What a prompt does is chosen by its first word. Every call and message is
+appended to $FAKE_AGY_LOG as JSON lines."""
+import json
+import os
+import sys
+import uuid
+
+LOG = os.environ["FAKE_AGY_LOG"]
+
+
+def log(record):
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False), flush=True)
+
+
+def headless(argv):
+    status = os.environ.get("FAKE_AGY_CREATE_STATUS", "SUCCESS")
+    result = {"conversation_id": str(uuid.uuid4()), "status": status, "response": "OK"}
+    if status != "SUCCESS":
+        result["error"] = "Individual quota reached. Resets in 1h2m."
+    print(json.dumps({"event": "result", "result": result}), flush=True)
+
+
+class Session:
+    def __init__(self):
+        self.sid = None
+        self.waiting = None       # ("permission", prompt id, tool call) / ("open", prompt id, kind)
+        self.rpc = 0
+
+    def update(self, **update):
+        send({"method": "session/update", "params": {"sessionId": self.sid, "update": update}})
+
+    def say(self, text):
+        self.update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+
+    def end(self, prompt_id, reason="end_turn"):
+        send({"id": prompt_id, "result": {"stopReason": reason}})
+
+    def ask(self, prompt_id, tool):
+        self.rpc += 1
+        self.update(sessionUpdate="tool_call", status="pending", **tool)
+        self.waiting = ("permission", prompt_id, tool)
+        send({"id": str(self.rpc), "method": "session/request_permission", "params": {
+            "sessionId": self.sid, "toolCall": {"sessionUpdate": "tool_call", "status": "pending", **tool},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+
+    def prompt(self, prompt_id, text):
+        word, _, rest = text.partition(" ")
+        if self.waiting and self.waiting[0] == "permission":
+            send({"id": prompt_id, "error": {"code": -32603, "message":
+                  "Can't add this prompt: the running prompt is waiting for a permission or question answer"}})
+            return
+        if self.waiting:          # a follow-up supersedes the open turn, which carries on in this one
+            _, earlier, kind = self.waiting
+            self.end(earlier)
+            self.say(f"追加を受けた: {text}")
+            if kind == "background":
+                self.say(" 裏の処理も完了")
+                self.waiting = None
+                self.end(prompt_id)
+            else:
+                self.waiting = ("open", prompt_id, kind)
+            return
+        call = {"toolCallId": f"call_{uuid.uuid4().hex[:8]}"}
+        if word == "ask":
+            self.ask(prompt_id, {**call, "name": "run_command", "kind": "execute", "title": rest,
+                                 "rawInput": {"CommandLine": rest, "toolSummary": "x"}})
+        elif word == "mcp":
+            self.ask(prompt_id, {**call, "name": "mcp_google_docs_create", "kind": "other", "title": "Run",
+                                 "rawInput": {"title": rest}})
+        elif word == "write":
+            self.ask(prompt_id, {**call, "name": "write_file", "kind": "edit", "title": rest,
+                                 "rawInput": {"Path": rest, "Content": "hello"}})
+        elif word in ("background", "slow", "stuck"):
+            if word == "background":
+                self.say("開始した")
+            self.waiting = ("open", prompt_id, word)
+        elif word == "crash":
+            self.say("途中まで")
+            print("boom: agy broke", file=sys.stderr, flush=True)
+            sys.exit(3)
+        elif word == "quota":
+            send({"id": prompt_id, "error": {"code": -32603, "message": "Individual quota reached. Resets in 1h2m."}})
+        elif word == "fail":
+            self.update(sessionUpdate="tool_call_update", status="failed", name="run_command", kind="execute",
+                        rawInput={"CommandLine": rest}, rawOutput="permission check failed: blocked by deny rule\n"
+                        "Do not attempt to circumvent", **call)
+            self.say("失敗した")
+            self.end(prompt_id)
+        elif word == "text":
+            self.say(rest)
+            self.end(prompt_id)
+        elif word == "silent":
+            self.end(prompt_id)
+        else:
+            self.say("こん")
+            self.say("にちは")
+            self.end(prompt_id)
+
+    def answer(self, outcome):
+        _, prompt_id, tool = self.waiting
+        self.waiting = None
+        if outcome.get("outcome") == "cancelled":
+            self.end(prompt_id, "cancelled")
+        elif outcome["optionId"] == "allow":
+            self.update(sessionUpdate="tool_call_update", status="completed", **tool)
+            self.say("実行した")
+            self.end(prompt_id)
+        else:
+            self.update(sessionUpdate="tool_call_update", status="failed", rawOutput="user denied permission", **tool)
+            self.end(prompt_id)
+
+    def handle(self, message):
+        method, mid, params = message.get("method"), message.get("id"), message.get("params") or {}
+        if method == "initialize":
+            send({"id": mid, "result": {"protocolVersion": 1, "agentInfo": {"version": "fake"}}})
+        elif method == "session/load":
+            self.sid = params["sessionId"]
+            if self.sid.startswith("0bad"):
+                send({"id": mid, "error": {"code": -32602, "message": "no such session"}})
+                return
+            self.update(sessionUpdate="user_message_chunk", content={"type": "text", "text": "昔の質問"})
+            self.say("昔の返事")
+            send({"id": mid, "result": {"models": {"currentModelId": "m-one-high", "availableModels": [
+                {"modelId": "m-one-high"}, {"modelId": "m-one-low"}, {"modelId": "m-two"}]}}})
+        elif method in ("session/set_mode", "session/set_model"):
+            send({"id": mid, "result": {}})
+        elif method == "session/prompt":
+            self.prompt(mid, params["prompt"][0]["text"])
+        elif method == "session/cancel":
+            if self.waiting and self.waiting[0] == "open" and self.waiting[2] != "stuck":
+                prompt_id = self.waiting[1]
+                self.waiting = None
+                self.end(prompt_id, "cancelled")
+        elif method is None and self.waiting and "result" in message:
+            self.answer(message["result"]["outcome"])
+
+
+def main():
+    argv = sys.argv[1:]
+    log({"argv": argv, "cwd": os.getcwd()})
+    if argv[:1] == ["-p"]:
+        headless(argv)
+        return
+    session = Session()
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"recv": message})
+        session.handle(message)
+
+
+if __name__ == "__main__":
+    main()

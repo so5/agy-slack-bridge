@@ -91,8 +91,11 @@ import sys
 import threading
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import access  # noqa: E402
 import agy_models  # noqa: E402
 import agy_settings  # noqa: E402
 import bridge_config  # noqa: E402
@@ -1365,6 +1368,35 @@ def configure_tokens(ask: Prompter, env_path: Path) -> None:
         print(f"  [更新] トークンを {env_path} に保存しました")
 
 
+def current_owner(config_path: Path) -> "str | None":
+    try:
+        owner = (yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}).get("owner")
+    except (OSError, yaml.YAMLError, AttributeError):
+        return None
+    return owner if isinstance(owner, str) and access.USER_ID_RE.match(owner) else None
+
+
+def configure_owner(ask: Prompter, config_path: Path) -> None:
+    """ブリッジが指示を受け付ける、ただ1人の Slack ユーザー。設定されていないと、ブリッジは起動しない。"""
+    if not config_path.exists():
+        return
+    current = current_owner(config_path)
+    print("  ブリッジは、owner（指示できる人）だけがいる非公開チャンネルでだけ反応します。")
+    value = ask.text("owner の Slack ユーザー ID（プロフィール → ︙ → 「メンバー ID をコピー」）", default=current,
+                     validate=lambda v: None if not v or access.USER_ID_RE.match(v) else "U… の形のユーザー ID を1つ入力してください")
+    if not value or value == current:
+        if not current:
+            print("  [警告] owner が未設定です。このままでは、ブリッジは起動しません")
+        return
+    text = config_path.read_text(encoding="utf-8")
+    new_text = bridge_config.set_top_value(text, "owner", value)
+    backup = config_path.with_name(config_path.name + ".bak")
+    backup.write_text(text, encoding="utf-8")
+    os.chmod(backup, 0o600)
+    config_path.write_text(new_text, encoding="utf-8")
+    print(f"  [更新] owner を {config_path} に保存しました")
+
+
 # --- 中断時のメッセージ -------------------------------------------------------------
 
 _OPS: dict = {"stack": [], "done": []}
@@ -1803,6 +1835,9 @@ class Session:
 
     # --- Slack ---
     def channel(self, options: "str | bool | None" = None) -> None:
+        if self.project_id == "default-cli-project":
+            print("  [スキップ] default-cli-project は agy の Web UI 専用のため、チャンネルに対応づけられません")
+            return
         if not self.ready():
             return
         print("-- Slack チャンネル --" if not isinstance(options, str) else "-- チャンネルの任意設定 --")
@@ -1815,6 +1850,7 @@ class Session:
     def tokens(self) -> None:
         print("-- Slack トークン --")
         configure_tokens(self.ask, self.config_dir / "env")
+        configure_owner(self.ask, self.config_dir / "config.yaml")
 
     # --- 状態 ---
     def mapped_channels(self, project_id: str) -> list[str]:
@@ -1837,6 +1873,8 @@ class Session:
             v = bridge_config.get_env_value(text, key)
             if not v or v == f"{hint}...":
                 out.append(key)
+        if not current_owner(self.config_dir / "config.yaml"):
+            out.append("owner")
         return out
 
     def channel_entries(self, project_id: str) -> "list[dict]":

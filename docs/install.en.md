@@ -120,8 +120,8 @@ Under systemd:
 1. In a channel the bot was invited to, **mention** it: `@agy hello`. A new top-level message
    needs the mention.
 2. A reply in a thread means success. Follow-up replies inside that thread need no mention.
-3. If you see a "permission denied" notice with buttons, grant it as described under "Managing
-   permissions from Slack" in [usage.en.md](usage.en.md). Expect many buttons at first.
+3. When agy asks for permission with buttons, answer as described under "Tool permissions" in [usage.en.md](usage.en.md).
+   Expect many of them at first.
 
 ## 5. Day-to-day
 
@@ -140,6 +140,19 @@ systemctl --user restart agy-slack-bridge.service
 
 Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untouched.
 
+### Updating from the version that called `-p` (an owner is now required)
+
+1. Add the scopes `channels:read` and `groups:read` to the Slack app and reinstall it ([slack-app.en.md](slack-app.en.md)).
+2. Add a top-level `owner: U…` (your own user ID) to `config.yaml`, and `allowed_bots` for channels with other bots.
+   Give a channel with `project: default-cli-project` another project.
+3. Run `python3 tools/install.py --no-setup [same options]`.
+4. Before restarting, check that the channels qualify (this posts nothing):
+   `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`. For a channel that does not, make it private (Slack
+   can convert a public channel) or remove the other members.
+5. Restart the bridge.
+
+To go back, install the previous version again and restart (it ignores `owner` and `allowed_bots`).
+
 ## 7. Uninstall
 
 1. `systemctl --user disable --now agy-slack-bridge.service` and delete the unit file.
@@ -153,16 +166,17 @@ Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untou
 
 | Symptom | What to check |
 |---|---|
+| The bot does not answer (`not reacting to` in the log) | Is it the owner? Is the channel private, with nobody but the owner, the app and `allowed_bots`? The scopes `channels:read` / `groups:read` (check with `tools/check_channels.py`) |
 | The bot does not answer | Is the bot invited to the channel? Did the new message **mention** it? Is the channel ID in `channels` of `config.yaml`? Is the service running (`systemctl --user status …`)? Errors in the journal. The tokens in `env`, and the app's event subscriptions / Socket Mode |
 | Exits right after start (`agy not found`) | Set `AGY_BIN` to the absolute path of `agy`. Under systemd's minimal `PATH` a bare `agy` is not found |
 | `agy invocation failed` in Slack | Look at the journal. When `agy` exits non-zero, the tail of its stdout is logged. Is `agy` logged in (`agy -p hi` as the bridge user)? |
 | `RESOURCE_EXHAUSTED` | Model quota used up. Change `model` in `config.yaml` to another family and restart |
-| "Permission denied" shows up | Normal. Grant it with the button; add what is needed permanently to the project's permission file |
+| Permission buttons appear | Normal. Answer with the buttons; add what is needed permanently to the project's permission file |
 | "隔離(bwrap)を用意できないため agy を実行しません" (cannot set up the sandbox) | Read the reason shown: is `bwrap` there, do the paths in `sandbox` exist, is there a `~/.gemini/antigravity-cli/settings.json` (`install.py` creates it)? |
 | agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
 | A commit is stopped with "検査ができません" (cannot check) | gitleaks is missing. Run `install.py --gitleaks-version X.Y.Z`, or put it at `~/.local/bin/gitleaks` by hand ("Secret check on commits" in [usage.en.md](usage.en.md)) |
 | A config change has no effect | Restart the bridge |
 | The safety rules do not seem to apply | Is the `.agents/rules/agent-safety-rules.md` link there (re-run `setup_agy_project.py`)? A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
-| The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; without an `mcp` permission, headless runs deny them automatically |
+| The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; for problems with the MCP settings, see the reply ("MCP の設定の一部を使えません") and the journal |
 | `setup_agy_project.py` says it is not installed | Run `tools/install.py` first |
 | `setup_agy_project.py` says it is interactive | Run it from a terminal (TTY) |

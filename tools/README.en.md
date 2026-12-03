@@ -12,6 +12,9 @@ there** (reasons below).
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
+| `agy_acp.py` | Client of `agy acp` (Agent Client Protocol), and the conversion of permission requests, MCP settings and model IDs (used by `bridge.py`) |
+| `access.py` | Decides who the bridge reacts to (only the owner, only private channels where the owner is alone) |
+| `check_channels.py` | Shows whether the configured channels qualify (posts nothing) |
 | `sandbox.py` | Builds the bubblewrap command agy runs in (used by `bridge.py`). See "Isolation (bwrap) and permission_mode" in docs/usage.en.md |
 | `commit_check.py` | Secret check on commits: installs gitleaks (`install.py`) and places the git hooks in `git-hooks/` (`setup_agy_project.py`). Version and checksums are in `gitleaks_release.json`. See "Secret check on commits" in docs/usage.en.md |
 | `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |

@@ -115,64 +115,12 @@ def test_without_bwrap_nothing_runs(world, monkeypatch):
                      state_db=world.config / "s", home=world.home)
 
 
-def test_run_agy_does_not_start_agy_when_the_sandbox_fails_and_slack_is_told(monkeypatch):
-    def fail(*a):
-        raise sandbox.SandboxError("bwrap を起動できません: boom")
-    monkeypatch.setattr(bridge, "_sandboxed", fail)
-    monkeypatch.setattr(bridge, "_project_root", lambda pid: None)
-    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *a, **k: pytest.fail("started"))
-    monkeypatch.setattr(bridge, "_run_with_status", lambda c, ch, ts, st, pk, fn, *a, **k: fn(*a, **k))
-    posts = []
-
-    class C:
-        def chat_postMessage(self, **kw):
-            posts.append(kw["text"])
-    bridge._run_and_reply(C(), None, None, "C1", "t", "p", None, "hi", {})
-    assert len(posts) == 1 and bridge.SANDBOX_FAILED_PREFIX in posts[0] and "boom" in posts[0]
-
-
-@pytest.mark.parametrize("mode,flag", [(None, "accept-edits"), ("ask", "accept-edits"),
-                                       ("relaxed", "--dangerously-skip-permissions")])
-def test_permission_mode_chooses_agy_flags_and_both_are_sandboxed(monkeypatch, mode, flag):
-    seen = []
-
-    def boxed(cmd, root, cfg):
-        seen.append((cmd, cfg))
-        raise sandbox.SandboxError("stop")
-    monkeypatch.setattr(bridge, "_sandboxed", boxed)
-    monkeypatch.setattr(bridge, "_project_root", lambda pid: None)
-    cfg = {"sandbox": {"ro": ["/x"]}, **({"permission_mode": mode} if mode else {})}
-    with pytest.raises(sandbox.SandboxError):
-        bridge.run_agy("hi", "p", None, channel_cfg=cfg)
-    cmd, scfg = seen[0]
-    assert flag in cmd and scfg == {"ro": ["/x"]}
-    assert ("--dangerously-skip-permissions" in cmd) == (mode == "relaxed")
-
-
-def test_relaxed_offers_no_buttons_and_touches_no_grants(monkeypatch):
-    res = {"status": "SUCCESS", "conversation_id": "c1", "response": "done", "_tool_steps": 1,
-           "_tool_errors": [{"tool_name": "run_command", "parameters": {"CommandLine": "ls"},
-                             "message": "user denied permission to run"}]}
-    monkeypatch.setattr(bridge, "_run_with_status", lambda *a, **k: res)
-    posts = []
-
-    class C:
-        def chat_postMessage(self, **kw):
-            posts.append(kw)
-
-    class Store:
-        def put(self, *a): pass     # any grant / retry / release call would fail here
-
-    bridge._run_and_reply(C(), Store(), None, "C1", "t", "p", "c1", "hi", {},
-                          channel_cfg={"permission_mode": "relaxed"})
-    assert len(posts) == 1 and posts[0]["blocks"] is None and "ls" in posts[0]["text"]
-
-
-@pytest.mark.parametrize("entry", [{"permission_mode": "open"}, {"sandbox": {"off": True}}])
+@pytest.mark.parametrize("entry", [{"permission_mode": "open"}, {"sandbox": {"off": True}},
+                                   {"project": "default-cli-project"}])
 def test_bad_channel_settings_stop_the_start(tmp_path, monkeypatch, entry):
     import yaml
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(yaml.safe_dump({"channels": {"C1": {"project": "p", **entry}}}))
+    cfg.write_text(yaml.safe_dump({"owner": "U0OWNER", "channels": {"C1": {"project": "p", **entry}}}))
     monkeypatch.setattr(bridge, "CONFIG_PATH", cfg)
     with pytest.raises(SystemExit):
         bridge.load_channel_map()
@@ -247,6 +195,40 @@ def test_real_timeout_kill_reaches_inside_the_sandbox(world):
     child.communicate(timeout=10)
     time.sleep(2)
     assert not marker.exists()
+
+
+@real
+def test_real_acp_turn_and_kill_through_the_sandbox(world):
+    """agy acp (the fake one) inside bwrap: the protocol goes through its stdin/stdout, a question is
+    answered, and killing it takes everything inside along."""
+    import queue
+    import agy_acp
+    fake = world.proj / "scratch" / "fake_agy"
+    fake.write_text("#!/usr/bin/env python3\n" + (Path(__file__).with_name("fake_agy.py")).read_text())
+    fake.chmod(0o755)
+    log = world.proj / "scratch" / "log"
+    argv = sandbox.wrap(["env", f"FAKE_AGY_LOG={log}", str(fake), "acp"], world.proj, None, prefix=world.prefix,
+                        config_dir=world.config, state_db=world.config / "s", home=world.home)
+    events = queue.Queue()
+    client = agy_acp.AcpClient(argv, cwd=str(world.proj))
+    try:
+        client.call("initialize", {}, timeout=30)
+        client.call("session/load", {"sessionId": "s1"}, timeout=30,
+                    on_result=lambda: setattr(client, "listener", lambda *e: events.put(e)))
+        client.request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "ask ls"}]},
+                       lambda result, error: events.put(("done", result, error)))
+        kind, *args = events.get(timeout=10)
+        while kind != "request":
+            kind, *args = events.get(timeout=10)
+        client.respond(args[0], {"outcome": {"outcome": "selected", "optionId": "allow"}})
+        while kind != "done":
+            kind, *args = events.get(timeout=10)
+        assert args[0] == {"stopReason": "end_turn"}
+        client.kill()
+        while kind != "closed":
+            kind, *args = events.get(timeout=10)
+    finally:
+        client.close()
 
 
 def test_local_bin_cannot_be_made_writable(world):

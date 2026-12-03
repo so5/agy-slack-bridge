@@ -56,34 +56,16 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   [Antigravity web UI](https://antigravity.google.com) depends on where the
   conversation *started*:
 
-  - A conversation that started via `agy -p` (including one this bridge
-    created) stays fully in sync both ways. The web UI can open it directly
-    via a URL of the form
-    `.../r/<your-instance-id>/?p=c%2F<conversation-id>%3Fsection%3D<project-id>`
-    (grab the exact `<your-instance-id>` from any conversation URL the web
-    UI already gives you) — it appears in the sidebar once opened that way,
-    even though it never showed up there on its own. From then on, messages
-    sent from the web UI are visible to a later `agy -p --conversation`
-    call (confirmed: asked it "what did I just send from the web UI?" and
-    it correctly quoted the message and timestamp), and vice versa.
-  - A conversation that started *interactively in the web UI* cannot be
-    genuinely extended from `agy -p`. `agy` does echo back the same
-    `conversation_id` and does append to the conversation's transcript log
-    (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/`), so a
-    `resume` onto one of these reads real history and gives a contextually
-    correct answer — but nothing new shows up in the web UI even via the
-    direct URL above. It's a read: agy can see and reason about that
-    conversation's past content, but can't write to the part of it the web
-    UI displays. (We don't know the exact mechanism the web UI renders
-    from - it isn't simply the `.system_generated/steps/` trace, since
-    plain conversational turns don't always get one of those either, in
-    conversations of either origin.)
+  - A conversation started via `agy -p` stays fully in sync both ways (confirmed with the version that called
+    `-p`). The web UI can open it directly via a URL of the form
+    `.../r/<your-instance-id>/?p=c%2F<conversation-id>%3Fsection%3D<project-id>` (grab the exact
+    `<your-instance-id>` from any conversation URL the web UI already gives you). This bridge creates a
+    conversation with `-p` and continues it with `agy acp`. **How the turns made over `agy acp` show up in the web
+    UI, and what happens when the same conversation is used from the web UI at the same time, has not been checked.**
+  - A conversation started *interactively in the web UI* can be *read* from Slack with `resume` (confirmed with
+    `-p`), but its Slack-side continuation does not show up in the web UI.
 
-  Practically: if you want a conversation you can pick up from **either**
-  Slack or the web UI, start it from Slack (or any other `agy -p` caller).
-  A conversation started in the web UI can be *read* from Slack via
-  `resume`, but its Slack-side continuation won't be visible back in the
-  web UI.
+  Practically: if you want a conversation you can pick up from **either** side, start it from Slack.
 - Markdown in `agy`'s response (bold, links, tables, headers, ...) is
   converted to Slack's own `mrkdwn` dialect before posting, since Slack
   doesn't render standard Markdown as-is (e.g. it has no table syntax, and
@@ -92,12 +74,8 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   blocks, so the table is a real table, links and bold work, and it can be copy-pasted (the
   notification text is the usual converted one). Markdown blocks are capped at 12,000 characters
   per post, so a long reply is split over several posts, never in the middle of a table.
-- While `agy` is working, the thread shows Slack's native "is thinking..."
-  status indicator (`assistant.threads.setStatus`) instead of going quiet —
-  useful since a real task can run for many minutes. No extra Slack scope
-  needed beyond `chat:write`. The status is refreshed periodically (Slack
-  clears it after ~2 minutes of silence on its own) and is cleared
-  automatically once the reply is posted.
+- While `agy` is working, the thread shows Slack's "考え中です..." status (`assistant.threads.setStatus`). The
+  reply is posted without waiting for the turn to end (see "How a run goes" below).
 - Runs entirely over Slack's **Socket Mode** (an outbound websocket from your
   machine to Slack) — no inbound port, reverse proxy, or public URL needed.
 - **Files you attach** to a message are downloaded into the project's workspace under
@@ -128,21 +106,46 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
 - A ` ```mermaid ` block is rendered to a PNG and uploaded as a file,
   instead of showing up as a fenced wall of diagram syntax nobody in Slack
   can read - see "Mermaid diagrams" below.
-- When a reply comes back with a denied `run_command` call (see "Tool
-  permissions" below), the message gets two buttons instead of just a text
-  warning: **許可して再実行** (grant that exact command for this conversation
-  only, retry the same prompt, then revoke it again once the retry finishes)
-  and **拒否**. This makes a permission denial actionable straight from a
-  phone, without SSHing in to edit the allow list by hand. Granting
-  something permanently is a deliberate, separate step — see "Managing
-  permissions from Slack" below — not a button click, since a button tied to
-  a command string would silently cover whatever that command's target file
-  contains *later*, not just what it contained when you clicked it.
+- When agy needs permission for something, Slack shows buttons **in the middle of the run**, and answering
+  continues the same turn (see "Tool permissions" below).
 
-This is intentionally a thin process wrapper around `agy -p ... --output-format
-stream-json`, not a reimplementation of anything agy does. It just routes Slack
-messages in and `agy`'s final result back out, and keeps a small local
-mapping from Slack threads to `agy` conversation IDs.
+The bridge drives agy over the [Agent Client Protocol](https://agentclientprotocol.com) (`agy acp`, JSON-RPC on
+standard input/output). It passes Slack messages into agy's conversation, relays the reply and the permission
+questions to Slack, and keeps the mapping from threads to conversation IDs.
+
+## How a run goes
+
+- **Process:** a message starts an `agy acp` process, inside the sandbox, for the thread's conversation, which it
+  loads (`session/load`); the process ends once every instruction and background task is done. The next message
+  starts a new one. Changes to settings, rules, MCP servers and the sandbox's read-only places apply from the next start.
+- **New conversations:** `agy acp` alone cannot create a conversation belonging to a project (it makes them in the
+  built-in project of the web UI), so a short headless turn (`agy -p --project <id>`) creates it first and ACP loads
+  it. The first reply is therefore slower and costs a little quota. If creation fails, the error is posted.
+- **Progress:** text is posted when agy pauses for a moment (5 s by default), at least 15 s apart; permission
+  questions and the end of a turn post at once. An unclosed code block, or a table at the very end, waits for the rest.
+- **Follow-ups:** a reply in a thread that is running goes into the same conversation. A reply sent while a
+  permission question is open is held by the bridge and passed on after the answer.
+- **No time limit.** After 10 minutes (`AGY_RUNNING_NOTICE_SEC`) the thread is told it is still running, with a stop
+  button. "実行を停止" (stop) tells agy to cancel, which also stops its background work; if agy has not stopped within
+  30 s (`AGY_CANCEL_GRACE_SEC`) its processes are killed.
+- **Restarts:** stopping the bridge stops running agy processes. At the next start those threads are told.
+- The automatic re-sending after an empty reply, and the `AGY_TIMEOUT_SEC` cut-off, are gone.
+
+## Who may use it
+
+The bridge reacts only in **private channels where the owner (one Slack user who may instruct it) is alone**.
+
+- The top-level `owner` (a user ID) in `config.yaml` is required; the bridge does not start without it.
+- Only the owner, this app and `allowed_bots` (a list of bot user IDs, optional) may be members. Listed bots cannot
+  instruct either.
+- On every message and every button click it checks that the sender is the owner, that the channel is private and
+  that nobody else is in it. When that cannot be checked (a missing scope, for instance), it does not react.
+- Not reacting means posting nothing; the reason goes to the bridge's log (`not reacting to …`).
+- If someone joins while a run is going, that run keeps posting. With no time limit that can last long. Buttons and
+  follow-ups are refused.
+- Public channels cannot be used (people who have not joined can read them).
+- The Slack app needs the scopes `channels:read` and `groups:read`.
+- `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py` shows whether the channels qualify (it posts nothing).
 
 ## Per-channel settings (`config.yaml`)
 
@@ -156,16 +159,13 @@ Restart the bridge after changing it.
   Give `icon_emoji` as the **English name**, e.g. `":test_tube:"`. A Japanese name such as
   `:試験管:` is converted in Slack's message box, but not in the bridge's posts (made through
   the API), which then show the literal text `:試験管:`.
-- `model` / `effort`: passed straight through as agy's `--model` / `--effort` (`agy models`
-  lists the options). Some model names already bake in a reasoning tier via a `-high` /
-  `-low` suffix and conflict with `effort` if both are set. Pointing a channel at agy's
-  built-in `default-cli-project` (no workspace) plus a high-reasoning model such as
-  `gemini-3.1-pro-high` makes a plain thinking-mode chat channel with no file/tool access
-  tied to a repo.
+- `model` / `effort`: the model of the conversation. agy is given a model ID; with `effort` it is
+  `<model>-<effort>` (without `model`, the effort of the conversation's current model changes). A combination that
+  does not exist is reported with the available IDs, and nothing runs on another model.
+- `owner` (top level, required) / `allowed_bots` (top level, optional): see "Who may use it" above.
+- `project` cannot be agy's built-in `default-cli-project` (it belongs to the web UI).
 - `permission_mode`: `ask` (default) or `relaxed`. See "Isolation (bwrap) and permission_mode" below.
 - `sandbox`: additions to this channel's sandbox (`ro` / `rw` / `project_ro`). Same section.
-- `permission_throttle` (top level, optional): limits for the permission-button throttle:
-  `button_limit` (default 3) and `window_seconds` (default 600), positive integers. See the button-throttle note below.
 
 ## Isolation (bwrap) and permission_mode
 
@@ -208,16 +208,16 @@ channels:
 
 **Limits**
 
-- Read-only globs are expanded at start; scripts created afterwards are not covered.
+- Read-only globs are expanded when agy starts (each run); scripts created during a run are not covered until it ends.
 - When a protected place is a symlink, its target is protected but the link itself can be replaced (a warning is logged).
 - Protecting the `*.py` at the project root still leaves room to change behaviour by adding a module of the same name or a `__pycache__`.
 
 **`permission_mode`**
 
-- `ask` (default): as before. agy runs with `--mode accept-edits` and denied operations get permission buttons.
-- `relaxed`: agy runs with `--dangerously-skip-permissions`. **Neither prompts nor `permissions.deny` apply.** The only
-  boundary is the sandbox. Buttons, temporary grants and the denial interpretation/recovery are not used (tool failures
-  are reported as they are). Do not use it for a channel that needs a way to stop external effects.
+- `ask` (default): agy is put in its `accept-edits` mode. File edits inside the project need no confirmation;
+  commands not on the allow list, MCP tools, writes outside the project and the like are asked with Slack buttons.
+- `relaxed`: agy runs as `agy acp --dangerously-skip-permissions`. **Neither prompts nor `permissions.deny` apply.**
+  The only boundary is the sandbox. Do not use it for a channel that needs a way to stop external effects.
 
 ## Secret check on commits
 
@@ -248,177 +248,47 @@ recreating that commit (`rebase` etc.) is stopped.
 
 ## Tool permissions
 
-**Tool permissions**: there's no human present in a headless `agy -p` call to
-click "approve" on a tool-permission prompt, so this bridge runs with
-`--mode accept-edits` (in `permission_mode: ask`, the default) rather than `--dangerously-skip-permissions`. In
-testing: `accept-edits` auto-approves file edits and safe read-only shell
-commands (e.g. `ls`), but a command agy considers destructive (e.g. `rm`) is
-still denied unless it matches an allow entry, either in the project's own `permissionGrants.allow` in
-`~/.gemini/config/projects/<project-id>.json` (see "Managing permissions from
-Slack" below) or in agy's machine-wide `~/.gemini/antigravity-cli/settings.json`
-`permissions.allow` (shared by every `agy` project; the bridge never writes
-there).
+In a `permission_mode: ask` channel (the default) agy asks before doing something that is not allowed. The bridge
+turns the question into Slack buttons and answers it **inside the same turn**. agy waits as long as it takes.
 
-The match is **not** literal full-string equality, and it's **not** a bare
-binary-name allow either — confirmed by testing, it's a *token-complete
-prefix* match: `command(git diff)` matches `git diff --stat`, `git diff
-HEAD~1`, any continuation, because each already-typed token (`git`, `diff`)
-is complete and followed by a token boundary. It does **not** match
-`git diffX` (not a token boundary) or `git status` (different second
-token). A trailing `*` in an entry does **not** reliably help - tested and
-found inconsistent, so don't use it. Grow the allow-list narrowly - a whole
-subcommand prefix like `command(aws lambda)` or `command(git diff)` is fine
-and typically the useful grain, but never a bare `command(rm)` or
-`command(git)`, which would defeat the point. When agy silently skips an
-action this way, the run still comes back `status: SUCCESS` with an
-empty-looking response and a `denied_actions` field; this bridge detects that
-and appends a `:warning:` note naming the denied action to the Slack reply,
-instead of leaving you looking at a blank-seeming answer.
+| Button | Effect |
+|---|---|
+| 今回だけ許可 (allow once) | runs it this one time |
+| この会話では許可 (allow in this conversation) | the same command (the same path for a file edit, the same tool for MCP) runs without asking for the rest of the conversation |
+| 拒否 (refuse) | not run. **agy's turn ends there.** Reply in the thread to continue |
+| 実行を停止 (stop) | cancels the whole run |
 
-**Compound commands (`&&`, etc.)**: confirmed by testing, agy splits a
-compound command line on shell operators like `&&` and checks **each
-sub-command independently** against `permissions.allow` - it's not a literal
-whole-string match, and it's not a blanket "any `&&` is denied" rule either.
-`sleep 10 && aws logs ...` is denied only because `sleep 10 ...` on its own
-isn't in the allow-list (even though `command(aws logs)` matches the second
-half) - allow-listing `command(sleep)` too would make the whole line pass.
-Conversely, chaining a disallowed action onto an allowed one doesn't sneak it
-through: with only `command(echo hi)` allowed, `echo hi && touch
-/tmp/whatever` is still denied outright (and nothing runs) because `touch
-...` doesn't match anything on its own. So there's no `&&`-based bypass in
-either direction - each piece of a compound command needs its own matching
-allow entry, same as if it were run alone.
+- "Allow in this conversation" is remembered by the bridge, which answers agy "once" each time. The project's allow
+  list is not changed, so it does not apply to other conversations. Commands match exactly. Where the form cannot be
+  determined (an MCP name that cannot be split into server and tool, for instance) the button is not offered.
+- When agy asks again for something you refused in the same conversation, you are asked once more ("you refused this
+  earlier, allow it?"), then it is refused automatically (until the bridge restarts).
+- There is no button for permanent grants. The operator adds them to the project's
+  `~/.gemini/config/projects/<project-id>.json` (`permissionGrants.allow`); they apply from the next turn.
+- Buttons pressed after the run ended, or after a restart, are expired.
 
-**Note on `grep`/`sleep`/`ls` seeming inconsistent**: there's no built-in
-"safe commands are free" allowance for arbitrary shell invocations. A small
-set of dedicated tools (directory listing, file viewing/writing, etc.) skip
-the permission gate entirely because they aren't `run_command` calls at all -
-that's why simple file/directory operations tend to just work. But the
-moment agy chooses to run something as an actual shell command via
-`run_command`, it needs a matching `permissions.allow` entry regardless of
-how harmless that command is (confirmed: even a bare `grep` or `ls` invoked
-this way is denied with zero entries configured, identical to `rm`). This
-isn't something narrowing the allow-list can make worse, and it isn't new
-behavior triggered by adding entries - headless `--mode accept-edits` has
-always required an explicit match for every `run_command` call, full stop.
+### How the allow lists match
 
-## Managing permissions from Slack
-
-Acting on the project's allow list without leaving Slack:
-
-- **Buttons on a denial reply**: click 許可して再実行 to grant that entry for
-  *this conversation only* and immediately re-run the *exact same prompt*
-  against the *exact same conversation*, so you see the real result instead
-  of just "permission added, try again yourself." There is deliberately no
-  one-click permanent grant (the operator edits the project's permission file). Not
-  just `run_command` - any denial whose own message spells out the exact
-  grantable entry gets a button too (confirmed for `read_url_content`, e.g.
-  `read_url(support.yayoi-kk.co.jp)` - note that one's granted per-domain,
-  not per-URL, since that's the granularity agy itself uses).
-  - If a single turn hits **two or more distinct denials at once**, each
-    gets its own button pair *and* one more pair appears offering to grant
-    all of them together in one click - clicking the individual ones one at
-    a time would only grant one and immediately retry, likely re-hitting the
-    others.
-  - The grant is **not** torn down the instant its own retry finishes - see
-    "Temporary grant lifetime" below.
-  - A second button, 拒否, is always there too: it grants nothing and just
-    updates the message to say so, prompting you to reply in the thread with
-    what to do next. It does **not** send anything to agy - the denial
-    message already told it everything it knows, so there's nothing new to
-    report, and nudging it to "find another way" on its own only invited it
-    to work around the very thing you just said no to.
-The buttons write to that **channel's own project**'s
-`~/.gemini/config/projects/<project-id>.json` (`permissionGrants.allow`),
-preserving everything else already in the file - never to agy's global
-`~/.gemini/antigravity-cli/settings.json`. A grant approved from one channel
-is never usable from a conversation in a different project. Every
-change is logged.
+The project's `permissionGrants.allow` and `permissions.allow` / `deny` in `settings.json` are matched by agy itself
+(behaviour confirmed with `-p`). Matching is a *whole-token prefix* match: `command(git diff)` matches
+`git diff --stat` and `git diff HEAD~1`, not `git diffX` or `git status`. A trailing `*` does not work reliably; do
+not use it. A compound command (`&&` etc.) is matched part by part, and one unmatched part stops the whole line.
+Avoid bare grants such as `command(rm)` or `command(git)`.
 
 ### Keeping the agent inside its lane
 
-The agent runs as your OS user, so none of this is a hard security boundary,
-but these make the easy mistakes (and easy probing) fail loudly:
+The agent runs as your OS user, so none of this is a hard security boundary. It makes the ordinary mistakes (and
+casual probing) fail clearly.
 
-- **`permissions.deny` in `settings.json`** (deny beats allow, and deny-read
-  implies deny-write): list the bridge's own install dir, its config/state dir
-  (which holds the Slack tokens), and agy's own `settings.json`/`config`, e.g.
-  `read_file(<prefix>)`, `read_file(~/.config/agy-slack-bridge)`. `tools/install.py`
-  writes these (and the matching `write_file` denies) for you. They matter: `accept-edits`
-  does not refuse writes outside the workspace by itself (confirmed on a real agy), so
-  the deny rules are the barrier.
-  This only covers agy's built-in file tools; a shell `cat` is a *command*, so
-  it still goes through the normal grant flow. The bridge treats a deny-rule
-  block as final: no grant buttons, a "blocked by a deny rule" note instead.
-  Also worth keeping `trustedWorkspaces` down to the actual project dirs.
-- **Keep each project's allow list short.** Allow rules are prefix matches:
-  `echo` also allows `echo x > file`, `cat`/`grep`/`tail` read anything, `agy`
-  allows `agy --dangerously-skip-permissions ...`.
-- **Grant-button throttle**: more than 3 permission-button prompts in one
-  conversation within 10 minutes stops offering buttons (and says so). The limits are
-  `permission_throttle:` (`button_limit`, `window_seconds`) in `config.yaml`. Granting
-  something yourself in that conversation resets the count.
-- **A shared rules file in each project** (`.agents/rules/agent-safety-rules.md`, linked
-  by `tools/setup_agy_project.py`) covering what the sandbox cannot, in the form "get permission
-  before doing X" (looking into the bridge/agy internals, doing a refused operation another way,
-  running commands the task does not need, starting other agents, changing the rules, ...). A
-  headless run ends with its reply, so permission is asked in a reply and given in the next one.
-- **Silent denials**: agy sometimes ends a denied `run_command` step as DONE
-  with no error and no output (its stderr says "auto-denied"). The bridge
-  recovers the command from the step itself and offers the normal grant
-  button; such a step also doesn't count as progress for the empty-response
-  auto-retry. A `DIAG` line is logged when agy reports a denial the bridge
-  can't otherwise see.
-
-**Temporary grant lifetime**: a one-time grant used to be removed the
-instant its own retry finished, which turned out to be actively wrong for a
-task needing *several* different grants in sequence - by the time the
-second one got granted, the first was already gone, so a later retry that
-needed both would just deny the first one again. Instead, a `grant_once`
-entry is now tied to the conversation: it's released (and only *actually*
-removed from the project's `permissionGrants.allow` if no other conversation
-*in the same project* is also relying on the exact same entry) the next
-time that conversation has a turn with **no** fresh denial at all - the
-natural "this task is done for now" signal. As a backstop for a conversation
-that's abandoned mid-task and never comes back clean, a background sweep
-force-releases anything older than `AGY_TEMP_GRANT_MAX_AGE_SEC` (default
-3600s), checked every `AGY_TEMP_GRANT_SWEEP_INTERVAL_SEC` (default 300s). If
-the sweep fires before you're actually done, you'll just see a fresh denial
-again - click the button again, no harm done.
-
-**Caveat, confirmed by testing**: `denied_actions`/`duration_seconds`/`usage`
-in agy's result are cumulative for the whole conversation, not scoped to one
-turn - so a plain-text "一部のツール実行が権限不足で拒否されました" warning with
-no buttons can mean the conversation has an *old*, unresolved denial in its
-history rather than something that just happened (agy can silently choose
-not to retry a denied command at all, rather than trying it again and
-failing). Buttons only ever appear when agy's stream shows a *fresh*
-denial this turn - only that case has an exact command line to grant. Also,
-after clicking a button, the retry prompt sent back to agy explicitly names
-the just-granted command and tells it to run it now, rather than resending
-your original message verbatim - agy doesn't reliably retry on its own even
-once the permission is in place.
-
-This can even show up on a conversation's very first turn (confirmed by
-testing) - a tool call that ran async (`WaitMsBeforeAsync`) can have its
-permission check resolve *after* this print-mode call already captured its
-stream and returned, so there's no fresh step_update to report even though
-`denied_actions` already reflects it. The bridge only calls this "past" when
-`num_turns` is more than 1; on turn 1 it says a fresh async denial likely
-happened but couldn't be captured in time, since there's no earlier turn for
-anything to actually be "past" from.
-
-Before showing that note at all, the bridge silently resends "実行して" on
-your behalf, up to `GREY_QUESTION_AUTO_RETRIES` (2) times - a log analysis
-across every occurrence seen so far found this clears up within 2 tries every
-time (usually the very next one), since it's often just the async-timing gap
-above rather than a real, persistent denial. Bounded on purpose, not looped
-until it stops happening, to cap the cost/time of a run that's stuck for a
-real reason - only shows the note (asking you to help) once that's
-exhausted. This can never fire back-to-back with a genuine, actionable
-denial in the same turn: a fresh denial always comes with real
-`_tool_errors`, and that alone routes to the permission_errors/other_errors
-handling above (buttons and all) instead, with no auto-retry involved.
+- **`permissions.deny` in `settings.json`** (deny beats allow; a read deny implies a write deny): the bridge's install
+  directory, its config / state directory (which holds the Slack tokens) and agy's own `settings.json` / `config`.
+  `tools/install.py` writes these (and the matching `write_file` denies). They cover agy's built-in file tools only.
+  An operation stopped by a deny rule gets no buttons; the reply says so. Keeping `trustedWorkspaces` to real project
+  directories is recommended too.
+- **Keep each project's allow list short.** Rules are prefix matches: `echo` also allows `echo x > file`, `cat` /
+  `grep` / `tail` read anything, `agy` allows `agy --dangerously-skip-permissions ...`.
+- **The shared rules file** (`.agents/rules/agent-safety-rules.md`, linked by `tools/setup_agy_project.py`) tells the
+  agent, as "get permission before doing X", about what the sandbox cannot protect.
 
 ### Mermaid diagrams
 

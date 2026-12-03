@@ -10,9 +10,11 @@ Design:
   thread and the agy conversation come into existence together.
 - A reply inside an existing Slack thread continues the agy conversation
   already associated with that thread (looked up by thread_ts).
-- A reply inside a thread the bridge has no record of (e.g. a thread that
-  predates this bot, or after state was cleared) falls back to starting a
-  new agy conversation, keyed from that point on to the same thread_ts.
+- agy is driven over the Agent Client Protocol (`agy acp`, tools/agy_acp.py):
+  one process per run of a thread, which asks for permissions inside the turn,
+  streams its reply, and takes follow-up messages while it works.
+- Only the configured owner is obeyed, and only in private channels with nobody
+  else in them (tools/access.py).
 
 See README.md (quick start), docs/slack-app.md (Slack app: Socket Mode, scopes,
 event subscriptions) and docs/install.md (install, systemd unit) for setup.
@@ -22,8 +24,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import re
-import shlex
 import shutil
 import signal
 import sqlite3
@@ -41,8 +43,11 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+import access  # noqa: E402
+import agy_acp  # noqa: E402
 import cred_profiles  # noqa: E402
 import sandbox  # noqa: E402
+from agy_acp import kill_process_tree as _kill_process_tree  # noqa: E402
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -54,19 +59,24 @@ log = logging.getLogger("agy-slack-bridge")
 CONFIG_PATH = Path(os.environ.get("AGY_BRIDGE_CONFIG", "config.yaml"))
 STATE_PATH = Path(os.environ.get("AGY_BRIDGE_STATE_DB", "state.sqlite3"))
 AGY_BIN = os.environ.get("AGY_BIN", "agy")
-# Safety cap so a stuck agy invocation can't wedge the bridge forever.
-AGY_TIMEOUT_SEC = int(os.environ.get("AGY_TIMEOUT_SEC", "1200"))
-# Safety-net upper bound on how long a grant_once entry can outlive its own
-# retry, for a conversation that's abandoned mid-task and never comes back
-# to a clean turn (see _run_and_reply / ThreadStore.sweep_stale_temp_grants).
-AGY_TEMP_GRANT_MAX_AGE_SEC = int(os.environ.get("AGY_TEMP_GRANT_MAX_AGE_SEC", "3600"))
-AGY_TEMP_GRANT_SWEEP_INTERVAL_SEC = int(os.environ.get("AGY_TEMP_GRANT_SWEEP_INTERVAL_SEC", "300"))
-# Each agy project keeps its own permissionGrants.allow list in
-# ~/.gemini/config/projects/<id>.json. The bridge grants (once or
-# permanent) are written there, per project - never to agy's global
-# ~/.gemini/antigravity-cli/settings.json, which this bridge does not
-# touch at all: a grant made from one Slack channel must never become
-# usable from another channel's (different project's) conversations.
+# No limit on how long a run may take: past this, the thread is told it is still running, with a
+# stop button, and again every time this passes.
+RUNNING_NOTICE_SEC = int(os.environ.get("AGY_RUNNING_NOTICE_SEC", "600"))
+# How long agy has to answer session/cancel before its processes are killed.
+CANCEL_GRACE_SEC = int(os.environ.get("AGY_CANCEL_GRACE_SEC", "30"))
+# The reply is posted while the turn goes on: once the agent has paused for POST_IDLE_SEC, and not
+# more often than every POST_INTERVAL_SEC (questions and the end of the turn post at once).
+POST_IDLE_SEC = float(os.environ.get("AGY_POST_IDLE_SEC", "5"))
+POST_INTERVAL_SEC = float(os.environ.get("AGY_POST_INTERVAL_SEC", "15"))
+# The headless turn that creates a new conversation (see create_conversation).
+AGY_CREATE_TIMEOUT_SEC = int(os.environ.get("AGY_CREATE_TIMEOUT_SEC", "300"))
+POST_MAX_BUFFER_CHARS = 6000
+TICK_SEC = 0.5
+HELD_RETRY_SEC = 5.0
+SHUTDOWN_SETTLE_SEC = 2.0
+# Each agy project's own ~/.gemini/config/projects/<id>.json: its directory, and the permanent
+# grants (permissionGrants.allow) a person put there. The bridge only ever removes from it the
+# one-time grants an earlier version had added.
 AGY_PROJECTS_DIR = Path("~/.gemini/config/projects").expanduser()
 AGY_BRAIN_DIR = Path("~/.gemini/antigravity-cli/brain").expanduser()
 # Extensions worth auto-uploading a local file agy mentions by file:// link
@@ -407,33 +417,8 @@ def _persona_kwargs(channel_cfg: dict) -> dict:
     return kwargs
 
 
-def apply_permission_throttle(block) -> None:
-    """Top-level `permission_throttle:` in config.yaml overrides the button limits
-    (DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC). A missing key keeps the
-    built-in default; a value that is not a positive integer is ignored with a warning."""
-    global DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC
-    DENIAL_BUTTON_LIMIT = _DEFAULT_DENIAL_BUTTON_LIMIT
-    DENIAL_BUTTON_WINDOW_SEC = _DEFAULT_DENIAL_BUTTON_WINDOW_SEC
-    if not isinstance(block, dict):
-        return
-    for key in block:
-        if key not in ("button_limit", "window_seconds"):
-            log.warning("config.yaml permission_throttle: unknown key %r ignored", key)
-    def pick(key: str, default: int) -> int:
-        v = block.get(key)
-        if v is None:
-            return default
-        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-            log.warning("config.yaml permission_throttle.%s must be a positive integer, got %r; using %d",
-                        key, v, default)
-            return default
-        return v
-    DENIAL_BUTTON_LIMIT = pick("button_limit", DENIAL_BUTTON_LIMIT)
-    DENIAL_BUTTON_WINDOW_SEC = pick("window_seconds", DENIAL_BUTTON_WINDOW_SEC)
-
-
 # Settings of features that no longer exist: accepted and ignored, so an old config.yaml still starts.
-REMOVED_TOP_KEYS = ("telemetry",)
+REMOVED_TOP_KEYS = ("telemetry", "permission_throttle")
 REMOVED_CHANNEL_KEYS = ("watched_config_files", "telemetry")
 
 
@@ -441,8 +426,6 @@ def _warn_removed_keys(cfg: dict, channel_map: dict) -> None:
     for key in REMOVED_TOP_KEYS:
         if key in cfg:
             log.warning("config.yaml: %r is no longer supported and is ignored", key)
-    if "auto_grant_limit" in (cfg.get("permission_throttle") or {}):
-        log.warning("config.yaml: permission_throttle.auto_grant_limit is no longer supported and is ignored")
     for channel_id, entry in channel_map.items():
         for key in REMOVED_CHANNEL_KEYS:
             if key in (entry or {}):
@@ -450,12 +433,16 @@ def _warn_removed_keys(cfg: dict, channel_map: dict) -> None:
 
 
 PERMISSION_MODES = ("ask", "relaxed")
+# agy's built-in project without a workspace: where its web UI keeps conversations, not the bridge.
+WEB_UI_PROJECT = "default-cli-project"
 
 
 def _channel_problem(entry: dict) -> Optional[str]:
     mode = entry.get("permission_mode", "ask")
     if mode not in PERMISSION_MODES:
         return f"permission_mode は {' か '.join(PERMISSION_MODES)} です: {mode!r}"
+    if entry.get("project") == WEB_UI_PROJECT:
+        return f"project に {WEB_UI_PROJECT} は使えません（agy の Web UI 専用です）。agy のプロジェクトを指定してください"
     return sandbox.config_problem(entry.get("sandbox"))
 
 
@@ -463,10 +450,18 @@ def _is_relaxed(channel_cfg: Optional[dict]) -> bool:
     return (channel_cfg or {}).get("permission_mode") == "relaxed"
 
 
-def load_channel_map() -> dict:
+def load_config() -> dict:
+    """config.yaml, with the settings about who may use the bridge checked."""
     with CONFIG_PATH.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
-    apply_permission_throttle(cfg.get("permission_throttle"))
+    problem = access.config_problem(cfg)
+    if problem:
+        raise SystemExit(f"{problem} ({CONFIG_PATH})")
+    return cfg
+
+
+def load_channel_map(cfg: Optional[dict] = None) -> dict:
+    cfg = load_config() if cfg is None else cfg
     channel_map = cfg.get("channels") or {}
     _warn_removed_keys(cfg, channel_map)
     for channel_id, entry in channel_map.items():
@@ -482,18 +477,20 @@ def load_channel_map() -> dict:
 
 
 class ThreadStore:
-    """Maps (channel_id, thread_ts) -> agy conversation_id, and holds
-    short-lived "pending retry" records for the permission-grant buttons
-    (see _build_reply_blocks / grant_once / grant_permanent below).
+    """SQLite (not a plain JSON file) because Slack Bolt dispatches events from a worker thread
+    pool and runs write from their own threads. Holds:
 
-    Backed by sqlite (not a plain JSON file) because Slack Bolt dispatches
-    events from a worker thread pool, so writes can race.
+    - threads: (channel_id, thread_ts) -> agy conversation_id
+    - conversation_grants: what the owner allowed for one conversation (answered by the bridge)
+    - active_runs: threads with a run in progress, to report them after a restart
+    - temp_grants: left over from earlier versions, which wrote one-time grants into the project's
+      permission file; released once at startup (see take_temp_grants)
     """
 
     def __init__(self, path: Path):
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.execute(
+        for ddl in (
             """CREATE TABLE IF NOT EXISTS threads (
                 channel_id TEXT NOT NULL,
                 thread_ts TEXT NOT NULL,
@@ -501,184 +498,92 @@ class ThreadStore:
                 project_id TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (channel_id, thread_ts)
-            )"""
-        )
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS pending_retries (
-                retry_id TEXT PRIMARY KEY,
+            )""",
+            """CREATE TABLE IF NOT EXISTS conversation_grants (
+                conversation_id TEXT NOT NULL,
+                entry TEXT NOT NULL,
+                granted_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (conversation_id, entry)
+            )""",
+            """CREATE TABLE IF NOT EXISTS active_runs (
                 channel_id TEXT NOT NULL,
                 thread_ts TEXT NOT NULL,
-                project_id TEXT NOT NULL,
-                conversation_id TEXT,
-                prompt_text TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )"""
-        )
-        self._conn.execute(
+                started_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (channel_id, thread_ts)
+            )""",
             """CREATE TABLE IF NOT EXISTS temp_grants (
                 conversation_id TEXT NOT NULL,
                 entry TEXT NOT NULL,
                 granted_at TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (conversation_id, entry)
-            )"""
-        )
+            )""",
+        ):
+            self._conn.execute(ddl)
         self._conn.commit()
 
-    def get(self, channel_id: str, thread_ts: str) -> Optional[str]:
+    def _write(self, sql: str, args: tuple = ()) -> None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT conversation_id FROM threads WHERE channel_id=? AND thread_ts=?",
-                (channel_id, thread_ts),
-            ).fetchone()
-            return row[0] if row else None
+            self._conn.execute(sql, args)
+            self._conn.commit()
+
+    def _read(self, sql: str, args: tuple = ()) -> list:
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
+
+    def get(self, channel_id: str, thread_ts: str) -> Optional[str]:
+        rows = self._read("SELECT conversation_id FROM threads WHERE channel_id=? AND thread_ts=?",
+                          (channel_id, thread_ts))
+        return rows[0][0] if rows else None
 
     def put(self, channel_id: str, thread_ts: str, conversation_id: str, project_id: str) -> None:
+        self._write(
+            """INSERT INTO threads (channel_id, thread_ts, conversation_id, project_id, updated_at)
+               VALUES (?, ?, ?, ?, datetime('now'))
+               ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
+                 conversation_id=excluded.conversation_id,
+                 project_id=excluded.project_id,
+                 updated_at=excluded.updated_at""",
+            (channel_id, thread_ts, conversation_id, project_id))
+
+    def add_grant(self, conversation_id: str, entry: str) -> None:
+        self._write("INSERT OR IGNORE INTO conversation_grants (conversation_id, entry) VALUES (?, ?)",
+                    (conversation_id, entry))
+
+    def has_grant(self, conversation_id: str, entry: str) -> bool:
+        return bool(self._read("SELECT 1 FROM conversation_grants WHERE conversation_id=? AND entry=?",
+                               (conversation_id, entry)))
+
+    def begin_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("INSERT OR REPLACE INTO active_runs (channel_id, thread_ts) VALUES (?, ?)",
+                    (channel_id, thread_ts))
+
+    def end_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("DELETE FROM active_runs WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+
+    def take_interrupted_runs(self) -> "list[tuple[str, str]]":
+        """Runs that never ended (the bridge stopped under them). Returned once."""
         with self._lock:
-            self._conn.execute(
-                """INSERT INTO threads (channel_id, thread_ts, conversation_id, project_id, updated_at)
-                   VALUES (?, ?, ?, ?, datetime('now'))
-                   ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
-                     conversation_id=excluded.conversation_id,
-                     project_id=excluded.project_id,
-                     updated_at=excluded.updated_at""",
-                (channel_id, thread_ts, conversation_id, project_id),
-            )
+            rows = self._conn.execute("SELECT channel_id, thread_ts FROM active_runs").fetchall()
+            self._conn.execute("DELETE FROM active_runs")
             self._conn.commit()
+        return [(r[0], r[1]) for r in rows]
 
-    def put_retry(self, retry_id: str, channel_id: str, thread_ts: str, project_id: str,
-                   conversation_id: Optional[str], prompt_text: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                """INSERT OR REPLACE INTO pending_retries
-                   (retry_id, channel_id, thread_ts, project_id, conversation_id, prompt_text, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, datetime('now'))""",
-                (retry_id, channel_id, thread_ts, project_id, conversation_id, prompt_text),
-            )
-            self._conn.commit()
-
-    def get_retry(self, retry_id: str) -> Optional[dict]:
-        with self._lock:
-            row = self._conn.execute(
-                """SELECT channel_id, thread_ts, project_id, conversation_id, prompt_text
-                   FROM pending_retries WHERE retry_id=?""",
-                (retry_id,),
-            ).fetchone()
-        if not row:
-            return None
-        return {
-            "channel_id": row[0], "thread_ts": row[1], "project_id": row[2],
-            "conversation_id": row[3], "prompt_text": row[4],
-        }
-
-    def delete_retry(self, retry_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM pending_retries WHERE retry_id=?", (retry_id,))
-            self._conn.commit()
-
-    def add_temp_grant(self, conversation_id: str, entry: str) -> None:
-        """Records that `entry` is temporarily granted for `conversation_id`,
-        so release can be deferred (see clear_temp_grants /
-        sweep_stale_temp_grants) instead of happening right after the one
-        retry that needed it - a second grant for a *different* entry in
-        the same conversation must not undo this one."""
-        with self._lock:
-            self._conn.execute(
-                """INSERT INTO temp_grants (conversation_id, entry, granted_at)
-                   VALUES (?, ?, datetime('now'))
-                   ON CONFLICT(conversation_id, entry) DO UPDATE SET granted_at=excluded.granted_at""",
-                (conversation_id, entry),
-            )
-            self._conn.commit()
-
-    def promote_temp_grant(self, project_id: str, entry: str) -> None:
-        """Forgets every temp-grant record for `entry` in this project, because
-        the entry was just made permanent. Without this, the clean-turn
-        release / stale sweep would later remove it from the project's
-        allow list as if it were still only a one-time grant, silently
-        revoking the permanent one."""
-        with self._lock:
-            self._conn.execute(
-                """DELETE FROM temp_grants WHERE entry=? AND conversation_id IN
-                   (SELECT conversation_id FROM threads WHERE project_id=?)""",
-                (entry, project_id),
-            )
-            self._conn.commit()
-
-    def clear_temp_grants(self, conversation_id: str, project_id: str, keep=()) -> list[str]:
-        """Releases every temp grant recorded for this conversation, and
-        returns the subset now safe to actually remove from that project's
-        own permissionGrants.allow - i.e. no *other* conversation **in the
-        same project** still holds the same entry. Scoped to project_id
-        (passed by the caller, who already knows it) rather than
-        machine-wide, since each project now has its own grant file - a
-        same-named entry held by some other project is irrelevant here.
-        Entries in `keep` stay recorded (released later by the age sweep)."""
+    def take_temp_grants(self) -> "list[tuple[str, str]]":
+        """(project_id, entry) of one-time grants an earlier version wrote into project permission
+        files and had not released yet. Returned once: they must not become permanent."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT entry FROM temp_grants WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchall()
-            entries = [r[0] for r in rows if r[0] not in keep]
-            if not entries:
-                return []
-            self._conn.executemany("DELETE FROM temp_grants WHERE conversation_id=? AND entry=?",
-                                   [(conversation_id, e) for e in entries])
+                """SELECT DISTINCT th.project_id, t.entry FROM temp_grants t
+                   JOIN threads th ON th.conversation_id = t.conversation_id""").fetchall()
+            orphans = self._conn.execute(
+                """SELECT entry FROM temp_grants WHERE conversation_id NOT IN
+                   (SELECT conversation_id FROM threads)""").fetchall()
+            self._conn.execute("DELETE FROM temp_grants")
             self._conn.commit()
-            to_revoke = []
-            for entry in entries:
-                remaining = self._conn.execute(
-                    """SELECT COUNT(*) FROM temp_grants t
-                       JOIN threads th ON th.conversation_id = t.conversation_id
-                       WHERE t.entry=? AND th.project_id=?""",
-                    (entry, project_id),
-                ).fetchone()[0]
-                if remaining == 0:
-                    to_revoke.append(entry)
-            return to_revoke
+        for (entry,) in orphans:
+            log.error("temp grant %r has no known project: remove it from the permission file by hand", entry)
+        return [(r[0], r[1]) for r in rows]
 
-    def sweep_stale_temp_grants(self, max_age_seconds: int) -> list[tuple[str, str]]:
-        """Safety net for a conversation that never comes back to a clean
-        turn (abandoned mid-task, etc.) - force-releases anything older
-        than max_age_seconds, with the same same-project cross-conversation
-        check as clear_temp_grants. Returns (project_id, entry) pairs - the
-        project_id is recovered via a join against `threads` (temp_grants
-        itself only ever stored conversation_id), so a grant whose thread
-        row is somehow gone can't be resolved to a file and is skipped
-        rather than guessed at."""
-        with self._lock:
-            rows = self._conn.execute(
-                """SELECT t.conversation_id, t.entry, th.project_id FROM temp_grants t
-                   LEFT JOIN threads th ON th.conversation_id = t.conversation_id
-                   WHERE (strftime('%s','now') - strftime('%s', t.granted_at)) > ?""",
-                (max_age_seconds,),
-            ).fetchall()
-            if not rows:
-                return []
-            self._conn.executemany(
-                "DELETE FROM temp_grants WHERE conversation_id=? AND entry=?",
-                [(cid, entry) for cid, entry, _ in rows],
-            )
-            self._conn.commit()
-            to_revoke = []
-            seen: set[tuple[str, str]] = set()
-            for _, entry, project_id in rows:
-                if project_id is None:
-                    log.error("temp grant %r has no resolvable project_id (thread row missing) - "
-                              "leaving it unrevoked", entry)
-                    continue
-                key = (project_id, entry)
-                if key in seen:
-                    continue
-                seen.add(key)
-                remaining = self._conn.execute(
-                    """SELECT COUNT(*) FROM temp_grants t
-                       JOIN threads th ON th.conversation_id = t.conversation_id
-                       WHERE t.entry=? AND th.project_id=?""",
-                    (entry, project_id),
-                ).fetchone()[0]
-                if remaining == 0:
-                    to_revoke.append((project_id, entry))
-            return to_revoke
 
 class ProjectPermissionsFile:
     """Read-modify-write helper for one agy project's own
@@ -772,168 +677,9 @@ class ProjectPermissionsFile:
         return True
 
 
-class KeyedLocks:
-    """One lock per (channel_id, thread_ts) so two quick messages in the same
-    thread can't run agy concurrently and cross-talk on the same conversation.
-    Different threads/channels still run fully in parallel."""
-
-    def __init__(self):
-        self._locks: dict[tuple[str, str], threading.Lock] = {}
-        self._guard = threading.Lock()
-
-    def get(self, key: tuple[str, str]) -> threading.Lock:
-        with self._guard:
-            return self._locks.setdefault(key, threading.Lock())
-
-
 # Slack auto-clears an assistant status after 2 minutes of silence; agy can
-# easily run longer than that (we've seen many minutes on real tasks), so
-# it needs to be refreshed periodically rather than set once.
+# easily run longer than that, so it is refreshed while a run is in progress.
 STATUS_REFRESH_SEC = 90
-
-
-def _run_with_status(client, channel_id: str, thread_ts: str, status_text: str,
-                      persona_kwargs: dict, fn, *args, **kwargs):
-    """Show a Slack "is thinking..." style status in the thread for as long
-    as fn() is running. Best-effort: a failure to set/refresh the status
-    never blocks or fails the actual agy call."""
-    def set_status():
-        try:
-            client.assistant_threads_setStatus(
-                channel_id=channel_id, thread_ts=thread_ts, status=status_text,
-                **persona_kwargs,
-            )
-        except Exception:
-            log.warning("failed to set assistant status", exc_info=True)
-
-    stop_event = threading.Event()
-
-    def keep_alive():
-        while not stop_event.wait(STATUS_REFRESH_SEC):
-            set_status()
-
-    set_status()
-    refresher = threading.Thread(target=keep_alive, daemon=True)
-    refresher.start()
-    try:
-        return fn(*args, **kwargs)
-    finally:
-        stop_event.set()
-        refresher.join(timeout=1)
-
-
-def _describe_tool_error(err: dict) -> str:
-    """Render one entry of run_agy()'s _tool_errors as a short, readable line
-    (backtick-quoted so Slack shows it as inline code, not mangled markdown)."""
-    tool_name = err.get("tool_name") or "?"
-    params = err.get("parameters") or {}
-    detail = (params.get("CommandLine") or params.get("FilePath") or params.get("Path")
-              or params.get("TargetFile") or params.get("Url"))
-    if detail is None and params:
-        detail = json.dumps(params, ensure_ascii=False)
-    head = f"`{tool_name}`: `{detail}`" if detail else f"`{tool_name}`"
-
-    message = err.get("message") or ""
-    if "denied permission" in message.lower():
-        return head  # the grant button / surrounding text already covers this one
-
-    # Not a permission issue (e.g. a file edit whose target text no longer
-    # matches the file) - the reason itself is the useful part here, so
-    # include it instead of leaving just the target name.
-    reason = message.split("\nDo not attempt to circumvent")[0].strip()
-    return f"{head} — {reason}" if reason else head
-
-
-# Some tool kinds spell out the exact grantable permissions.allow entry
-# right in their own denial message, e.g. read_url_content's:
-#   'user denied permission for read_url(support.yayoi-kk.co.jp)'
-# (confirmed by testing against a live denial) - trust that instead of
-# guessing the syntax per tool kind ourselves.
-_ENTRY_IN_MESSAGE_RE = re.compile(r"\b([a-z_]+\([^()]*\))")
-def _is_permission_error(err: dict) -> bool:
-    """Distinguishes a genuine permission denial (grantable via
-    permissions.allow) from some other tool failure - e.g.
-    replace_file_content failing because its target text didn't match the
-    file's *current* content, or read_file failing because the model
-    itself gave a wrong/nonexistent path, which are real bugs elsewhere,
-    not a permission problem.
-
-    Checks for the specific phrase "denied permission", not just
-    "permission" - confirmed live that a bare substring check is too loose
-    and produces false positives: a read_file failure's own message
-    ("declaring permissions: ... convert tool call for permissions: ...
-    failed to read file: stat ...: no such file or directory") mentions
-    "permissions" in its internal plumbing description, with nothing to do
-    with an actual denial, and got wrongly classified as one - shown with
-    the "権限不足で拒否されました" wording and a "click the button below"
-    instruction, but no button, since _grantable_entry correctly found
-    nothing grantable in it. Every confirmed real denial's message
-    literally says "user denied permission ..." (to run a command, or for
-    read_file(...)/read_url(...)), so anchor on that instead."""
-    return "denied permission" in (err.get("message") or "").lower()
-
-
-def _is_deny_rule_error(err: dict) -> bool:
-    """A hard block from a permissions.deny rule (e.g. the bridge's own
-    source/config, off limits to agents). Not grantable - deny beats allow -
-    so it must get neither buttons nor the "not a permission problem" text."""
-    return "deny rule" in (err.get("message") or "").lower()
-
-
-def _stuck_denial_reason(err: dict, permissions: "ProjectPermissionsFile", project_id: str) -> Optional[str]:
-    """For a run_command denial that *looks* like an ordinary permission
-    gap (passes _is_permission_error) but almost certainly isn't - clicking
-    "grant and retry" can't fix either case, so it shouldn't get a button:
-
-    - The command doesn't even parse as a shell command (e.g. an unclosed
-      quote). Confirmed by testing: agy reports this with the exact same
-      "auto-denied, needs permission" wording as a genuine denial - it
-      can't tell "malformed" from "not yet granted" apart either. Almost
-      always means the model's own output got cut off mid-string while
-      writing a long argument (e.g. a long commit message); re-running the
-      same (truncated) text verbatim can never succeed.
-    - The exact command is already in permissions.allow. Whatever's wrong,
-      it isn't a missing grant - re-granting what's already granted does
-      nothing. (Confirmed live: a previously-granted, unmodified command
-      kept failing identically across multiple grant/retry cycles.)
-    """
-    if err.get("tool_name") != "run_command":
-        return None
-    cmd = (err.get("parameters") or {}).get("CommandLine")
-    if not cmd:
-        return None
-    try:
-        list(shlex.shlex(cmd, posix=True, punctuation_chars=True))
-    except ValueError:
-        return ("コマンドの構文が壊れています（例: 引用符が閉じていない）。"
-                "モデルの出力が途中で切れた可能性が高く、同じ内容を再試行しても直りません。")
-    grantable = _grantable_entry(err)
-    if grantable and grantable["entry"] in permissions.list_entries(project_id):
-        return "このコマンドはすでに許可リストに入っています。権限不足ではなく、別の理由で失敗しています。"
-    return None
-
-
-def _grantable_entry(err: dict) -> Optional[dict]:
-    """Figures out the literal permissions.allow entry that would have let
-    one run_agy() tool error through, plus a short human-readable
-    description of what it was trying to do (for confirm dialogs / retry
-    prompts). Returns None if we can't tell - that error just stays
-    text-only, no button."""
-    tool_name = err.get("tool_name")
-    params = err.get("parameters") or {}
-
-    if tool_name == "run_command":
-        cmd = params.get("CommandLine")
-        if not cmd:
-            return None
-        return {"entry": f"command({cmd})", "describe": cmd}
-
-    m = _ENTRY_IN_MESSAGE_RE.search(err.get("message") or "")
-    if not m:
-        return None
-    entry = m.group(1)
-    describe = params.get("Url") or params.get("FilePath") or params.get("Path") or entry
-    return {"entry": entry, "describe": describe}
 
 
 def _project_root(project_id: str) -> Optional[Path]:
@@ -1092,37 +838,6 @@ def _extract_uploadable_files(response_text: str, project_id: str, conversation_
     return found
 
 
-def _descendant_pids(pid: int) -> list[int]:
-    children: dict[int, list[int]] = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/stat", encoding="utf-8") as f:
-                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            continue
-        children.setdefault(ppid, []).append(int(entry))
-    found, stack = [], [pid]
-    while stack:
-        for child in children.get(stack.pop(), []):
-            found.append(child)
-            stack.append(child)
-    return found
-
-
-def _kill_process_tree(pid: int) -> None:
-    """Kills agy and everything it started. Tool children (e.g. a script that
-    opens a local OAuth callback server) can call setsid and survive a plain
-    kill of agy, then keep holding their ports and files."""
-    targets = _descendant_pids(pid) + [pid]
-    for target in targets:
-        try:
-            os.kill(target, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
 def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
     """Trailing slice of agy's stdout for crash diagnostics."""
     tail = "\n".join((stdout or "").splitlines()[-lines:])
@@ -1141,194 +856,42 @@ def _sandboxed(cmd: list, root: Optional[Path], sandbox_cfg: Optional[dict]) -> 
 SANDBOX_FAILED_PREFIX = "隔離(bwrap)を用意できないため agy を実行しません"
 
 
-def run_agy(text: str, project_id: str, conversation_id: Optional[str],
-            model: Optional[str] = None, effort: Optional[str] = None,
-            permissions: Optional["ProjectPermissionsFile"] = None,
-            channel_cfg: Optional[dict] = None) -> dict:
-    # --output-format json only gives denied_actions as a bare
-    # {"action": "command", "display_name": "RunCommand"} - not what was
-    # actually denied. stream-json emits a step_update per tool call, so a
-    # denied one carries the exact command line / file path / etc. Parse
-    # that stream ourselves and fold the detail into the final result dict
-    # under "_tool_errors" for the caller to report.
-    cmd = [
-        AGY_BIN, "-p", text,
-        "--project", project_id,
-        "--output-format", "stream-json",
-        "--print-timeout", "0",
-    ]
-    # relaxed: agy asks nothing. The boundary is the sandbox below, which both modes run in.
-    relaxed = _is_relaxed(channel_cfg)
-    cmd += ["--dangerously-skip-permissions"] if relaxed else ["--mode", "accept-edits"]
-    if conversation_id:
-        cmd += ["--conversation", conversation_id]
-    if model:
-        cmd += ["--model", model]
-    if effort:
-        cmd += ["--effort", effort]
-    log.info("running agy for project=%s conversation=%s", project_id, conversation_id or "(new)")
-    # agy's shell tool starts in the process's working directory. Without this it is the
-    # bridge's own (the install dir under systemd), so relative paths and
-    # `scratch/` would act on the install dir instead of the project.
-    root = _project_root(project_id)
-    if root is not None and not root.is_dir():
-        root = None
-    boxed = _sandboxed(cmd, root, (channel_cfg or {}).get("sandbox"))
-    child = subprocess.Popen(boxed, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             cwd=str(root) if root is not None else None)
+# What is sent to agy to create a conversation tied to the project: `agy acp` itself can only
+# create them in the built-in CLI project (which is the web UI's), so one short headless turn
+# makes the conversation, and ACP loads it.
+CONVERSATION_SEED_TEXT = "これは会話を始めるための準備です。ツールは使わず、「OK」とだけ返してください。"
+
+
+def create_conversation(project_id: str, root: Path, channel_cfg: dict) -> str:
+    """A new agy conversation belonging to `project_id`. Raises RuntimeError."""
+    cmd = [AGY_BIN, "-p", CONVERSATION_SEED_TEXT, "--project", project_id,
+           "--output-format", "stream-json", "--print-timeout", "0"]
+    if channel_cfg.get("model"):
+        cmd += ["--model", channel_cfg["model"]]
+    if channel_cfg.get("effort"):
+        cmd += ["--effort", channel_cfg["effort"]]
+    boxed = _sandboxed(cmd, root, channel_cfg.get("sandbox"))
+    child = subprocess.Popen(boxed, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, cwd=str(root))
     try:
-        out, err = child.communicate(timeout=AGY_TIMEOUT_SEC)
+        out, err = child.communicate(timeout=AGY_CREATE_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
         _kill_process_tree(child.pid)
         child.communicate()
-        raise RuntimeError(f"agy timed out after {AGY_TIMEOUT_SEC}s")
-    proc = subprocess.CompletedProcess(cmd, child.returncode, out, err)
-    if proc.returncode != 0:
-        # stderr is often empty on a crash; the stream-json stdout up to that
-        # point (last tool call / step) is the only trace of what agy was
-        # doing. Log it, but keep it out of the exception text, which
-        # _agy_failure_text pattern-matches.
-        log.error("agy exited %s; last stdout:\n%s", proc.returncode, _stdout_tail(proc.stdout))
-
+        raise RuntimeError(f"agy did not create a conversation within {AGY_CREATE_TIMEOUT_SEC}s")
     result = None
-    tool_errors = []
-    tool_steps = set()
-    raw_tool_events = []  # kept only for diagnostics (see _run_and_reply)
-    last_tool_step: dict = {}
-    error_steps: list = []  # step index of each entry in tool_errors
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in out.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            continue  # stray non-JSON line; the real payload is line-delimited JSON
-        if event.get("event") == "result":
-            result = event.get("result")
-        elif event.get("event") == "step_update":
-            step = event.get("step_update", {})
-            if step.get("step_type") == "tool":
-                raw_tool_events.append(step)
-                last_tool_step[step.get("step_index")] = step
-                # Only steps that actually finished count as progress -
-                # denied/cancelled ones (an agent probing for what it can
-                # get away with) must not keep the auto-retry going.
-                if step.get("state") == "DONE":
-                    tool_steps.add(step.get("step_index"))
-                else:
-                    tool_steps.discard(step.get("step_index"))
-            if step.get("state") == "ERROR" and step.get("step_type") == "tool":
-                info = step.get("tool_info", {})
-                tool_errors.append({
-                    "tool_name": step.get("tool_name"),
-                    "parameters": info.get("parameters"),
-                    "message": (info.get("error") or {}).get("message"),
-                })
-                error_steps.append(step.get("step_index"))
-
-    # A denial that the *same command* later got past in this run (it ran and produced output)
-    # is history, not an open request: reporting it would show finished work as waiting for an
-    # approval. A denial the person still has to decide stays (the hook keeps denying a changed
-    # script until it is approved, so that case never gets a later success).
-    succeeded: dict = {}
-    for idx, st in last_tool_step.items():
-        info = st.get("tool_info") or {}
-        c = (info.get("parameters") or {}).get("CommandLine")
-        if (st.get("tool_name") == "run_command" and st.get("state") == "DONE"
-                and "output" in info and c and isinstance(idx, int)):
-            succeeded[c] = max(succeeded.get(c, -1), idx)
-    if succeeded:
-        kept = []
-        for err, idx in zip(tool_errors, error_steps):
-            c = (err.get("parameters") or {}).get("CommandLine")
-            if (err.get("tool_name") == "run_command" and c in succeeded
-                    and isinstance(idx, int) and succeeded[c] > idx):
-                log.info("dropping a denial of %r: the same command succeeded later in this run", c)
-                continue
-            kept.append(err)
-        tool_errors[:] = kept
-
-    if proc.returncode != 0 and result is None:
-        raise RuntimeError(f"agy exited {proc.returncode}: {proc.stderr.strip()[-2000:]}")
-    if result is None:
-        raise RuntimeError(f"agy produced no result event: {proc.stdout[-2000:]}")
-
-    # Confirmed by testing: a denied command normally comes back as an ERROR
-    # step carrying the command, but *sometimes* (same command, seemingly a
-    # race in agy's async permission check) as a step that just ends DONE
-    # with no error and - unlike every command that actually ran, which
-    # carries "output" - no output either, while agy's stderr says the
-    # command was "auto-denied". That silent form used to leave us with
-    # neither a button nor even the command. It's recoverable from the
-    # step's own parameters, so report it like the loud form.
-    #
-    # But "no output" is structurally ambiguous: a command that's silent on
-    # *success* (git add, git status -s/git diff with nothing to report,
-    # rm -f, ...) looks identical to one that never ran because it was
-    # denied - both simply lack an "output" key. Confirmed live: granting
-    # an already-silent command and retrying kept reporting it as denied
-    # again, forever, even though (being silent on success) there's no way
-    # to tell from this step alone that it didn't just quietly succeed. If
-    # the command is already in permissions.allow, a fresh denial of the
-    # exact same text is far less likely than it simply having run and said
-    # nothing - so skip the inference for those and let them count as the
-    # progress they almost certainly are, instead of looping a grant that
-    # can't fix a command that was never actually the problem.
-    already_allowed = set(permissions.list_entries(project_id)) if permissions else set()
-    # A run that ends in an error (non-zero exit, a result with status ERROR) right after a
-    # tool step was soft-denied leaves the same silent step, but agy's stderr then carries only
-    # the error, not "auto-denied". The step in flight when the run ended is the one: report
-    # it like the loud form, but only that last step (denied_actions is cumulative, so it
-    # alone says nothing about this run).
-    ended_in_error = proc.returncode != 0 and bool(result.get("denied_actions"))
-    last_idx = max(last_tool_step) if last_tool_step else None
-    if not relaxed and ("auto-denied" in proc.stderr or ended_in_error):
-        for idx, step in last_tool_step.items():
-            if "auto-denied" not in proc.stderr and idx != last_idx:
-                continue
-            info = step.get("tool_info") or {}
-            # An MCP call headless agy auto-denied: the same silent form (DONE, no output),
-            # with the stderr naming the "mcp" permission. The server/tool are in the
-            # parameters, so report it like the loud form (message carries mcp(server/tool),
-            # which _grantable_entry reads) and the grant button appears.
-            if (step.get("tool_name") == "call_mcp_tool" and step.get("state") == "DONE"
-                    and "output" not in info and 'required the "mcp" permission' in proc.stderr):
-                p = info.get("parameters") or {}
-                server, tool = p.get("ServerName"), p.get("ToolName")
-                if server and tool and f"mcp({server}/{tool})" not in already_allowed:
-                    tool_errors.append({
-                        "tool_name": "call_mcp_tool",
-                        "parameters": p,
-                        "message": f'permission check failed for mcp "{server}/{tool}": '
-                                   f"user denied permission for mcp({server}/{tool})\n"
-                                   "(inferred: agy auto-denied the MCP call in headless mode)",
-                    })
-                    tool_steps.discard(idx)
-                continue
-            cmd = (info.get("parameters") or {}).get("CommandLine")
-            if not (step.get("tool_name") == "run_command" and step.get("state") == "DONE"
-                    and "output" not in info and cmd):
-                continue
-            if f"command({cmd})" in already_allowed:
-                continue  # almost certainly a silent success, not a denial
-            why = ("agy ended the step DONE with no output, and auto-denied it"
-                   if "auto-denied" in proc.stderr else
-                   "the run ended in an error right after this command ended DONE with no output")
-            tool_errors.append({
-                "tool_name": "run_command",
-                "parameters": info.get("parameters"),
-                "message": f'permission check failed for unsandboxed "{cmd}": '
-                           f"user denied permission to run command:\n{cmd}\n(inferred: {why})",
-            })
-            tool_steps.discard(idx)  # a denied command is not progress
-
-    result["_tool_errors"] = tool_errors
-    result["_tool_steps"] = len(tool_steps)
-    result["_tool_events"] = raw_tool_events
-    result["_stderr"] = proc.stderr.strip()[-1500:]
-    result["_exit_code"] = proc.returncode
-    return result
+            continue
+        if isinstance(event, dict) and event.get("event") == "result":
+            result = event.get("result") or {}
+    if child.returncode != 0 or not result or result.get("status") != "SUCCESS" or not result.get("conversation_id"):
+        log.error("creating a conversation failed (exit %s); last stdout:\n%s", child.returncode, _stdout_tail(out))
+        reason = (result or {}).get("error") or err.strip()[-2000:] or f"exit {child.returncode}"
+        raise RuntimeError(f"agy could not create a conversation: {reason}")
+    return result["conversation_id"]
 
 
 def _text_to_section_blocks(text: str, chunk_size: int = 2900) -> list[dict]:
@@ -1339,14 +902,29 @@ def _text_to_section_blocks(text: str, chunk_size: int = 2900) -> list[dict]:
     return [{"type": "section", "text": {"type": "mrkdwn", "text": c}} for c in chunks]
 
 
+def _button(label: str, action_id: str, value: dict, style: Optional[str] = None) -> dict:
+    button = {"type": "button", "text": {"type": "plain_text", "text": label},
+              "action_id": action_id, "value": json.dumps(value)}
+    if style:
+        button["style"] = style
+    return button
+
+
+def _permission_blocks(text: str, run_id: str, request_id: str, entry: Optional[str]) -> list[dict]:
+    """The question and its buttons. A button carries only ids (Slack caps a value at 2000 chars,
+    and the answer must be about exactly the request shown)."""
+    value = {"run": run_id, "req": request_id}
+    elements = [_button("今回だけ許可", "perm_once", value, "primary")]
+    if entry:
+        elements.append(_button("この会話では許可", "perm_conversation", value))
+    elements += [_button("拒否", "perm_deny", value), _button("実行を停止", "run_stop", value, "danger")]
+    return _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"perm_{request_id}",
+                                             "elements": elements}]
+
+
 # Entries the person refused with the "拒否" button, per conversation: asked for again in the same
-# conversation they are refused without a button (until restart).
+# conversation they get one "allow after all?" question, then are refused (until restart).
 _USER_DENIED: dict = {}
-
-
-# Entries a refused-earlier question was already asked about, per conversation: the "you refused
-# this earlier, allow it?" button is offered once per entry (an agent that keeps asking would
-# otherwise bring a button back every turn).
 _REFUSAL_ASKED: dict = {}
 
 
@@ -1360,150 +938,6 @@ def _forget_user_denial(conversation_id: Optional[str], entries: list) -> None:
 def _remember_user_denial(conversation_id: Optional[str], entries: list) -> None:
     if conversation_id:
         _USER_DENIED.setdefault(conversation_id, set()).update(e for e in entries if isinstance(e, str))
-
-
-def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: str,
-                        refused_entries: "set[str] | frozenset" = frozenset(),
-                        base_blocks: "list[dict] | None" = None) -> list[dict]:
-    """Reply blocks for a turn that hit at least one grantable denial: the
-    text as usual, plus one pair of grant/retry buttons per distinct
-    denied entry, and - only when 2 or more distinct entries showed up in
-    this *same* turn - one more pair of "grant all of these at once"
-    buttons, since clicking the individual ones one at a time would only
-    ever grant one and immediately re-run the whole prompt, possibly
-    hitting the others all over again. Denials we can't map to a
-    permissions.allow entry (see _grantable_entry) stay text-only. An entry in
-    `refused_entries` (the person refused it earlier in this conversation) gets only an
-    "allow after all" button, and is left out of the grant-all pair. `base_blocks`, when given,
-    replaces the section blocks made from `outgoing_text` (a reply shown as markdown blocks)."""
-    blocks = list(base_blocks) if base_blocks is not None else _text_to_section_blocks(outgoing_text)
-    entries: list[dict] = []
-    seen: set[str] = set()
-    for err in tool_errors:
-        grantable = _grantable_entry(err)
-        if not grantable or grantable["entry"] in seen:
-            continue
-        seen.add(grantable["entry"])
-        entries.append(grantable)
-        if len(entries) >= 9:  # stay well under Slack's block-count limit
-            break
-
-    for i, g in enumerate(entries):
-        entry, describe = g["entry"], g["describe"]
-        value = json.dumps({"retry_id": retry_id, "entries": [entry], "describe": describe})
-        if entry in refused_entries:
-            blocks.append({
-                "type": "actions",
-                "block_id": f"perm_{i}_{retry_id}",
-                "elements": [{
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "やはり許可して再実行"},
-                    "style": "primary",
-                    "action_id": "grant_once",
-                    "value": value,
-                }],
-            })
-            continue
-        blocks.append({
-            "type": "actions",
-            "block_id": f"perm_{i}_{retry_id}",
-            "elements": [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "許可して再実行"},
-                    "style": "primary",
-                    "action_id": "grant_once",
-                    "value": value,
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "拒否"},
-                    "action_id": "deny_grant",
-                    "value": value,
-                },
-            ],
-        })
-    entries = [g for g in entries if g["entry"] not in refused_entries]
-    if len(entries) >= 2:
-        all_entries = [g["entry"] for g in entries]
-        all_describe = " / ".join(g["describe"] for g in entries)
-        value = json.dumps({"retry_id": retry_id, "entries": all_entries, "describe": all_describe})
-        blocks.append({
-            "type": "actions",
-            "block_id": f"perm_all_{retry_id}",
-            "elements": [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": f"表示された{len(entries)}件を全部許可して再実行"},
-                    "style": "primary",
-                    "action_id": "grant_once",
-                    "value": value,
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": f"表示された{len(entries)}件を全部拒否"},
-                    "action_id": "deny_grant",
-                    "value": value,
-                },
-            ],
-        })
-
-    return blocks
-
-
-GREY_QUESTION_AUTO_RETRIES = 2
-# The model (esp. the Flash tier) sometimes ends a turn with an empty response
-# right after a tool result, mid-task. If the turn still ran tools, the task
-# is progressing and the nudge is doing its job, so that doesn't spend the
-# budget above - only a hard cap of its own.
-GREY_QUESTION_PROGRESS_RETRIES = 5
-# Permission buttons are a way for the agent to get a human to approve
-# something, so an agent can (and one did: it read this file, then ran
-# throwaway commands purely to make buttons appear) provoke denials on
-# purpose. After this many button-bearing denials in a conversation within
-# the window - without the user granting anything in between (see
-# _reset_denial_throttle) - stop offering buttons and say so instead.
-_DEFAULT_DENIAL_BUTTON_LIMIT = 3
-_DEFAULT_DENIAL_BUTTON_WINDOW_SEC = 600
-# Overridable in config.yaml under `permission_throttle:` (see apply_permission_throttle).
-DENIAL_BUTTON_LIMIT = _DEFAULT_DENIAL_BUTTON_LIMIT
-DENIAL_BUTTON_WINDOW_SEC = _DEFAULT_DENIAL_BUTTON_WINDOW_SEC
-_denial_log: dict = {}
-
-
-def _recent(log_: dict, conversation_id: str) -> list:
-    now = time.time()
-    recent = [t for t in log_.get(conversation_id, []) if now - t < DENIAL_BUTTON_WINDOW_SEC]
-    log_[conversation_id] = recent
-    return recent
-
-
-def _denial_throttle_reached(conversation_id: str) -> bool:
-    return len(_recent(_denial_log, conversation_id)) >= DENIAL_BUTTON_LIMIT
-
-
-def _denial_buttons_throttled(conversation_id: str) -> bool:
-    throttled = _denial_throttle_reached(conversation_id)
-    if not throttled:
-        _recent(_denial_log, conversation_id).append(time.time())
-    return throttled
-
-
-def _reset_denial_throttle(conversation_id: Optional[str]) -> None:
-    """A human just clicked a grant in this conversation: they're watching
-    and engaged, so it isn't an unattended agent provoking prompts. Restart
-    the count (a legit trial-and-error session used to trip the limit while
-    the user was approving every step)."""
-    if conversation_id:
-        _denial_log.pop(conversation_id, None)
-
-
-AUTO_RETRY_TEXT = (
-    "作業の続きをお願いします。直前のターンが途中で終わっているので、そのまま続行してください。"
-    "ツールが「キャンセル」された場合は、権限が無いだけです。原因調査のために、"
-    "ブリッジやagyの内部（ソース・設定・ログ）を調べないでください。"
-    "必要な操作を実行しようとして、拒否されたらそれを報告してください。"
-)
 
 
 _QUOTA_RESET_RE = re.compile(r"Resets in (\w+)")
@@ -1525,10 +959,6 @@ def _agy_failure_text(err: str, model: Optional[str] = None,
     of the generic "check the logs"."""
     if SANDBOX_FAILED_PREFIX in err:
         return f":no_entry: {err}"
-    if "timed out after" in err:
-        minutes = AGY_TIMEOUT_SEC // 60
-        return (f":x: agy が {minutes} 分で打ち切られました。途中で止まっていた処理（認証待ちなど）が無いか確認してください。"
-                "止まっていた処理は、この bridge が停止させています。")
     if "RESOURCE_EXHAUSTED" in err or "quota reached" in err:
         m = _QUOTA_RESET_RE.search(err)
         reset = f"（回復まであと {m.group(1)}）" if m else ""
@@ -1545,398 +975,628 @@ def _agy_failure_text(err: str, model: Optional[str] = None,
     return ":x: agy invocation failed. Check the bridge's logs."
 
 
-def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermissionsFile",
-                    channel_id: str, thread_key: str, project_id: str,
-                    conversation_id: Optional[str], text: str, persona_kwargs: dict,
-                    status_text: str = "考え中です...",
-                    remember_text: Optional[str] = None,
-                    auto_retries_left: int = GREY_QUESTION_AUTO_RETRIES,
-                    progress_retries_left: int = GREY_QUESTION_PROGRESS_RETRIES,
-                    model: Optional[str] = None, effort: Optional[str] = None,
-                    channel_cfg: Optional[dict] = None) -> None:
-    """Runs one agy turn and posts the reply, attaching permission-grant
-    buttons if a run_command call got denied. Shared by the normal message
-    handler and by the grant_once/grant_permanent retry flow.
+def _slack_escape(text: str) -> str:
+    """For what a person is asked to approve: Slack must show it as it is, not read `<...>` in
+    it as a link or a mention."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    `remember_text` is what gets saved as the prompt to replay on a *future*
-    grant-and-retry, if this turn hits another denial - defaults to `text`
-    itself, but the retry flow passes the original, unwrapped prompt here so
-    a chain of several denials in the same message doesn't nest another
-    "please run <cmd> now" instruction inside the last one every time."""
-    try:
-        result = _run_with_status(
-            client, channel_id, thread_key, status_text, persona_kwargs,
-            run_agy, text, project_id, conversation_id,
-            model=model, effort=effort, permissions=permissions, channel_cfg=channel_cfg,
-        )
-    except sandbox.SandboxError as exc:
-        log.error("sandbox unavailable: %s", exc)
-        client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
-                                text=_agy_failure_text(f"{SANDBOX_FAILED_PREFIX}: {exc}"), **persona_kwargs)
-        return
-    except Exception as exc:
-        log.exception("agy invocation failed")
-        client.chat_postMessage(
-            channel=channel_id, thread_ts=thread_key,
-            text=_agy_failure_text(str(exc), model, conversation_id),
-            **persona_kwargs,
-        )
-        return
 
-    log.info("agy result=%r", {k: v for k, v in result.items() if k not in ("_tool_events", "_stderr")})
-    if result.get("denied_actions") and not result.get("_tool_errors"):
-        # agy says something was denied, yet no tool step came back as an
-        # error we can read (the "Tool execution was canceled" case): dump
-        # the raw tool events and stderr, to find out whether the denied
-        # command is recoverable from them (so a grant button could be
-        # offered) or agy simply doesn't say.
-        log.info("DIAG denied_actions without tool_errors: tool_events=%s stderr=%r",
-                  json.dumps(result.get("_tool_events", [])[-12:], ensure_ascii=False)[:6000],
-                  result.get("_stderr"))
-    failure_text = None
-    if result.get("status") != "SUCCESS":
-        log.error("agy returned non-SUCCESS status: %r", result)
-        failure_text = _agy_failure_text(result.get("error") or "", model, result.get("conversation_id") or conversation_id)
-        if "利用枠" not in failure_text:
-            failure_text = f":x: agy status={result.get('status')}: {result.get('error') or '(no error detail)'}"
-        # An error that ended the run does not make a permission denial from the same run
-        # go away: when there is one, carry on so its button is still offered
-        # (otherwise the person sees only the error and can never allow the command).
-        if not result.get("_tool_errors") or not result.get("conversation_id"):
-            client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
-                                    text=failure_text, **persona_kwargs)
+def _safe_split(text: str) -> "tuple[str, str]":
+    """(what can be posted while the agent is still writing, what to hold back): an unclosed code
+    fence and a table at the very end may still grow, so they wait."""
+    lines = text.split("\n")
+    fences = [i for i, l in enumerate(lines) if l.lstrip().startswith("```")]
+    cut = fences[-1] if len(fences) % 2 else len(lines)
+    end = cut
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start > 0 and lines[start - 1].lstrip().startswith("|"):
+        start -= 1
+    if start < end and cut == len(lines):
+        cut = start
+    return "\n".join(lines[:cut]), "\n".join(lines[cut:])
+
+
+# The bridge is stopping (SIGTERM): agy processes die with it, and the runs stay recorded so the
+# next start can say so in their threads.
+SHUTTING_DOWN = threading.Event()
+
+
+class ThreadRun:
+    """One run of one Slack thread's conversation: an `agy acp` process that lives from the first
+    message until every prompt (with its background work and follow-up messages) has ended.
+
+    Everything that happens to a run arrives on one queue and is handled by its own thread, so
+    its state needs no locks; only `offer` (whether a message still fits into this run) does."""
+
+    def __init__(self, registry: "Runs", client, store: "ThreadStore", channel_id: str, thread_key: str,
+                 channel_cfg: dict, conversation_id: Optional[str] = None,
+                 after: "Optional[ThreadRun]" = None):
+        self.id = uuid.uuid4().hex[:12]
+        self.registry, self.client, self.store = registry, client, store
+        self.channel_id, self.thread_key = channel_id, thread_key
+        self.cfg = channel_cfg
+        self.project_id = channel_cfg["project"]
+        self.model, self.effort = channel_cfg.get("model"), channel_cfg.get("effort")
+        self.relaxed = _is_relaxed(channel_cfg)
+        self.persona = _persona_kwargs(channel_cfg)
+        self.given_conversation = conversation_id
+        self.conversation_id: Optional[str] = None
+        self.after = after
+        self.events: "queue.Queue[tuple]" = queue.Queue()
+        self.done = threading.Event()
+        self._guard = threading.Lock()
+        self._offered = 0               # prompts offered and not yet taken off the queue
+        self._closing = False
+        self.agy: "Optional[agy_acp.AcpClient]" = None
+        self.session_id: Optional[str] = None
+        self.root: Optional[Path] = None
+        self.mcp_names: list = []
+        self.outstanding: dict = {}     # token -> prompt text sent and not yet answered
+        self.held: list = []            # messages that cannot be passed on yet
+        self.held_until = 0.0
+        self.pending: dict = {}         # request id -> permission question waiting for the owner
+        self.stop_deadline: Optional[float] = None
+        self.stopped = False
+        self.first_handled = False
+        self.buffer = ""
+        self.paragraph_break = False
+        self.last_chunk = 0.0
+        self.denied_calls: set = set()
+        self.denied_note: Optional[str] = None
+        self.failures: dict = {}        # tool call id -> (tool call, reason)
+        self.posted = False
+        self.reported = False           # something already explains how the run ended
+        self.uploaded: set = set()
+        self.segment = 0
+        self.started = self.last_post = time.monotonic()
+        self.next_notice = self.started + RUNNING_NOTICE_SEC
+        self.notice_ts: Optional[str] = None
+        self.posted_since_notice = False
+        self.next_status = 0.0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    # --- called from Slack's threads ---
+    def start(self) -> None:
+        self.thread.start()
+
+    def offer(self, text: str) -> bool:
+        """Hands a message to this run. False once it is finishing: start another."""
+        with self._guard:
+            if self._closing:
+                return False
+            self._offered += 1
+            self.events.put(("message", text))
+            return True
+
+    def decide(self, request_id: str, choice: str) -> None:
+        self.events.put(("decision", request_id, choice))
+
+    def stop(self) -> None:
+        self.events.put(("stop",))
+
+    # --- Slack ---
+    def _post(self, text: str, blocks: "list[dict] | None" = None, plain_fallback: bool = True) -> Optional[str]:
+        """Posts into the thread; the message's ts, or None when it could not be posted."""
+        for attempt in ([blocks, None] if blocks and plain_fallback else [blocks]):
+            try:
+                log.info("posting to slack text=%r", text)
+                response = self.client.chat_postMessage(channel=self.channel_id, thread_ts=self.thread_key,
+                                                        text=text, blocks=attempt, **self.persona)
+                self.posted_since_notice = True
+                self.next_status = 0.0          # Slack clears the status on a post
+                return (response or {}).get("ts") or "?"
+            except Exception:
+                log.exception("failed to post to slack%s", " (with blocks)" if attempt else "")
+        return None
+
+    def _update(self, ts: Optional[str], text: str, blocks: "list[dict] | None" = None) -> None:
+        if not ts or ts == "?":
             return
+        try:
+            self.client.chat_update(channel=self.channel_id, ts=ts, text=text, blocks=blocks or [])
+        except Exception:
+            log.exception("failed to update a slack message")
 
-    conversation_id = result["conversation_id"]
-    store.put(channel_id, thread_key, conversation_id, project_id)
-    # Pull out ```mermaid blocks and render them to PNGs *before* markdown
-    # conversion - the placeholder text _extract_and_render_mermaid leaves
-    # behind is plain prose, not something markdown_to_mrkdwn needs to
-    # touch, and the images themselves are uploaded below, after the text
-    # post, same as any other generated-file upload.
-    mermaid_dir = AGY_BRAIN_DIR / conversation_id / "scratch" / "mermaid"
-    if _stays_inside(mermaid_dir, AGY_BRAIN_DIR):
-        raw_response, mermaid_images = _extract_and_render_mermaid(result.get("response"), mermaid_dir)
-    else:
-        log.warning("not rendering mermaid: %s points outside the brain dir", mermaid_dir)
-        raw_response, mermaid_images = result.get("response") or "", []
-    # Built up as separate parts and joined at the end, so "(empty
-    # response)" only ever shows up when there's truly nothing else to
-    # say - not as noise sitting above a warning/error section that
-    # already explains why the response was empty.
-    parts: list[str] = []
-    response_text = markdown_to_mrkdwn(raw_response)
-    # A reply with a table is shown as Slack markdown blocks (a real table, copy-pasteable);
-    # everything else keeps the mrkdwn sections. The mrkdwn text stays as the fallback `text`.
-    gfm_reply = _normalize_fences(raw_response) if raw_response and _has_gfm_table(_normalize_fences(raw_response)) else None
-    if response_text:
-        parts.append(response_text)
-    if failure_text:
-        parts.append(failure_text)
+    def _mask(self, text: str) -> str:
+        # Credential values the agent may have come across never go to Slack (tools/cred_profiles.py).
+        return cred_profiles.mask(text, cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent)))
 
-    tool_errors = result.get("_tool_errors") or []
-    relaxed = _is_relaxed(channel_cfg)   # no buttons, no grants: whatever failed is just reported
-    if not tool_errors and not relaxed:
-        # A turn with no fresh tool denials is our signal that whatever
-        # this conversation needed permissions for is done (for now) -
-        # release any temp grants it's been holding since an earlier
-        # grant_once click (see _grant_and_retry), instead of tearing one
-        # down the moment a *different* one gets granted. Safe across
-        # conversations: clear_temp_grants only returns entries no other
-        # conversation still needs.
-        for entry in store.clear_temp_grants(conversation_id, project_id):
-            log.info("auto-releasing temp grant (clean turn, conversation=%s, project=%s): %r",
-                      conversation_id, project_id, entry)
-            permissions.remove_entry(project_id, entry)
+    def _status(self, now: float) -> None:
+        if now < self.next_status or self.pending:
+            return
+        self.next_status = now + STATUS_REFRESH_SEC
+        try:
+            self.client.assistant_threads_setStatus(channel_id=self.channel_id, thread_ts=self.thread_key,
+                                                    status="考え中です...", **self.persona)
+        except Exception:
+            log.warning("failed to set assistant status", exc_info=True)
 
-    # Not every tool-step error is a permission denial - e.g.
-    # replace_file_content can fail because its target text no longer
-    # matches the file (a real edit bug, nothing a grant would fix).
-    # Reporting that as "denied due to insufficient permission" with a
-    # grant button would be actively misleading, so split them apart.
-    # Each list is also de-duplicated by its rendered text - agy sometimes
-    # reports the exact same failure more than once in one turn (e.g. two
-    # identical replace_file_content attempts), which otherwise shows up
-    # as the same line repeated verbatim.
-    def _dedupe(errors: list[dict]) -> list[dict]:
-        seen_lines: set[str] = set()
-        out = []
-        for e in errors:
-            line = _describe_tool_error(e)
-            if line in seen_lines:
-                continue
-            seen_lines.add(line)
-            out.append(e)
-        return out
+    def _post_agent_text(self, raw: str) -> None:
+        """A piece of the agent's reply: diagrams, tables and linked files as in any reply."""
+        if not raw.strip():
+            return
+        self.segment += 1
+        images: list = []
+        mermaid_dir = AGY_BRAIN_DIR / self.conversation_id / "scratch" / "mermaid" / f"{self.id}-{self.segment}"
+        if _stays_inside(mermaid_dir, AGY_BRAIN_DIR):
+            shown, images = _extract_and_render_mermaid(raw, mermaid_dir)
+        else:
+            log.warning("not rendering mermaid: %s points outside the brain dir", mermaid_dir)
+            shown = raw
+        text = self._mask(markdown_to_mrkdwn(shown))
+        md_groups = None
+        normalized = _normalize_fences(shown)
+        if _has_gfm_table(normalized):
+            md_groups = _split_gfm(self._mask(normalized)) or None
+        if text.strip():
+            for post_text, blocks in _reply_posts(text, None, md_groups, ""):
+                self._post(post_text, blocks)
+        self.posted = True
+        self.last_post = time.monotonic()
+        uploads = [(p, p.name) for p in _extract_uploadable_files(raw, self.project_id, self.conversation_id)
+                   if p not in self.uploaded]
+        for path, title in uploads + [(p, "diagram") for p in images]:
+            self.uploaded.add(path)
+            try:
+                self.client.files_upload_v2(channel=self.channel_id, thread_ts=self.thread_key,
+                                            file=str(path), filename=path.name, title=title)
+                log.info("uploaded file to slack: %s", path)
+            except Exception:
+                log.exception("failed to upload %s", path)
 
-    permission_candidates = [] if relaxed else _dedupe([e for e in tool_errors if _is_permission_error(e)])
-    blocked_errors = _dedupe([e for e in tool_errors if _is_deny_rule_error(e)])
-    other_errors = _dedupe([e for e in tool_errors
-                             if (relaxed or not _is_permission_error(e)) and not _is_deny_rule_error(e)])
+    def _flush(self, final: bool = True) -> None:
+        if final:
+            text, self.buffer = self.buffer, ""
+        else:
+            text, self.buffer = _safe_split(self.buffer)
+        self._post_agent_text(text)
 
-    # Split off denials that only *look* like an ordinary permission gap -
-    # a button offering to "grant and retry" would be actively misleading
-    # for these, since granting (again) can't fix either cause (see
-    # _stuck_denial_reason).
-    stuck_errors: list[tuple[dict, str]] = []
-    permission_errors: list[dict] = []
-    for e in permission_candidates:
-        reason = _stuck_denial_reason(e, permissions, project_id)
+    # --- agy ---
+    def _setup(self) -> None:
+        root = _project_root(self.project_id)
+        if root is None or not root.is_dir():
+            raise RuntimeError(f"project directory of {self.project_id} not found")
+        self.root = root
+        conversation_id = self.given_conversation or self.store.get(self.channel_id, self.thread_key)
+        if not conversation_id:
+            conversation_id = create_conversation(self.project_id, root, self.cfg)
+            self.store.put(self.channel_id, self.thread_key, conversation_id, self.project_id)
+        self.conversation_id = conversation_id
+
+        # relaxed: agy asks nothing. The boundary is the sandbox, which both modes run in.
+        cmd = [AGY_BIN, "acp"] + (["--dangerously-skip-permissions"] if self.relaxed else [])
+        servers, problems = agy_acp.load_mcp_servers(root)
+        if problems:
+            self._post(":warning: MCP の設定の一部を使えません:\n" + "\n".join(f"- {p}" for p in problems))
+        self.mcp_names = [s["name"] for s in servers]
+        log.info("starting agy acp for project=%s conversation=%s", self.project_id, conversation_id)
+        self.agy = agy_acp.AcpClient(_sandboxed(cmd, root, self.cfg.get("sandbox")), cwd=str(root))
+        self.agy.call("initialize", {"protocolVersion": agy_acp.PROTOCOL_VERSION, "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
+        # Loading replays the conversation's history as updates, all before the response: nothing
+        # listens until then, so none of it is posted again.
+        listen = lambda: setattr(self.agy, "listener", lambda *event: self.events.put(event))  # noqa: E731
+        session = self.agy.call("session/load", {"sessionId": conversation_id, "cwd": str(root),
+                                                 "mcpServers": servers}, on_result=listen)
+        self.session_id = conversation_id
+        self.store.put(self.channel_id, self.thread_key, conversation_id, self.project_id)
+        if not self.relaxed:
+            try:
+                self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "accept-edits"})
+            except agy_acp.AcpError as exc:     # stays in the mode that asks more
+                log.warning("session/set_mode accept-edits failed: %s", exc)
+        model_id, problem = agy_acp.resolve_model(session, self.model, self.effort)
+        if problem:
+            raise ModelUnavailable(problem)
+        if model_id:
+            self.agy.call("session/set_model", {"sessionId": self.session_id, "modelId": model_id})
+
+    def _send_prompt(self, text: str) -> None:
+        token = uuid.uuid4().hex
+        self.agy.request("session/prompt", {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
+                         lambda result, error: self.events.put(("prompt_done", token, result, error)))
+        self.outstanding[token] = text
+        self.stopped = False
+
+    def _hold(self, text: str, why: str) -> None:
+        self.held.append(text)
+        self._post(why)
+
+    def _on_message(self, text: str) -> None:
+        if self.stop_deadline is not None:
+            self._hold(text, ":hourglass: 停止の処理中です。止まった後に、このメッセージを agy に渡します。")
+        elif self.pending:
+            self._hold(text, ":hourglass: 許可の回答を待っています。回答の後に、このメッセージを agy に渡します。")
+        else:
+            self._send_prompt(text)
+
+    def _release_held(self, now: float) -> None:
+        if self.held and not self.pending and self.stop_deadline is None and now >= self.held_until:
+            text, self.held = "\n\n".join(self.held), []
+            self._send_prompt(text)
+
+    def _on_prompt_done(self, token: str, result: Optional[dict], error: Optional[dict]) -> None:
+        text = self.outstanding.pop(token, None)
+        if text is None:
+            return
+        if not self.outstanding and not (error and agy_acp.BUSY_ERROR_TEXT in agy_acp.error_message(error)):
+            self._expire_questions(":information_source: ターンが終わったため、この確認は無効です")
+        if error is not None:
+            message = agy_acp.error_message(error)
+            if agy_acp.BUSY_ERROR_TEXT in message:     # sent just as a question arrived
+                self.held.append(text)
+                self.held_until = time.monotonic() + HELD_RETRY_SEC
+                return
+            log.error("session/prompt failed: %s", message)
+            self._flush()
+            self._post(_agy_failure_text(message, self.model, self.conversation_id))
+            self.reported = True
+            return
+        reason = (result or {}).get("stopReason")
+        log.info("prompt ended: stopReason=%s still running=%d", reason, len(self.outstanding))
+        if self.outstanding:
+            return      # superseded by a follow-up message, which carries the work on
+        if reason not in ("end_turn", "cancelled", None):
+            self._flush()
+            self._post(f":warning: agy のターンが途中で終わりました（{reason}）。「続けて」と返信すると続けられます。")
+
+    def _on_update(self, session_id: str, update: dict) -> None:
+        if session_id != self.session_id:
+            return
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            text = (update.get("content") or {}).get("text") or ""
+            if not text:
+                return
+            if self.paragraph_break and self.buffer and not self.buffer.endswith("\n"):
+                self.buffer += "\n\n"
+            self.paragraph_break = False
+            self.buffer += text
+            self.last_chunk = time.monotonic()
+            self.denied_note = None
+        elif kind in ("tool_call", "tool_call_update"):
+            self.paragraph_break = True
+            call_id, status = update.get("toolCallId"), update.get("status")
+            if status == "failed" and call_id not in self.denied_calls:
+                output = update.get("rawOutput")
+                reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""
+                self.failures[call_id] = (update, reason.split("\nDo not attempt to circumvent")[0].strip()[:500])
+            elif status == "completed":
+                command = (update.get("rawInput") or {}).get("CommandLine")
+                for key, (failed, _) in list(self.failures.items()):
+                    if key == call_id or (command and (failed.get("rawInput") or {}).get("CommandLine") == command):
+                        del self.failures[key]      # the same command got through later
+
+    def _answer(self, rpc_id, option: Optional[str]) -> None:
+        outcome = {"outcome": "selected", "optionId": option} if option else {"outcome": "cancelled"}
+        self.agy.respond(rpc_id, {"outcome": outcome})
+
+    def _on_request(self, rpc_id, method: str, params: dict) -> None:
+        if method != "session/request_permission":
+            log.warning("agy asked for %s, which the bridge does not support", method)
+            self.agy.respond(rpc_id, error={"code": -32601, "message": "not supported"})
+            return
+        tool_call, options = params.get("toolCall") or {}, params.get("options") or []
+        allow, reject = agy_acp.option_id(options, "allow_once"), agy_acp.option_id(options, "reject_once")
+        if params.get("sessionId") != self.session_id or self.stop_deadline is not None:
+            self._answer(rpc_id, None)
+            return
+        if not allow or not reject:
+            log.error("permission request without allow_once/reject_once: %r", options)
+            self._answer(rpc_id, None)
+            self._flush()
+            self._post(":x: agy の許可の確認の形が想定と違うため、許可せずに取り消しました。運用担当に知らせてください。")
+            return
+        entry, describe, detail = agy_acp.describe_permission(tool_call, self.mcp_names)
+        call_id = tool_call.get("toolCallId")
+        if entry and self.store.has_grant(self.conversation_id, entry):
+            log.info("allowed by a grant of this conversation: %r", entry)
+            self._answer(rpc_id, allow)
+            return
+        refused = bool(entry) and entry in _USER_DENIED.get(self.conversation_id, set())
+        shown = _slack_escape(self._mask(f"`{describe}`" if "\n" not in describe else f"```{describe}```"))
+        if refused:
+            asked = _REFUSAL_ASKED.setdefault(self.conversation_id, set())
+            if entry in asked:
+                self.denied_calls.add(call_id)
+                self._answer(rpc_id, reject)
+                self._flush()
+                self.denied_note = shown
+                self._post(f":no_entry_sign: 先ほどあなたが拒否したため、自動で拒否しました: {shown}")
+                return
+            asked.add(entry)
+        self._flush()
+        text = (":question: 以前あなたが拒否した操作ですが、許可しますか？\n" if refused
+                else ":warning: agy が許可を求めています（回答するまで、このターンは待ちます）:\n") + shown
+        if detail:
+            clipped = detail if len(detail) <= 1500 else detail[:1500] + f"\n…（全 {len(detail)} 文字）"
+            text += "\n```" + _slack_escape(self._mask(clipped).replace("```", "ˋˋˋ")) + "```"
+        request_id = uuid.uuid4().hex[:12]
+        # without its buttons the question could never be answered, so there is no plain-text fallback
+        ts = self._post(text, _permission_blocks(text, self.id, request_id, entry), plain_fallback=False)
+        if ts is None:              # nobody can answer it: refuse
+            self.denied_calls.add(call_id)
+            self.denied_note = shown
+            self._answer(rpc_id, reject)
+            self._post(f":x: 許可の確認を Slack に出せなかったため、拒否しました: {shown[:500]}")
+            return
+        self.pending[request_id] = {"rpc": rpc_id, "allow": allow, "reject": reject, "entry": entry,
+                                    "shown": shown, "text": text, "ts": ts, "call": call_id}
+
+    def _on_decision(self, request_id: str, choice: str) -> None:
+        question = self.pending.pop(request_id, None)
+        if not question:
+            return
+        entry, shown = question["entry"], question["shown"]
+        if choice == "deny":
+            _remember_user_denial(self.conversation_id, [entry])
+            self.denied_calls.add(question["call"])
+            self.denied_note = shown
+            self._answer(question["rpc"], question["reject"])
+            outcome = ":no_entry_sign: 拒否しました"
+        else:
+            _forget_user_denial(self.conversation_id, [entry])
+            if choice == "conversation" and entry:
+                self.store.add_grant(self.conversation_id, entry)
+            self._answer(question["rpc"], question["allow"])
+            outcome = ":white_check_mark: " + ("この会話では許可しました" if choice == "conversation" and entry
+                                               else "今回だけ許可しました")
+        log.info("permission %s: %r", choice, entry or shown)
+        self._update(question["ts"], f"{outcome}: {shown}")
+        self.next_status = 0.0
+        self.last_post = time.monotonic()
+
+    def _expire_questions(self, label: str) -> None:
+        for question in self.pending.values():
+            self._update(question["ts"], f"{label}: {question['shown']}")
+        self.pending = {}
+
+    def _on_stop(self) -> None:
+        if self.stop_deadline is not None:
+            return
+        log.info("stop requested for conversation=%s", self.conversation_id)
+        for question in self.pending.values():
+            self.denied_calls.add(question["call"])
+            self._answer(question["rpc"], None)
+        self._expire_questions(":octagonal_sign: 停止したため取り消しました")
+        self.denied_note = None
+        if self.held:
+            self.held = []
+            self._post(":information_source: 渡す前だったメッセージは、agy に渡していません。必要なら送り直してください。")
+        self.stop_deadline = time.monotonic() + CANCEL_GRACE_SEC
+        self.agy.notify("session/cancel", {"sessionId": self.session_id})
+        self._post(":octagonal_sign: 停止を指示しました。")
+        self.stopped = True
+
+    # --- the loop ---
+    def _handle(self, event: tuple) -> None:
+        kind, args = event[0], event[1:]
+        if kind == "message":
+            with self._guard:
+                self._offered -= 1
+            self.first_handled = True
+            self._on_message(*args)
+        elif kind == "update":
+            self._on_update(*args)
+        elif kind == "request":
+            self._on_request(*args)
+        elif kind == "prompt_done":
+            self._on_prompt_done(*args)
+        elif kind == "decision":
+            self._on_decision(*args)
+        elif kind == "stop":
+            self._on_stop()
+        elif kind == "closed":
+            with self._guard:
+                waiting = self._offered
+            if self.outstanding or self.held or waiting:
+                raise agy_acp.AcpError(f"agy acp が終了しました: {self.agy.stderr_tail()}")
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        if self.stop_deadline is not None:
+            if not self.outstanding:
+                self.stop_deadline = None       # cancelled; later messages go on as usual
+            elif now >= self.stop_deadline:
+                log.error("agy did not answer session/cancel within %ss: killing it", CANCEL_GRACE_SEC)
+                self._flush()
+                self._post(":x: agy が停止に応答しないため、強制終了しました。")
+                self.reported = True
+                self.agy.kill()
+                self.outstanding, self.held = {}, []
+                return
+        self._release_held(now)
+        paused = now - self.last_chunk >= POST_IDLE_SEC or len(self.buffer) >= POST_MAX_BUFFER_CHARS
+        if self.buffer.strip() and paused and now - self.last_post >= POST_INTERVAL_SEC:
+            self._flush(final=False)
+        if self.outstanding:
+            self._status(now)
+            if now >= self.next_notice:
+                self.next_notice = now + RUNNING_NOTICE_SEC
+                if not self.pending:        # a question has its own buttons, and is what is waited for
+                    self._notice(now)
+
+    def _notice(self, now: float) -> None:
+        text = f":hourglass_flowing_sand: まだ実行中です（開始から {int((now - self.started) // 60)} 分）。"
+        blocks = _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"run_{self.id}",
+                                                   "elements": [_button("実行を停止", "run_stop", {"run": self.id}, "danger")]}]
+        if self.notice_ts and not self.posted_since_notice:
+            self._update(self.notice_ts, text, blocks)
+            return
+        self._update(self.notice_ts, ":hourglass_flowing_sand: （経過の通知）")
+        self.notice_ts = self._post(text, blocks)
+        self.posted_since_notice = False
+
+    def _may_close(self) -> bool:
+        if self.outstanding or self.held or self.pending:
+            return False
+        with self._guard:
+            if self._offered:
+                return False
+            self._closing = True
+            return True
+
+    def _finish_report(self) -> None:
+        """What the person needs to know once the agent has nothing left to do."""
+        self._flush()
+        if self.failures:
+            lines, blocked = [], []
+            for tool_call, reason in self.failures.values():
+                _, describe, _ = agy_acp.describe_permission(tool_call, self.mcp_names)
+                (blocked if "deny rule" in reason.lower() else lines).append(
+                    f"- `{describe}`" + (f" — {reason}" if reason else ""))
+            if blocked:
+                self._post(self._mask(":no_entry_sign: 次の操作は拒否ルール（`permissions.deny`）で禁止されているため"
+                                      "実行できません:\n" + "\n".join(dict.fromkeys(blocked))))
+            if lines:
+                self._post(self._mask(":x: 一部のツール実行が失敗しました:\n" + "\n".join(list(dict.fromkeys(lines))[:10])))
+            self.reported = True
+        if self.denied_note:
+            self._post(f":no_entry_sign: 操作を拒否したため、agy はここで止まりました: {self.denied_note}\n"
+                       "続ける場合は、このスレッドに返信して指示してください。")
+        elif self.stopped:
+            self._post(":octagonal_sign: 停止しました。")
+        elif not self.posted and not self.reported:
+            self._post("(empty response)")
+
+    def _run(self) -> None:
+        try:
+            if self.after:
+                self.after.done.wait()
+            self.store.begin_run(self.channel_id, self.thread_key)
+            self.started = self.last_post = time.monotonic()
+            self.next_notice = self.started + RUNNING_NOTICE_SEC
+            self._status(self.started)
+            first = self.events.get()           # offered before the thread was started
+            self._setup()
+            self._handle(first)
+            while True:
+                try:
+                    self._handle(self.events.get(timeout=TICK_SEC))
+                    while True:
+                        self._handle(self.events.get_nowait())
+                except queue.Empty:
+                    pass
+                self._tick()
+                if self._may_close():
+                    break
+            self._finish_report()
+        except Exception as exc:
+            self._fail(exc)
+        finally:
+            self._cleanup()
+
+    def _fail(self, exc: Exception) -> None:
+        if SHUTTING_DOWN.wait(SHUTDOWN_SETTLE_SEC if isinstance(exc, agy_acp.AcpError) else 0):
+            return
+        try:
+            self._flush()
+        except Exception:
+            log.exception("could not post the rest of the reply")
+        if isinstance(exc, sandbox.SandboxError):
+            log.error("sandbox unavailable: %s", exc)
+            self._post(_agy_failure_text(f"{SANDBOX_FAILED_PREFIX}: {exc}"))
+        elif isinstance(exc, ModelUnavailable):
+            log.error("%s", exc)
+            self._post(f":x: {exc}")
+        else:
+            log.error("agy run failed", exc_info=exc)
+            self._post(_agy_failure_text(str(exc), self.model, self.conversation_id))
+        self.reported = True
+        with self._guard:
+            dropped = self._offered + len(self.held) - (0 if self.first_handled else 1)
+        if dropped > 0:
+            self._post(":information_source: 渡せていないメッセージがあります。必要なら送り直してください。")
+
+    def _cleanup(self) -> None:
+        with self._guard:
+            self._closing = True
+        try:
+            if self.agy:
+                self.agy.close()
+        except Exception:
+            log.exception("could not close agy")
+        if not SHUTTING_DOWN.is_set():
+            self._expire_questions(":information_source: 実行が終わったため、この確認は無効です")
+            if self.notice_ts:
+                minutes = int((time.monotonic() - self.started) // 60)
+                self._update(self.notice_ts, f":information_source: この実行は終わりました（{minutes} 分）。")
+            try:
+                self.client.assistant_threads_setStatus(channel_id=self.channel_id, thread_ts=self.thread_key,
+                                                        status="")
+            except Exception:
+                log.debug("failed to clear assistant status", exc_info=True)
+            self.store.end_run(self.channel_id, self.thread_key)
+        self.registry.remove(self)
+        self.done.set()
+
+
+class ModelUnavailable(RuntimeError):
+    """The channel's model / effort cannot be set: do not silently use another one."""
+
+
+class Runs:
+    """The runs in progress, one per Slack thread."""
+
+    def __init__(self, client, store: "ThreadStore"):
+        self.client, self.store = client, store
+        self._lock = threading.Lock()
+        self._by_thread: dict = {}
+        self._by_id: dict = {}
+
+    def active(self, channel_id: str, thread_key: str) -> bool:
+        with self._lock:
+            return (channel_id, thread_key) in self._by_thread
+
+    def submit(self, channel_id: str, thread_key: str, channel_cfg: dict, text: str,
+               conversation_id: Optional[str] = None) -> "ThreadRun":
+        """Passes a message to the thread's run, or starts one."""
+        with self._lock:
+            current = self._by_thread.get((channel_id, thread_key))
+            if current and conversation_id is None and current.offer(text):
+                return current
+            run = ThreadRun(self, self.client, self.store, channel_id, thread_key, channel_cfg,
+                            conversation_id=conversation_id, after=current)
+            run.offer(text)
+            self._by_thread[(channel_id, thread_key)] = run
+            self._by_id[run.id] = run
+        run.start()
+        return run
+
+    def get(self, run_id: str) -> "Optional[ThreadRun]":
+        with self._lock:
+            return self._by_id.get(run_id)
+
+    def remove(self, run: "ThreadRun") -> None:
+        with self._lock:
+            self._by_id.pop(run.id, None)
+            if self._by_thread.get((run.channel_id, run.thread_key)) is run:
+                del self._by_thread[(run.channel_id, run.thread_key)]
+
+
+_EXPIRED_BUTTON_TEXT = ":warning: このボタンは期限切れです。必要なら、もう一度メッセージを送ってください。"
+
+
+class Bridge:
+    """What happens to Slack events: only the owner, only in private channels with nobody else."""
+
+    def __init__(self, client, store: "ThreadStore", channel_map: dict, owner: str, allowed_bots: list,
+                 self_user_id: str):
+        self.client, self.store, self.channel_map = client, store, channel_map
+        self.owner, self.allowed_bots, self.self_user_id = owner, allowed_bots, self_user_id
+        self.mention_re = re.compile(rf"<@{re.escape(self_user_id)}>\s*")
+        self.runs = Runs(client, store)
+
+    def allowed(self, channel_id: str, actor: Optional[str], what: str, require_actor: bool = True) -> bool:
+        reason = access.refusal(self.client, channel_id, actor, owner=self.owner, self_id=self.self_user_id,
+                                allowed_bots=self.allowed_bots, require_actor=require_actor)
         if reason:
-            stuck_errors.append((e, reason))
-        else:
-            permission_errors.append(e)
+            log.warning("not reacting to %s in %s: %s", what, channel_id, reason)
+        return reason is None
 
-    # Already refused by the person in this conversation: refuse again, no button.
-    refused = _USER_DENIED.get(conversation_id) or set()
-    refused_errors = [e for e in permission_errors if (_grantable_entry(e) or {}).get("entry") in refused]
-    refused_offer: list[dict] = []
-    if refused_errors:
-        permission_errors = [e for e in permission_errors if e not in refused_errors]
-        asked_before = _REFUSAL_ASKED.setdefault(conversation_id, set()) if conversation_id else set()
-        refused_offer = [e for e in refused_errors
-                         if (_grantable_entry(e) or {}).get("entry") not in asked_before]
-        for e in refused_offer:
-            asked_before.add((_grantable_entry(e) or {}).get("entry"))
-        repeated = [e for e in refused_errors if e not in refused_offer]
-        if refused_offer:
-            lines = "\n".join(f"- {_describe_tool_error(e)}" for e in refused_offer)
-            parts.append(
-                ":question: 以前あなたが拒否した操作ですが、許可しますか？\n"
-                f"{lines}\n許可する場合は、下のボタンでこの会話だけ許可して再実行できます。"
-            )
-        if repeated:
-            lines = "\n".join(f"- {_describe_tool_error(e)}" for e in repeated)
-            parts.append(
-                ":no_entry_sign: 先ほどあなたが拒否したため、自動で拒否しました（確認のボタンは、さきほど出しています）:\n"
-                f"{lines}\n恒久的に必要な操作は、運用担当にプロジェクトの許可リストへの追加を依頼してください。"
-            )
-    # other_errors (no buttons) is deliberately placed *before*
-    # permission_errors (which gets buttons) in the text, not after -
-    # confirmed by testing: the buttons always render at the very end of
-    # the message, below every text section, regardless of which section
-    # they logically belong to. Putting the button-less section last would
-    # leave the buttons visually stuck right below unrelated text, making
-    # it look like they applied to that instead of the (possibly much
-    # earlier) permission-denied section.
-    if other_errors:
-        log.warning("agy non-permission tool errors: %r", other_errors)
-        lines = "\n".join(f"- {_describe_tool_error(e)}" for e in other_errors)
-        parts.append(
-            ":x: 一部のツール実行が失敗しました（権限の問題ではありません。"
-            "内容を確認してagyに指示し直してください）:\n"
-            f"{lines}"
-        )
-    if blocked_errors:
-        log.warning("agy hit deny rules: %r", blocked_errors)
-        lines = "\n".join(f"- {_describe_tool_error(e)}" for e in blocked_errors)
-        parts.append(
-            ":no_entry_sign: 次の操作は拒否ルール（`permissions.deny`）で禁止されているため実行できません"
-            "（許可はできません）:\n"
-            f"{lines}"
-        )
-    if stuck_errors:
-        log.warning("agy denials that aren't really a permission gap: %r", stuck_errors)
-        lines = "\n".join(f"- {_describe_tool_error(e)}\n  → {reason}" for e, reason in stuck_errors)
-        parts.append(
-            ":grey_question: 権限不足のように見えますが、許可しても直らないと判断したため、"
-            "ボタンは出していません:\n"
-            f"{lines}\n"
-            "内容を確認し、別の指示を出してください。"
-        )
-    buttons_throttled = bool(permission_errors) and _denial_buttons_throttled(conversation_id)
-    if permission_errors:
-        log.warning("agy permission errors: %r (buttons throttled=%s)", permission_errors, buttons_throttled)
-        lines = "\n".join(f"- {_describe_tool_error(e)}" for e in permission_errors)
-        if buttons_throttled:
-            parts.append(
-                ":no_entry: 短時間に権限拒否が続いたため、許可ボタンを一時停止しました"
-                "（エージェントが権限確認を繰り返している可能性があります）。拒否された操作:\n"
-                f"{lines}\n"
-                "恒久的に必要な操作は、運用担当にプロジェクトの許可リストへの追加を依頼してください。"
-            )
-        else:
-            parts.append(
-                ":warning: 一部のツール実行が権限不足で拒否されました:\n"
-                f"{lines}\n"
-                "下のボタンでこの会話だけ許可して再実行できます（今後もずっと許可したい場合は、"
-                "運用担当にプロジェクトの許可リストへの追加を依頼してください）。"
-            )
-    if not tool_errors and result.get("denied_actions") and not result.get("response"):
-        # Confirmed by testing (see GREY_QUESTION_AUTO_RETRIES and the log
-        # analysis behind its value): this situation usually clears up on
-        # its own if you just ask again, since it's often an async
-        # permission check that hadn't resolved yet rather than a real,
-        # persistent denial - so try that automatically first, silently,
-        # a bounded number of times, before bothering a human. Bounded
-        # deliberately (never looped until it stops happening) to cap the
-        # cost/time of a run that's stuck for a real reason. This can
-        # never fire back-to-back with a genuine denial in the *same*
-        # turn - tool_errors must be empty to get here at all, so the
-        # moment a real, actionable denial shows up, this whole branch is
-        # skipped in favor of the permission_errors/other_errors handling
-        # above, buttons and all, with no further auto-retry.
-        made_progress = (result.get("_tool_steps") or 0) > 0
-        if (progress_retries_left > 0) if made_progress else (auto_retries_left > 0):
-            log.info("empty response with stale denied_actions (num_turns=%s, tool_steps=%s) - "
-                      "auto-retrying (no-progress left=%d, progress left=%d)",
-                      result.get("num_turns"), result.get("_tool_steps"),
-                      auto_retries_left, progress_retries_left)
-            _run_and_reply(
-                client, store, permissions, channel_id, thread_key, project_id,
-                conversation_id, AUTO_RETRY_TEXT, persona_kwargs,
-                status_text="反応が無かったので自動的に再試行しています...",
-                remember_text=remember_text if remember_text is not None else text,
-                auto_retries_left=auto_retries_left if made_progress else auto_retries_left - 1,
-                progress_retries_left=progress_retries_left - 1 if made_progress else progress_retries_left,
-                model=model, effort=effort, channel_cfg=channel_cfg,
-            )
-            return
-
-        # `denied_actions` (like duration_seconds/usage in the same result)
-        # is cumulative for the whole conversation, not scoped to this turn,
-        # and never clears once set - confirmed by testing: it stays set on
-        # every later turn even when that turn has real, substantive
-        # content (agy did make genuine progress and reported back). So
-        # this note is only useful/accurate on a turn that *also* came back
-        # with an empty response - pairing it with real response text would
-        # misleadingly suggest nothing happened when something clearly did.
-        denied_desc = ", ".join(
-            d.get("display_name") or d.get("action") or "?" for d in result["denied_actions"]
-        )
-        if made_progress:
-            # Empty response, but tools did run this turn: the model just
-            # keeps ending its turns early mid-task, and the automatic
-            # nudges ran out. The old "past denial" wording would be
-            # misleading here - the denial flag is stale, not the cause.
-            parts.append(
-                ":hourglass: モデルが作業の途中で空の応答を返してターンを終えることを繰り返しました"
-                "（自動で続行を促しましたが、まだ作業の途中のようです）。"
-                "「続けて」と送ると再開します。"
-            )
-        elif result.get("num_turns") == 1:
-            # Confirmed by testing: this can happen on a conversation's
-            # very first turn, when a tool call ran async (WaitMsBeforeAsync)
-            # and its permission check only resolved *after* this print-mode
-            # call had already captured its stream and returned - so there's
-            # no earlier turn for anything to be "past" from; saying so
-            # would be flatly wrong, not just imprecise.
-            parts.append(
-                f":grey_question: 今回の処理中に非同期実行されていた操作({denied_desc})が"
-                "権限不足で拒否されたようですが、結果が確定する前にこのターンが終了したため詳細は表示できません。"
-                "もう一度はっきり「実行して」と頼んでください。"
-            )
-        else:
-            parts.append(
-                f":grey_question: この会話には過去に拒否された操作({denied_desc})が残っていますが、"
-                "今回のターンでは新たなツール実行は発生しませんでした。"
-                "もう一度はっきり「実行して」と頼んでください。"
-            )
-
-    outgoing_text = "\n\n".join(parts) if parts else "(empty response)"
-    # Credential values the agent may have come across never go to Slack (tools/cred_profiles.py).
-    outgoing_text = cred_profiles.mask(outgoing_text, cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent)))
-
-    secrets = cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent))
-    md_groups = None
-    md_extra = ""
-    if gfm_reply is not None:
-        md_groups = _split_gfm(cred_profiles.mask(gfm_reply, secrets))
-        md_extra = cred_profiles.mask("\n\n".join(parts[1:]), secrets) if response_text else outgoing_text
-        if not md_groups:
-            md_groups = None
-
-    blocks = None
-    button_errors = ([] if buttons_throttled else list(permission_errors)) + refused_offer
-    if button_errors:
-        retry_id = uuid.uuid4().hex[:12]
-        store.put_retry(retry_id, channel_id, thread_key, project_id, conversation_id,
-                         remember_text if remember_text is not None else text)
-        refused = {(_grantable_entry(e) or {}).get("entry") for e in refused_offer}
-        if md_groups:
-            blocks = _build_reply_blocks(
-                outgoing_text, button_errors, retry_id, refused_entries=refused,
-                base_blocks=_markdown_last_blocks(md_groups[-1], md_extra))
-        else:
-            blocks = _build_reply_blocks(
-                outgoing_text, button_errors, retry_id, refused_entries=refused)
-
-    posts = _reply_posts(outgoing_text, blocks, md_groups, md_extra)
-
-    for post_text, post_blocks in posts:
-        log.info("posting to slack text=%r", post_text)
-        try:
-            client.chat_postMessage(
-                channel=channel_id, thread_ts=thread_key,
-                text=post_text, blocks=post_blocks, **persona_kwargs,
-            )
-        except Exception:
-            # Confirmed by testing: a malformed block (e.g. a confirm dialog
-            # that used to embed an arbitrarily long command and blew past
-            # Slack's 300-char limit) makes this call fail outright and the
-            # *entire* reply silently never reaches Slack - no buttons, no
-            # text, nothing. A plain-text-only retry is worth far more than
-            # losing real progress to a formatting bug - kept as a backstop
-            # even now that the confirm dialogs are fixed-length by design.
-            log.exception("failed to post reply with blocks, retrying as plain text")
-            try:
-                client.chat_postMessage(
-                    channel=channel_id, thread_ts=thread_key,
-                    text=post_text, **persona_kwargs,
-                )
-            except Exception:
-                log.exception("plain-text fallback post also failed")
-
-    # agy often reports a generated artifact (a chart, a report PDF, ...)
-    # as a file:// link, which nothing in Slack can actually open - upload
-    # the file itself so it's viewable right in the thread instead.
-    for path in _extract_uploadable_files(result.get("response"), project_id, conversation_id):
-        try:
-            client.files_upload_v2(
-                channel=channel_id, thread_ts=thread_key,
-                file=str(path), filename=path.name, title=path.name,
-            )
-            log.info("uploaded generated file to slack: %s", path)
-        except Exception:
-            log.exception("failed to upload generated file %s", path)
-
-    for path in mermaid_images:
-        try:
-            client.files_upload_v2(
-                channel=channel_id, thread_ts=thread_key,
-                file=str(path), filename=path.name, title="diagram",
-            )
-            log.info("uploaded rendered mermaid diagram to slack: %s", path)
-        except Exception:
-            log.exception("failed to upload mermaid diagram %s", path)
-
-
-def build_app() -> App:
-    channel_map = load_channel_map()
-    store = ThreadStore(STATE_PATH)
-    permissions = ProjectPermissionsFile(AGY_PROJECTS_DIR)
-    locks = KeyedLocks()
-
-    def _sweep_temp_grants() -> None:
-        while True:
-            time.sleep(AGY_TEMP_GRANT_SWEEP_INTERVAL_SEC)
-            try:
-                for project_id, entry in store.sweep_stale_temp_grants(AGY_TEMP_GRANT_MAX_AGE_SEC):
-                    permissions.remove_entry(project_id, entry)
-                    log.info("swept stale temp grant %r (project=%s, older than %ss without a clean turn)",
-                              entry, project_id, AGY_TEMP_GRANT_MAX_AGE_SEC)
-            except Exception:
-                log.exception("temp-grant sweep failed")
-
-    threading.Thread(target=_sweep_temp_grants, daemon=True).start()
-
-    app = App(token=os.environ["SLACK_BOT_TOKEN"])
-    self_user_id = app.client.auth_test()["user_id"]
-    mention_re = re.compile(rf"<@{re.escape(self_user_id)}>\s*")
-    log.info("bridge bot user id=%s (mention required to start a new conversation)", self_user_id)
-
-    @app.event("message")
-    def handle_message(event, client, logger):  # noqa: ANN001 - Bolt signature
+    def handle_message(self, event: dict) -> None:
         # Ignore edits, deletes, bot messages, thread-broadcast echoes, etc.
         # A plain human message has no "subtype". This also quietly ignores
         # messages posted via an Incoming Webhook (e.g. a batch job posting
@@ -1945,11 +1605,12 @@ def build_app() -> App:
         # subtype="file_share" and is still a human message, so let it through.
         if event.get("subtype") not in (None, "file_share"):
             return
-
         channel_id = event.get("channel")
-        channel_cfg = channel_map.get(channel_id)
+        channel_cfg = self.channel_map.get(channel_id)
         if not channel_cfg:
             return  # not one of our bridged channels
+        if event.get("user") == self.self_user_id:
+            return
 
         project_id = channel_cfg["project"]
         text = event.get("text", "")
@@ -1958,224 +1619,126 @@ def build_app() -> App:
         is_reply = incoming_thread_ts is not None and incoming_thread_ts != ts
         thread_key = incoming_thread_ts if is_reply else ts
 
-        conversation_id = store.get(channel_id, thread_key) if is_reply else None
-
         # Confirmed by testing: replying to *any* message opens a Slack
         # thread regardless of whether its root (or anything else in it)
         # was ever mentioned, ignored or not - so gating only on `is_reply`
         # let a reply to a completely un-mentioned message quietly start a
         # conversation, defeating the whole "mention to activate" premise.
         # A reply only skips the mention gate once its thread is already
-        # *activated* (has a stored conversation) - which only happens once
-        # some message in it passed this same gate - so replying in a
-        # brand-new/never-activated thread needs its own mention, exactly
-        # like a new top-level message; every later reply in that thread is
-        # then mention-free as before.
-        is_activating = not is_reply or conversation_id is None
-        if is_activating:
-            if not mention_re.search(text):
-                return
-            text = mention_re.sub("", text).strip()
+        # *activated* (has a conversation, or a run that is creating one).
+        activated = is_reply and (self.store.get(channel_id, thread_key) is not None
+                                  or self.runs.active(channel_id, thread_key))
+        if not activated and not self.mention_re.search(text):
+            return
+        if not self.allowed(channel_id, event.get("user"), "a message"):
+            return
+        persona = _persona_kwargs(channel_cfg)
+
+        def say(message: str) -> None:
+            self.client.chat_postMessage(channel=channel_id, thread_ts=thread_key, text=message, **persona)
+
+        conversation_id = None
+        if not activated:
+            text = self.mention_re.sub("", text).strip()
             if not text:
-                # Confirmed by testing: a mention with nothing else in the
-                # message leaves an empty prompt, which agy itself rejects
-                # outright ("error: Error: empty prompt") - run_agy() then
-                # raises, and the generic exception handler further down
-                # can only report a vague "invocation failed". Catch it
-                # here instead, with a message that actually explains it.
-                client.chat_postMessage(
-                    channel=channel_id,
-                    thread_ts=thread_key,
-                    text="メンションだけじゃなくて、本文も書いてや。",
-                    **_persona_kwargs(channel_cfg),
-                )
+                say("メンションだけじゃなくて、本文も書いてや。")
                 return
+            resume_match = _RESUME_RE.match(text)
+            if resume_match:
+                had_leading_backtick = resume_match.group(1) is not None
+                conversation_id = resume_match.group(2)
+                text = resume_match.group(3).strip()
+                if had_leading_backtick and text.endswith("`"):
+                    text = text[:-1].rstrip()
+                if not text:
+                    say("resumeの後にメッセージ本文も書いてや（例: `resume <会話ID> 続きをお願い`）")
+                    return
 
-        resume_match = _RESUME_RE.match(text) if is_activating else None
-        if resume_match:
-            had_leading_backtick = resume_match.group(1) is not None
-            conversation_id = resume_match.group(2)
-            text = resume_match.group(3).strip()
-            if had_leading_backtick and text.endswith("`"):
-                text = text[:-1].rstrip()
-            if not text:
-                client.chat_postMessage(
-                    channel=channel_id,
-                    thread_ts=thread_key,
-                    text="resumeの後にメッセージ本文も書いてや（例: `resume <会話ID> 続きをお願い`）",
-                    **_persona_kwargs(channel_cfg),
-                )
-                return
-
-        log.info("incoming text=%r channel=%s thread_key=%s conversation=%s%s",
-                  text, channel_id, thread_key, conversation_id,
-                  " (resumed)" if resume_match else "")
-
+        log.info("incoming text=%r channel=%s thread_key=%s%s", text, channel_id, thread_key,
+                 f" (resume {conversation_id})" if conversation_id else "")
         attachment_note, attachment_notice = _save_slack_attachments(event, project_id, thread_key)
         if attachment_note:
             text = f"{text}\n\n{attachment_note}".strip()
         if attachment_notice:
-            client.chat_postMessage(
-                channel=channel_id,
-                thread_ts=thread_key,
-                text=attachment_notice,
-                **_persona_kwargs(channel_cfg),
-            )
+            say(attachment_notice)
+        if not text:
+            return
+        self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
 
-        model, effort = channel_cfg.get("model"), channel_cfg.get("effort")
-        with locks.get((channel_id, thread_key)):
-            _run_and_reply(
-                client, store, permissions, channel_id, thread_key, project_id,
-                conversation_id, text, _persona_kwargs(channel_cfg),
-                model=model, effort=effort, channel_cfg=channel_cfg,
-            )
-
-    def _grant_and_retry(body: dict, client, permanent: bool) -> None:
-        action = body["actions"][0]
+    def handle_button(self, body: dict, choice: str) -> None:
+        """`choice`: once / conversation / deny / stop, or expired (a button of an earlier version)."""
+        channel_id = (body.get("channel") or {}).get("id")
+        if channel_id not in self.channel_map:
+            return
+        clicker = (body.get("user") or {}).get("id")
+        if not self.allowed(channel_id, clicker, "a button"):
+            return
         try:
-            payload = json.loads(action["value"])
-        except (KeyError, json.JSONDecodeError):
-            log.error("bad button value: %r", action.get("value"))
-            return
-        retry_id = payload.get("retry_id")
-        entries = payload.get("entries") or []
-        describe = payload.get("describe") or ", ".join(entries)
-        ctx = store.get_retry(retry_id) if retry_id else None
+            value = json.loads(body["actions"][0]["value"])
+            run = self.runs.get(value.get("run"))
+        except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
+            value, run = {}, None
+        if run and run.channel_id == channel_id and choice == "stop":
+            run.stop()
+        elif run and run.channel_id == channel_id and choice != "expired":
+            run.decide(value.get("req"), choice)
+        else:
+            ts = (body.get("message") or {}).get("ts")
+            if ts:
+                self.client.chat_update(channel=channel_id, ts=ts, text=_EXPIRED_BUTTON_TEXT, blocks=[])
 
-        message = body.get("message") or {}
-        origin_channel_id = body["channel"]["id"]
-        message_ts = message.get("ts")
+    def report_interrupted_runs(self) -> None:
+        for channel_id, thread_ts in self.store.take_interrupted_runs():
+            channel_cfg = self.channel_map.get(channel_id)
+            if not channel_cfg or not self.allowed(channel_id, None, "a restart notice", require_actor=False):
+                continue
+            try:
+                self.client.chat_postMessage(
+                    channel=channel_id, thread_ts=thread_ts, **_persona_kwargs(channel_cfg),
+                    text=":warning: ブリッジが停止・再起動したため、このスレッドの実行は中断しました。"
+                         "続ける場合は、このスレッドに返信してください。")
+            except Exception:
+                log.exception("could not report an interrupted run in %s", channel_id)
 
-        if not ctx or not entries:
-            if message_ts:
-                client.chat_update(
-                    channel=origin_channel_id, ts=message_ts,
-                    text=":warning: このボタンは期限切れです。もう一度メッセージを送ってください。",
-                    blocks=[],
-                )
-            return
 
-        clicker = (body.get("user") or {}).get("username") or (body.get("user") or {}).get("id") or "?"
-        log.info("%s permission grant for entries=%r by user=%s",
-                  "permanent" if permanent else "one-time", entries, clicker)
+BUTTON_ACTIONS = {"perm_once": "once", "perm_conversation": "conversation", "perm_deny": "deny",
+                  "run_stop": "stop",
+                  # buttons posted by earlier versions
+                  "grant_once": "expired", "grant_permanent": "expired", "deny_grant": "expired"}
 
-        channel_cfg = channel_map.get(ctx["channel_id"], {})
-        persona = _persona_kwargs(channel_cfg)
-        if _is_relaxed(channel_cfg):    # a button left from before the channel was relaxed grants nothing
-            if message_ts:
-                client.chat_update(channel=origin_channel_id, ts=message_ts, blocks=[],
-                                   text=":information_source: このチャンネルは `permission_mode: relaxed` のため、"
-                                        "許可ボタンは使いません。もう一度メッセージを送ってください。")
-            store.delete_retry(retry_id)
-            return
-        label = "恒久的に許可" if permanent else "今回だけ許可"
-        conversation_id = ctx["conversation_id"]
-        _reset_denial_throttle(conversation_id)
-        _forget_user_denial(conversation_id, entries)
 
-        for entry in entries:
-            newly_added = permissions.add_entry(ctx["project_id"], entry)
-            if permanent:
-                store.promote_temp_grant(ctx["project_id"], entry)
-            if newly_added and not permanent:
-                # Deferred release (see _run_and_reply's clean-turn check
-                # and the sweep thread below) instead of tearing this down
-                # the moment *this one* retry finishes - so granting a
-                # different entry later in the same conversation doesn't
-                # undo it.
-                store.add_temp_grant(conversation_id, entry)
+def release_old_temp_grants(store: "ThreadStore", permissions: "ProjectPermissionsFile") -> None:
+    for project_id, entry in store.take_temp_grants():
+        log.info("releasing a one-time grant left by an earlier version (project=%s): %r", project_id, entry)
+        permissions.remove_entry(project_id, entry)
 
-        if message_ts:
-            client.chat_update(
-                channel=origin_channel_id, ts=message_ts,
-                text=f":gear: {label}して再実行しています... (`{describe}`)",
-                blocks=[],
-            )
 
-        # Confirmed by testing: agy doesn't always actually retry a
-        # previously-denied action just because you resend the same
-        # prompt - it can non-deterministically choose to give up instead
-        # (an empty response, no fresh tool call at all), especially since
-        # the tool's own denial message tells the model not to try to work
-        # around it. Prefix an explicit instruction naming what was just
-        # allowed, so the retry actually exercises the grant.
-        retry_prompt = (
-            f"(先ほど拒否された次の操作が許可されました。実行してください: `{describe}`)\n"
-            + "\n"
-            f"{ctx['prompt_text']}"
-        )
+def build_app() -> App:
+    cfg = load_config()
+    channel_map = load_channel_map(cfg)
+    store = ThreadStore(STATE_PATH)
+    release_old_temp_grants(store, ProjectPermissionsFile(AGY_PROJECTS_DIR))
 
-        model, effort = channel_cfg.get("model"), channel_cfg.get("effort")
-        try:
-            _run_and_reply(
-                client, store, permissions, ctx["channel_id"], ctx["thread_ts"],
-                ctx["project_id"], conversation_id, retry_prompt, persona,
-                status_text="許可して再実行しています...",
-                remember_text=ctx["prompt_text"],
-                model=model, effort=effort, channel_cfg=channel_cfg,
-            )
-        finally:
-            store.delete_retry(retry_id)
+    app = App(token=os.environ["SLACK_BOT_TOKEN"])
+    self_user_id = app.client.auth_test()["user_id"]
+    bridge = Bridge(app.client, store, channel_map, cfg["owner"], cfg.get("allowed_bots") or [], self_user_id)
+    log.info("bridge bot user id=%s owner=%s (mention required to start a new conversation)",
+             self_user_id, cfg["owner"])
 
-    def _deny_and_retry(body: dict, client) -> None:
-        action = body["actions"][0]
-        try:
-            payload = json.loads(action["value"])
-        except (KeyError, json.JSONDecodeError):
-            log.error("bad button value: %r", action.get("value"))
-            return
-        retry_id = payload.get("retry_id")
-        describe = payload.get("describe") or "?"
-        ctx = store.get_retry(retry_id) if retry_id else None
+    @app.event("message")
+    def handle_message(event):  # noqa: ANN001 - Bolt signature
+        bridge.handle_message(event)
 
-        message = body.get("message") or {}
-        origin_channel_id = body["channel"]["id"]
-        message_ts = message.get("ts")
+    def register(action_id: str, choice: str) -> None:
+        @app.action(action_id)
+        def handle_action(ack, body):  # noqa: ANN001 - Bolt signature
+            ack()
+            bridge.handle_button(body, choice)
 
-        if not ctx:
-            if message_ts:
-                client.chat_update(
-                    channel=origin_channel_id, ts=message_ts,
-                    text=":warning: このボタンは期限切れです。もう一度メッセージを送ってください。",
-                    blocks=[],
-                )
-            return
+    for action_id, choice in BUTTON_ACTIONS.items():
+        register(action_id, choice)
 
-        clicker = (body.get("user") or {}).get("username") or (body.get("user") or {}).get("id") or "?"
-        log.info("denied grant for %r by user=%s", describe, clicker)
-        _remember_user_denial(ctx.get("conversation_id"), payload.get("entries") or [])
-
-        # Deliberately no agy turn here: the permission_errors text this
-        # button was attached to already told agy everything it knows about
-        # the denial. Sending it a "you were denied" prompt just invited it
-        # to guess at a workaround on its own initiative (exactly what
-        # agent-safety-rules.md #2 asks it to get permission first) instead of waiting
-        # for one from the user - so the thread simply sits here until the
-        # user replies with what to do next.
-        if message_ts:
-            client.chat_update(
-                channel=origin_channel_id, ts=message_ts,
-                text=f":no_entry_sign: 拒否しました (`{describe}`)。"
-                     "このスレッドに返信して、次の指示を送ってください。",
-                blocks=[],
-            )
-        store.delete_retry(retry_id)
-
-    @app.action("grant_once")
-    def handle_grant_once(ack, body, client):  # noqa: ANN001 - Bolt signature
-        ack()
-        _grant_and_retry(body, client, permanent=False)
-
-    @app.action("grant_permanent")
-    def handle_grant_permanent(ack, body, client):  # noqa: ANN001 - Bolt signature
-        ack()
-        _grant_and_retry(body, client, permanent=True)
-
-    @app.action("deny_grant")
-    def handle_deny_grant(ack, body, client):  # noqa: ANN001 - Bolt signature
-        ack()
-        _deny_and_retry(body, client)
-
+    bridge.report_interrupted_runs()
     return app
 
 
@@ -2188,8 +1751,14 @@ def check_agy_available() -> None:
                  "Set AGY_BIN to the absolute path of agy (e.g. in the env file).")
 
 
+def _on_sigterm(signum, frame) -> None:
+    SHUTTING_DOWN.set()
+    sys.exit(0)
+
+
 def main() -> None:
     check_agy_available()
+    signal.signal(signal.SIGTERM, _on_sigterm)
     app = build_app()
     handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
     handler.start()

@@ -20,6 +20,8 @@ oauth_config:
       - chat:write.customize
       - channels:history
       - groups:history
+      - channels:read
+      - groups:read
       - files:read
       - files:write
 settings:

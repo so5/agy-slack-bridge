@@ -17,17 +17,25 @@
 # `--model`/`--effort` flags for every turn in that channel (see `agy models`
 # for the current list). Some model names already bake in a reasoning tier
 # (e.g. "-high"/"-low" suffix) and error out if combined with `effort` - set
-# one or the other, not both, for those. A channel with no real project (see
-# "default-cli-project" below) plus a high-reasoning model makes a plain
-# thinking-mode chat channel with no workspace/file access.
+# one or the other, not both, for those. The model ID agy is given is the model, with
+# "-<effort>" appended when effort is set. agy's built-in "default-cli-project" cannot be used
+# (it belongs to the web UI).
 #
-# permission_mode (optional): "ask" (default) - denied operations get permission buttons - or
+# permission_mode (optional): "ask" (default) - agy asks with permission buttons, and waits - or
 # "relaxed" - agy runs with --dangerously-skip-permissions; neither prompts nor deny rules apply
 # and the only boundary is the sandbox. agy ALWAYS runs inside bubblewrap in both modes.
 #
 # sandbox (optional): additions to what agy sees inside the sandbox. ro / rw: extra paths
 # (absolute or ~); project_ro: more read-only globs inside the project (scripts/, .venv/ etc.
 # already are). See "Isolation (bwrap)" in docs/usage.md.
+#
+# owner (REQUIRED; the bridge does not start without it): the Slack user ID of the one person
+# who may instruct the bridge (profile -> "..." -> "Copy member ID"). It reacts only in PRIVATE
+# channels whose members are the owner, this app and the bots listed in allowed_bots (bot user
+# IDs, optional). Anywhere else, and when the members cannot be checked, it stays silent and
+# only logs why. Needs the bot scopes channels:read and groups:read.
+#owner: U0123ABCD
+#allowed_bots: [U0456EFGH]
 #
 # `channels:` is empty until tools/setup_agy_project.py (or you) add entries;
 # the commented block below shows the shape of an entry.
@@ -46,15 +54,3 @@ channels: {}
 #     project: "22222222-2222-2222-2222-222222222222"
 #     display_name: "secretary"
 #     icon_emoji: ":memo:"
-#   C0999GEMINI1:
-#     project: "default-cli-project"  # agy's built-in no-workspace project
-#     display_name: "Gemini"
-#     icon_emoji: ":sparkles:"
-#     model: "gemini-3.1-pro-high"
-
-# Optional: limits on permission buttons per conversation (defaults shown). After
-# `button_limit` button-bearing denials within `window_seconds` (and no grant click in
-# between) buttons stop being offered. Read at startup.
-#permission_throttle:
-#  button_limit: 3
-#  window_seconds: 600

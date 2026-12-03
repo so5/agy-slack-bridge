@@ -8,7 +8,9 @@ can talk to your agy agents from Slack.
 - Each Slack channel maps 1:1 to one agy project.
 - A message that **@-mentions the bot** starts a conversation; the reply is posted in a thread.
   Follow-up replies inside the thread need no mention.
-- When an action is denied, Slack shows **permission buttons**, so you can approve even from a phone.
+- When something needs permission, Slack shows **permission buttons** in the middle of the run, and answering continues the same turn, even from a phone.
+- Long tasks post their progress; replies sent meanwhile join the same conversation, and a stop button cancels.
+- Only you (the configured owner) can instruct it, and it reacts only in private channels where the owner is alone.
 - agy always runs inside an OS sandbox (bubblewrap).
 - Images, PDFs, CSVs etc. that agy generates are uploaded to the thread; Mermaid diagrams become images.
 
@@ -34,19 +36,26 @@ sequenceDiagram
     participant A as agy (project directory)
     U->>B: @agy tidy up the invoices (in the channel)
     B->>A: run in that channel's project
-    A-->>B: an action that needs permission is denied
-    B-->>U: permission buttons (allow and re-run / refuse)
+    A-->>B: asks before an action that needs permission
+    B-->>U: permission buttons (once / in this conversation / refuse)
     U->>B: press a button (even from a phone)
-    B->>A: allow it and continue
+    B->>A: answer, and the same turn goes on
     A-->>B: results and files
     B-->>U: reply in the thread, upload files
 ```
 
 ## ⚠ Security assumptions
 
-Anyone who can post in a bridged channel can have agy run commands, edit files, and more, with the permissions
-of the user running agy. Make the channel **private, with only the person who runs agy and the bridge, plus the
-bot**. Inviting anyone else amounts to handing them that user account.
+**Principles:**
+
+- Each user authenticates with the official CLI.
+- The bridge does not handle the AI CLI's credentials.
+- Only the owner can give instructions.
+
+Whoever can instruct the bridge can have agy run commands, edit files and more with the permissions of the user
+running agy. So the bridge **takes instructions only from the owner (one user set in config.yaml) and reacts only in
+private channels whose members are the owner, the app and the bots you list** ("Who may use it" in
+[docs/usage.en.md](docs/usage.en.md)).
 
 agy always runs inside an OS sandbox (bubblewrap); where that is not available it does not run. See "Isolation (bwrap) and permission_mode" in [docs/usage.en.md](docs/usage.en.md) and [docs/permissions.en.md](docs/permissions.en.md).
 
@@ -168,6 +177,7 @@ The original `config.yaml` is kept as `config.yaml.bak`.
 |---|---|
 | `SLACK_BOT_TOKEN（xoxb-…）` | Paste the Bot token from step 1 (input is not echoed). Empty skips |
 | `SLACK_APP_TOKEN（xapp-…）` | Paste the App token from step 1 |
+| `owner の Slack ユーザー ID` | **Required**: your user ID (Slack profile → ︙ → "Copy member ID"). The bridge does not start without it |
 | `設定済みのトークンを入れ直しますか?（…）` | Asked only when one of them is already set. **N** (default): keep as is. **y**: asks again for the ones already set too (empty keeps the current value). `env` is outside git, so this cannot be undone |
 
 The tokens are saved to `~/.config/agy-slack-bridge/env` (0600). Ones already set are not asked again unless you answer that you want to re-enter them.

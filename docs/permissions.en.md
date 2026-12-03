@@ -8,10 +8,10 @@ inside it, **agy's permissions (this page)** decide which operations may run.
 | Layer | Location | Contents | Scope |
 |---|---|---|---|
 | Project grants | `permissionGrants.permissionGrants.allow` in `~/.gemini/config/projects/<id>.json` | entries such as `command(...)`, `read_url(...)` | that project (= Slack channel) only |
-| Temporary grants | the bridge's state DB (`temp_grants`) | the same kind of entries | for that conversation only |
+| Conversation grants | the bridge's state DB (`conversation_grants`) | the same kind of entries | that conversation only; agy is answered "once" each time |
 | agy's own allow/deny lists | `permissions.allow` / `deny` and `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` | entries or absolute paths | all of agy (the bridge **does not write** here) |
 
-**The bridge writes only the project's `permissionGrants`.** Inside the sandbox agy can rewrite neither that file nor `settings.json` (read-only).
+**The bridge adds grants neither to `settings.json` nor to the project's permission file.** Inside the sandbox agy can rewrite neither (read-only).
 
 ### Why permissions are per project
 
@@ -36,15 +36,14 @@ A grant in `settings.json`'s `permissions.allow` applies to every agy project (=
 - Read-only scripts with fixed arguments (e.g. `scripts/foo.py`) may be allowed by prefix. However, if the script lets you pass the output destination as an argument, fix the output destination first.
 - `read_url(domain)` works per domain. Since it is a read-only tool, it is relatively safe to allow in bulk the known domains used by that project (e.g. `arxiv.org` for a research project).
 
-## 4. Temporary grants and permanent grants
+## 4. Conversation grants and permanent grants
 
-- The "Allow and re-run" button on a denied operation is a temporary grant for that conversation, written to **that project's** `permissionGrants.allow` and recorded in the bridge's state DB (`temp_grants`, per conversation).
-  - It is released when the conversation finishes a clean turn (no errors), unless another conversation of the same project still needs it.
-  - It is also released one hour (`AGY_TEMP_GRANT_MAX_AGE_SEC`) after it was given.
-- An operation you refused is refused automatically for the rest of the conversation. When it is asked for again, an "allow after all" button is offered once.
-- There is no button for permanent grants. The operator edits the project's `permissionGrants.allow`.
+- agy's permission question becomes Slack buttons in the middle of the run (allow once / allow in this conversation / refuse / stop). See "Tool permissions" in [usage.en.md](usage.en.md).
+- "Allow in this conversation" is remembered by the bridge; the project's permission file is not changed. Commands match exactly.
+- One-time grants that an earlier version wrote into a project's `permissionGrants.allow` and had not released yet are removed once at startup.
+- An operation you refused is asked about once more when requested again in the same conversation, then refused automatically (until the bridge restarts).
+- There is no button for permanent grants. The operator edits the project's `permissionGrants.allow` (applies from the next turn).
 - agy matches commands by prefix, so before permanently allowing a script, make sure it is **read-only inside the sandbox** (under `scripts/`, for example). A permanently allowed script in a writable place can have its content replaced.
-- Silent denials: a `run_command` or MCP call that ends "DONE, no output" is treated as denied and gets a button, unless it matches an entry already allowed.
 
 In a `permission_mode: relaxed` channel agy asks nothing, so neither these grants nor the buttons are used ([usage.en.md](usage.en.md)).
 

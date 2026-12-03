@@ -33,6 +33,7 @@
 | Socket Mode | 有効 | 外向きの接続だけで動かす |
 | Bot Token Scopes | `chat:write` | 返信の投稿（必須） |
 | | `channels:history` / `groups:history` | 公開 / 非公開チャンネルのメッセージを受け取る（ブリッジするチャンネルの種類に合わせて） |
+| | `channels:read` / `groups:read` | チャンネルが非公開で、owner 以外がいないことの確認（**必須**。無いと反応しない） |
 | | `files:read` | メッセージに添付されたファイルの取り込み（任意） |
 | | `files:write` | agy が作ったファイルのアップロード（任意） |
 | | `chat:write.customize` | チャンネルごとの表示名・アイコン（任意） |
@@ -43,6 +44,11 @@
 
 ## セキュリティ上の注意
 
-ブリッジされたチャンネルに投稿できる人は、そのチャンネルに対応する `agy` プロジェクトに、
-マシン上で作業させることができます（コマンドの実行、ファイルの編集、メール送信など。プロジェクトの
-許可で許された範囲で）。メンバーを信頼できる非公開チャンネルを使い、公開チャンネルは避けてください。
+ブリッジは、`config.yaml` の `owner` の指示だけを受け付け、owner・このアプリ・`allowed_bots` だけがいる
+非公開チャンネルでしか反応しません（[usage.md](usage.md) の「利用者の制限」）。
+
+## 以前の版のアプリを更新する
+
+1. <https://api.slack.com/apps> でアプリを開き、**OAuth & Permissions** の Bot Token Scopes に `channels:read` と
+   `groups:read` を足します（または **App Manifest** に、新しい `slack-app-manifest.yaml` の内容を反映します）。
+2. 表示に従って、ワークスペースに**再インストール**します。Bot トークンが変わった場合は、`env` を更新します。

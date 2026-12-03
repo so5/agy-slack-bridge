@@ -117,8 +117,8 @@ systemd で動かすときの注意:
 1. ボットを招待したチャンネルで、`@agy こんにちは` のように**メンションして**メッセージを送る。
    新しいメッセージにはメンションが必要です。
 2. スレッドに返信が付けば成功です。スレッド内の続きの返信にメンションは要りません。
-3. 「権限がない」という表示とボタンが出たら、[usage.md](usage.md) の「Managing permissions from Slack」の
-   とおりに許可します。最初のうちは許可ボタンがよく表示されます。
+3. agy が許可を求めるボタンを出したら、[usage.md](usage.md) の「Tool permissions」のとおりに答えます。
+   最初のうちはよく表示されます。
 
 ## 5. 日々の運用
 
@@ -137,6 +137,19 @@ systemctl --user restart agy-slack-bridge.service
 
 コードだけが入れ替わり、設定（`config.yaml`、`env`、状態 DB）はそのままです。
 
+### `-p` で呼んでいた版から更新する(owner が必須になりました)
+
+1. Slack アプリにスコープ `channels:read` と `groups:read` を足して、再インストールします（[slack-app.md](slack-app.md)）。
+2. `config.yaml` のトップレベルに `owner: U…`（指示する本人のユーザー ID）を足します。他の bot がいるチャンネルは
+   `allowed_bots` も書きます。`project: default-cli-project` のチャンネルがあれば、別のプロジェクトにします。
+3. `python3 tools/install.py --no-setup [同じオプション]` を実行します。
+4. 再起動の前に、チャンネルが条件を満たすか確かめます（何も投稿しません）:
+   `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`。「使えない」チャンネルは、非公開にする（公開チャンネルは
+   Slack で非公開に変更できます）か、他の参加者を外します。
+5. ブリッジを再起動します。
+
+戻す場合は、前の版を入れ直して再起動します（`owner` と `allowed_bots` は、前の版では無視されます）。
+
 ## 7. アンインストール
 
 1. `systemctl --user disable --now agy-slack-bridge.service` と、ユニットファイルの削除。
@@ -151,16 +164,17 @@ systemctl --user restart agy-slack-bridge.service
 
 | 症状 | 確認すること |
 |---|---|
+| ボットが返事をしない（ログに `not reacting to`） | owner の指示か。チャンネルが非公開で、owner・アプリ・`allowed_bots` 以外がいないか。スコープ `channels:read` / `groups:read`（`tools/check_channels.py` で確かめる） |
 | ボットが返事をしない | ボットがチャンネルに招待されているか。新しいメッセージに**メンション**を付けたか。チャンネル ID が `config.yaml` の `channels` にあるか。サービスが動いているか（`systemctl --user status …`）。ジャーナルのエラー。トークン（`env`）と、アプリのイベント購読・Socket Mode |
 | 起動直後に終了する（`agy not found`） | `AGY_BIN` に `agy` の絶対パスを設定する。`PATH` が最小限の systemd では、素の `agy` は見つからない |
 | Slack に `agy invocation failed` | ジャーナルを見る。`agy` が非ゼロで終了したときは、標準出力の末尾がログに残る。`agy` にログインできているか（ブリッジを動かすユーザーで `agy -p hi`） |
 | `RESOURCE_EXHAUSTED` | モデルの利用枠切れ。`config.yaml` の `model` を別系統のモデルに変えて再起動する |
-| 「権限がない」と表示される | 正常な動作。ボタンで許可する。恒久的に必要なら、プロジェクトの許可ファイルに足す |
+| 許可を求めるボタンが出る | 正常な動作。ボタンで答える。恒久的に必要なら、プロジェクトの許可ファイルに足す |
 | 「隔離(bwrap)を用意できないため agy を実行しません」 | 表示された理由を確認する。`bwrap` の有無、`sandbox` に指定したパスの存在、`~/.gemini/antigravity-cli/settings.json` の有無（`install.py` が作る） |
 | agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
 | コミットが「検査ができません」で止まる | gitleaks が無い。`install.py --gitleaks-version X.Y.Z`、または手で `~/.local/bin/gitleaks` に入れる（[usage.md](usage.md) の「機密情報のコミット検査」） |
 | 設定を変えたのに反映されない | ブリッジを再起動する |
 | 安全規則が効いていない | `.agents/rules/agent-safety-rules.md` のリンクがあるか（`setup_agy_project.py` を再実行）。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
-| Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。`mcp` の許可が無いと、ヘッドレスでは自動で拒否される |
+| Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。MCP の設定の問題は、返信の「MCP の設定の一部を使えません」とジャーナルを見る |
 | `setup_agy_project.py` が「インストールされていません」 | 先に `tools/install.py` を実行する |
 | `setup_agy_project.py` が「対話形式のコマンドです」 | 端末（TTY）から実行する |

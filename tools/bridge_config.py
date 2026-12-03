@@ -70,6 +70,25 @@ def upsert_channel(text: str, channel_id: str, entry: dict) -> str:
     return result
 
 
+def set_top_value(text: str, key: str, value: str) -> str:
+    """トップレベルの `key: value`(文字列1つ)を置き換える。無ければ `channels:` の前に足す。"""
+    if "\n" in value or "\r" in value:
+        raise ConfigEditError("値に改行は使えません。")
+    lines = text.splitlines()
+    line = yaml.safe_dump({key: value}, allow_unicode=True, default_flow_style=False).strip()
+    for i, l in enumerate(lines):
+        if re.match(rf"^{re.escape(key)}\s*:", l):
+            lines[i] = line
+            break
+    else:
+        at = next((i for i, l in enumerate(lines) if re.match(r"^channels:", l)), len(lines))
+        lines.insert(at, line)
+    result = "\n".join(lines) + "\n"
+    if (yaml.safe_load(result) or {}).get(key) != value:
+        raise ConfigEditError(f"config.yaml の {key} を書き換えられませんでした。手で編集してください。")
+    return result
+
+
 def set_env_value(text: str, key: str, value: str) -> str:
     """`KEY=...` の行を置き換える(コメントアウトされた `# KEY=...` の行は、その下に
     実際の行を足す)。無ければ末尾に足す。"""

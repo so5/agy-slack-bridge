@@ -56,6 +56,7 @@ settings.json には、インストール先と設定ディレクトリを agy �
 """
 import argparse
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -214,6 +215,15 @@ def create_config(prefix: Path, config_dir: Path) -> None:
         print(f"  [作成] {dest}")
 
 
+def warn_without_owner(config_dir: Path) -> None:
+    """owner が無い config.yaml(以前の版からの更新)では、ブリッジは起動しない。"""
+    config = config_dir / "config.yaml"
+    if config.exists() and not re.search(r"^owner\s*:\s*[\"']?[UW][A-Z0-9]", config.read_text(encoding="utf-8"), re.M):
+        print(f"  [警告] {config} に owner（指示できる人の Slack ユーザー ID）がありません。設定するまで、ブリッジは起動しません。"
+              "setup_agy_project.py の「Slack app の設定」か、手で `owner: U…` を足してください。"
+              "Slack アプリにはスコープ channels:read と groups:read が要ります（マニフェストを更新して再インストール）。")
+
+
 def check_bwrap(run=subprocess.run, which=shutil.which) -> bool:
     """ブリッジは agy を必ず bwrap の中で動かす。使えるかを確かめて、使えなければ警告する。"""
     bwrap = which("bwrap")
@@ -317,6 +327,7 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     if not skip_config:
         print(f"=== 設定ディレクトリ: {config_dir} ===")
         create_config(prefix, config_dir)
+        warn_without_owner(config_dir)
 
     if as_root and not args.config_only:
         print("  [注意] root で実行しているため、settings.json は書き換えません。")

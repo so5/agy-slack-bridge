@@ -1,0 +1,523 @@
+"""Runs over `agy acp` (against tests/fake_agy.py): permissions, streaming, follow-ups, stop,
+conversations, and who the bridge reacts to."""
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import bridge
+import cred_profiles
+
+OWNER, SELF, OTHER, BOT = "U0OWNER", "U0SELF", "U0OTHER", "U0BOT"
+FAKE = Path(__file__).with_name("fake_agy.py")
+
+
+def wait(condition, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("timed out")
+
+
+class Slack:
+    def __init__(self):
+        self.posts, self.updates, self.uploads = [], [], []
+        self.members = {"C1": [OWNER, SELF]}
+        self.private = {"C1": True}
+        self.broken = False
+        self._lock = threading.Lock()
+
+    def chat_postMessage(self, **kw):
+        with self._lock:
+            ts = f"{len(self.posts) + 1}.0"
+            self.posts.append({**kw, "ts": ts})
+        return {"ts": ts}
+
+    def chat_update(self, **kw):
+        self.updates.append(kw)
+
+    def assistant_threads_setStatus(self, **kw):
+        pass
+
+    def files_upload_v2(self, **kw):
+        self.uploads.append(kw)
+
+    def conversations_info(self, channel):
+        if self.broken:
+            raise RuntimeError("missing_scope")
+        return {"channel": {"id": channel, "is_private": self.private.get(channel, False)}}
+
+    def conversations_members(self, channel, limit, cursor=None):
+        members = self.members[channel]
+        start = int(cursor or 0)
+        more = start + 1 < len(members)
+        return {"members": members[start:start + 1], "response_metadata": {"next_cursor": str(start + 1) if more else ""}}
+
+    # --- helpers ---
+    def text(self):
+        return "\n".join(p["text"] for p in self.posts)
+
+    def buttons(self, action_id, n=0):
+        found = [(p, e) for p in self.posts for b in p.get("blocks") or [] if b["type"] == "actions"
+                 for e in b["elements"] if e["action_id"] == action_id]
+        return found[n] if len(found) > n else None
+
+
+class World:
+    def __init__(self, tmp_path, monkeypatch, **channel):
+        self.root = tmp_path / "proj"
+        (self.root / ".agents").mkdir(parents=True)
+        self.log = tmp_path / "agy.jsonl"
+        agy = tmp_path / "agy"
+        agy.write_text(f"#!{sys.executable}\n" + FAKE.read_text(encoding="utf-8"), encoding="utf-8")
+        agy.chmod(0o755)
+        monkeypatch.setenv("FAKE_AGY_LOG", str(self.log))
+        monkeypatch.setattr(bridge, "AGY_BIN", str(agy))
+        monkeypatch.setattr(bridge, "_project_root", lambda pid: self.root)
+        monkeypatch.setattr(bridge, "AGY_BRAIN_DIR", tmp_path / "brain")
+        monkeypatch.setattr(bridge, "CONFIG_PATH", tmp_path / "cfg" / "config.yaml")
+        for name, value in (("TICK_SEC", 0.02), ("POST_IDLE_SEC", 0.1), ("POST_INTERVAL_SEC", 0.1),
+                            ("HELD_RETRY_SEC", 0.1), ("CANCEL_GRACE_SEC", 0.5), ("RUNNING_NOTICE_SEC", 600)):
+            monkeypatch.setattr(bridge, name, value)
+        self.slack = Slack()
+        self.store = bridge.ThreadStore(tmp_path / "state.sqlite3")
+        self.channel = {"project": "p1", **channel}
+        self.bridge = bridge.Bridge(self.slack, self.store, {"C1": self.channel}, OWNER, [BOT], SELF)
+        self.ts = 100
+
+    def message(self, text, thread=None, user=OWNER, channel="C1"):
+        self.ts += 1
+        event = {"channel": channel, "user": user, "text": text, "ts": f"{self.ts}.0"}
+        if thread:
+            event["thread_ts"] = thread
+        self.bridge.handle_message(event)
+        return thread or event["ts"]
+
+    def start(self, prompt):
+        return self.message(f"<@{SELF}> {prompt}")
+
+    def run(self, thread):
+        return self.bridge.runs._by_thread.get(("C1", thread))
+
+    def finished(self, thread):
+        wait(lambda: not self.bridge.runs.active("C1", thread))
+
+    def click(self, action_id, n=0, user=OWNER):
+        post, button = wait(lambda: self.slack.buttons(action_id, n))
+        self.bridge.handle_button({"channel": {"id": "C1"}, "user": {"id": user}, "message": {"ts": post["ts"]},
+                                   "actions": [{"action_id": action_id, "value": button["value"]}]},
+                                  bridge.BUTTON_ACTIONS[action_id])
+
+    def calls(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def received(self, method=None):
+        got = [c["recv"] for c in self.calls() if "recv" in c]
+        return [m for m in got if m.get("method") == method] if method else got
+
+    def answers(self):
+        return [m["result"]["outcome"].get("optionId") or m["result"]["outcome"]["outcome"]
+                for m in self.received() if "method" not in m]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    bridge._USER_DENIED.clear()
+    bridge._REFUSAL_ASKED.clear()
+    w = World(tmp_path, monkeypatch)
+    yield w
+    for run in list(w.bridge.runs._by_id.values()):
+        run.stop()
+        run.done.wait(10)
+
+
+# --- conversations -------------------------------------------------------------------------
+
+def test_a_new_thread_gets_a_project_conversation_and_acp_loads_it_without_replaying(world):
+    thread = world.start("hi")
+    world.finished(thread)
+    assert [p["text"] for p in world.slack.posts] == ["こんにちは"]      # nothing of the replayed history
+    calls = world.calls()
+    seed, acp = calls[0]["argv"], calls[1]["argv"]
+    assert seed[0] == "-p" and seed[seed.index("--project") + 1] == "p1" and calls[0]["cwd"] == str(world.root)
+    assert acp == ["acp"]
+    assert not world.received("session/new")                            # that would be the web UI's project
+    conversation = world.store.get("C1", thread)
+    assert world.received("session/load")[0]["params"]["sessionId"] == conversation
+    assert world.received("session/set_mode")[0]["params"]["modeId"] == "accept-edits"
+    assert world.store.take_interrupted_runs() == []
+
+    world.message("again", thread=thread)                               # no mention needed
+    world.finished(thread)
+    assert len([c for c in world.calls() if c.get("argv", [""])[0] == "-p"]) == 1
+    assert world.received("session/load")[1]["params"]["sessionId"] == conversation
+
+
+def test_relaxed_runs_without_questions_and_without_a_mode(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, permission_mode="relaxed")
+    thread = world.start("hi")
+    world.finished(thread)
+    assert world.calls()[1]["argv"] == ["acp", "--dangerously-skip-permissions"]
+    assert not world.received("session/set_mode")
+
+
+def test_resume_loads_the_given_conversation(world):
+    conversation = "db68d299-5a1c-475a-a1ed-09604f5537e4"
+    thread = world.message(f"<@{SELF}> resume {conversation}: 続き")
+    world.finished(thread)
+    assert world.received("session/load")[0]["params"]["sessionId"] == conversation
+    assert all(c.get("argv", [""])[0] != "-p" for c in world.calls())
+
+
+def test_a_conversation_that_cannot_be_loaded_is_not_bound_to_the_thread(world):
+    thread = world.message(f"<@{SELF}> resume 0bad0000-5a1c-475a-a1ed-09604f5537e4: 続き")
+    world.finished(thread)
+    assert "agy invocation failed" in world.slack.text() and world.store.get("C1", thread) is None
+    assert "渡せていない" not in world.slack.text()
+
+
+def test_failed_creation_is_reported_and_never_falls_back(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CREATE_STATUS", "ERROR")
+    thread = world.start("hi")
+    world.finished(thread)
+    assert "利用枠" in world.slack.text() and world.store.get("C1", thread) is None
+    assert not world.received()
+
+
+def test_model_and_effort_become_a_model_id(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, model="m-one", effort="low")
+    world.finished(world.start("hi"))
+    assert world.received("session/set_model")[0]["params"]["modelId"] == "m-one-low"
+
+
+def test_an_unknown_model_is_reported_instead_of_using_another(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, model="nope")
+    world.finished(world.start("hi"))
+    assert "使えません" in world.slack.text() and "こんにちは" not in world.slack.text()
+    assert not world.received("session/prompt")
+
+
+def test_mcp_servers_of_the_project_are_passed_to_agy(world):
+    (world.root / ".agents" / "mcp_config.json").write_text(json.dumps({"mcpServers": {
+        "google": {"command": "/bin/server", "args": ["-x"], "env": {"A": "1"}},
+        "web": {"serverUrl": "http://127.0.0.1:1/mcp", "headers": {"h": "v"}},
+        "off": {"command": "/bin/off", "disabled": True}}}))
+    world.finished(world.start("hi"))
+    assert world.received("session/load")[0]["params"]["mcpServers"] == [
+        {"name": "google", "command": "/bin/server", "args": ["-x"], "env": [{"name": "A", "value": "1"}]},
+        {"type": "http", "name": "web", "url": "http://127.0.0.1:1/mcp", "headers": [{"name": "h", "value": "v"}]}]
+
+
+# --- permissions ---------------------------------------------------------------------------
+
+def test_a_question_waits_in_the_turn_and_once_allows_only_that_request(world):
+    thread = world.start("ask python3 a.py")
+    world.click("perm_once")
+    world.finished(thread)
+    assert world.answers() == ["allow"] and "実行した" in world.slack.text()
+    assert "今回だけ許可" in world.slack.updates[0]["text"]
+    world.message("ask python3 a.py", thread=thread)                    # asked again
+    world.click("perm_once", n=1)
+    world.finished(thread)
+    assert world.answers() == ["allow", "allow"]
+
+
+def test_a_conversation_grant_is_answered_by_the_bridge_and_only_there(world, tmp_path):
+    thread = world.start("ask python3 a.py")
+    world.click("perm_conversation")
+    world.finished(thread)
+    world.message("ask python3 a.py", thread=thread)
+    world.finished(thread)
+    assert world.answers() == ["allow", "allow"] and world.slack.buttons("perm_once", 1) is None
+    world.message("ask python3 b.py", thread=thread)                    # another command
+    world.click("perm_once", n=1)
+    world.finished(thread)
+    other = world.start("ask python3 a.py")                             # another conversation
+    world.click("perm_once", n=2)
+    world.finished(other)
+
+
+@pytest.mark.parametrize("prompt,entry", [("mcp x", "mcp(google/docs_create)"), ("write /tmp/o.txt", "write_file(/tmp/o.txt)")])
+def test_grant_forms_of_other_tools(world, prompt, entry):
+    (world.root / ".agents" / "mcp_config.json").write_text('{"mcpServers": {"google": {"command": "g"}}}')
+    thread = world.start(prompt)
+    world.click("perm_conversation")
+    world.finished(thread)
+    assert world.store.has_grant(world.store.get("C1", thread), entry)
+
+
+def test_an_mcp_tool_that_cannot_be_attributed_can_only_be_allowed_once(world):
+    thread = world.start("mcp x")                                       # no server list to match against
+    wait(lambda: world.slack.buttons("perm_once"))
+    assert world.slack.buttons("perm_conversation") is None
+    world.click("perm_once")
+    world.finished(thread)
+
+
+def test_a_denial_ends_the_turn_and_says_so_and_is_asked_about_once_more(world):
+    thread = world.start("ask rm x")
+    world.click("perm_deny")
+    world.finished(thread)
+    assert world.answers() == ["deny"] and "ここで止まりました" in world.slack.posts[-1]["text"]
+    assert "失敗しました" not in world.slack.text()
+    world.message("ask rm x", thread=thread)
+    wait(lambda: "以前あなたが拒否した" in world.slack.text())
+    world.click("perm_deny", n=1)
+    world.finished(thread)
+    world.message("ask rm x", thread=thread)
+    world.finished(thread)
+    assert world.answers() == ["deny", "deny", "deny"] and "自動で拒否" in world.slack.text()
+
+
+def test_buttons_carry_ids_only_however_long_the_command_is(world):
+    thread = world.start("ask echo " + "x" * 5000)
+    _, button = wait(lambda: world.slack.buttons("perm_once"))
+    assert len(button["value"]) < 200
+    world.click("perm_deny")
+    world.finished(thread)
+
+
+def test_what_is_to_be_approved_is_shown_as_it_is(world):
+    thread = world.start("ask echo <http://a|b> && x")
+    post, _ = wait(lambda: world.slack.buttons("perm_once"))
+    assert "&lt;http://a|b&gt; &amp;&amp; x" in post["text"]
+    world.click("perm_deny")
+    world.finished(thread)
+
+
+def test_a_question_that_cannot_be_posted_with_buttons_is_refused(world, monkeypatch):
+    post = world.slack.chat_postMessage
+
+    def no_blocks(**kw):
+        if kw.get("blocks"):
+            raise RuntimeError("invalid_blocks")
+        return post(**kw)
+    monkeypatch.setattr(world.slack, "chat_postMessage", no_blocks)
+    thread = world.start("ask ls")
+    world.finished(thread)
+    assert world.answers() == ["deny"] and "出せなかったため、拒否しました" in world.slack.text()
+
+
+def test_a_button_of_a_finished_run_grants_nothing(world):
+    thread = world.start("ask ls")
+    world.click("perm_once")
+    world.finished(thread)
+    world.click("perm_conversation")
+    assert "期限切れ" in world.slack.updates[-1]["text"]
+    assert not world.store.has_grant(world.store.get("C1", thread), "command(ls)")
+
+
+# --- while a run is going ------------------------------------------------------------------
+
+def test_text_is_posted_before_the_turn_ends_and_a_follow_up_joins_the_conversation(world):
+    thread = world.start("background")
+    wait(lambda: "開始した" in world.slack.text())
+    assert world.bridge.runs.active("C1", thread)
+    world.message("状況は？", thread=thread)
+    world.finished(thread)
+    assert "追加を受けた: 状況は？" in world.slack.text() and "裏の処理も完了" in world.slack.text()
+    assert len([c for c in world.calls() if "argv" in c]) == 2          # the same process took it
+
+
+def test_a_message_during_a_question_is_held_until_it_is_answered(world):
+    thread = world.start("ask ls")
+    wait(lambda: world.slack.buttons("perm_once"))
+    world.message("text あとの指示", thread=thread)
+    wait(lambda: "許可の回答を待っています" in world.slack.text())
+    assert len(world.received("session/prompt")) == 1
+    world.click("perm_once")
+    world.finished(thread)
+    assert "あとの指示" in world.slack.posts[-1]["text"]
+
+
+def test_long_runs_are_announced_and_the_stop_button_cancels(world, monkeypatch):
+    monkeypatch.setattr(bridge, "RUNNING_NOTICE_SEC", 0.3)
+    thread = world.start("slow")
+    wait(lambda: "まだ実行中" in world.slack.text())
+    world.click("run_stop")
+    world.finished(thread)
+    assert world.received("session/cancel") and "停止しました" in world.slack.text()
+    assert "強制終了" not in world.slack.text()
+    assert "この実行は終わりました" in world.slack.updates[-1]["text"]
+
+
+def test_stop_cancels_a_waiting_question(world):
+    thread = world.start("ask ls")
+    world.click("run_stop")
+    world.finished(thread)
+    assert world.answers() == ["cancelled"] and "停止しました" in world.slack.text()
+
+
+def test_an_agent_that_ignores_cancel_is_killed(world, monkeypatch):
+    monkeypatch.setattr(bridge, "RUNNING_NOTICE_SEC", 0.2)
+    thread = world.start("stuck")
+    world.click("run_stop")
+    world.finished(thread)
+    assert "強制終了" in world.slack.text()
+
+
+# --- what ends a run -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("prompt,expected", [("crash", "agy invocation failed"), ("quota", "利用枠"),
+                                             ("silent", "(empty response)")])
+def test_endings_are_reported(world, prompt, expected):
+    thread = world.start(prompt)
+    world.finished(thread)
+    assert expected in world.slack.posts[-1]["text"]
+    assert world.store.take_interrupted_runs() == []
+
+
+def test_a_deny_rule_failure_is_listed(world):
+    world.finished(world.start("fail rm -rf /"))
+    assert "拒否ルール" in world.slack.text() and "rm -rf /" in world.slack.text()
+    assert "circumvent" not in world.slack.text()
+
+
+def test_credential_values_never_reach_slack(world):
+    cfg = bridge.CONFIG_PATH.parent
+    cred_profiles.write_profile(cred_profiles.profile_path("op", str(cfg)),
+                                {"OP_SERVICE_ACCOUNT_TOKEN": "tok_ABCdef123456"})
+    world.finished(world.start("text the token is tok_ABCdef123456"))
+    assert "tok_ABCdef123456" not in world.slack.text() and "the token is ***" in world.slack.text()
+
+
+def test_a_sandbox_that_cannot_be_built_starts_nothing(world, monkeypatch):
+    import sandbox
+
+    def fail(*a):
+        raise sandbox.SandboxError("bwrap を起動できません: boom")
+    monkeypatch.setattr(bridge, "_sandboxed", fail)
+    world.finished(world.start("hi"))
+    assert bridge.SANDBOX_FAILED_PREFIX in world.slack.text() and not world.calls()
+
+
+def test_both_modes_and_the_creating_turn_are_sandboxed_with_the_channel_settings(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, sandbox={"ro": ["/x"]})
+    seen = []
+    monkeypatch.setattr(bridge, "_sandboxed", lambda cmd, root, cfg: (seen.append((cmd[1], cfg)), cmd)[1])
+    world.finished(world.start("hi"))
+    assert seen == [("-p", {"ro": ["/x"]}), ("acp", {"ro": ["/x"]})]
+
+
+def test_a_run_cut_off_by_a_restart_is_reported_once(world, monkeypatch):
+    thread = world.start("slow")
+    wait(lambda: world.received("session/prompt"))
+    run = world.run(thread)
+    monkeypatch.setattr(bridge, "SHUTTING_DOWN", threading.Event())
+    bridge.SHUTTING_DOWN.set()
+    run.agy.kill()
+    run.done.wait(10)
+    assert world.slack.posts == []                       # nothing is said while stopping
+    world.bridge.report_interrupted_runs()
+    world.bridge.report_interrupted_runs()
+    assert len(world.slack.posts) == 1 and "中断しました" in world.slack.posts[0]["text"]
+    assert world.slack.posts[0]["thread_ts"] == thread
+
+
+def test_no_restart_notice_into_a_channel_with_others(world):
+    world.store.begin_run("C1", "1.0")
+    world.slack.members["C1"].append(OTHER)
+    world.bridge.report_interrupted_runs()
+    assert world.slack.posts == []
+
+
+# --- who the bridge reacts to --------------------------------------------------------------
+
+def _nothing_happened(world):
+    time.sleep(0.2)
+    assert world.slack.posts == [] and world.slack.updates == [] and world.calls() == []
+
+
+def test_only_the_owner_is_obeyed(world):
+    world.message(f"<@{SELF}> hi", user=OTHER)
+    world.message(f"<@{SELF}> hi", user=BOT)             # allowed to be there, not to instruct
+    world.message(f"<@{SELF}>", user=OTHER)
+    _nothing_happened(world)
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.members["C1"].append(OTHER),
+    lambda s: s.private.update(C1=False),
+    lambda s: setattr(s, "broken", True),
+    lambda s: s.members.update(C1=[SELF]),
+])
+def test_channels_that_are_not_the_owners_alone_are_ignored(world, change, caplog):
+    change(world.slack)
+    world.start("hi")
+    _nothing_happened(world)
+    assert "not reacting" in caplog.text
+
+
+def test_listed_bots_may_be_there(world):
+    world.slack.members["C1"].append(BOT)
+    world.finished(world.start("hi"))
+    assert "こんにちは" in world.slack.text()
+
+
+def test_buttons_are_checked_every_time(world):
+    thread = world.start("ask ls")
+    wait(lambda: world.slack.buttons("perm_once"))
+    world.click("perm_once", user=OTHER)
+    world.click("run_stop", user=OTHER)
+    world.slack.members["C1"].append(OTHER)
+    world.click("perm_once")
+    time.sleep(0.2)
+    assert world.answers() == [] and world.slack.updates == [] and not world.received("session/cancel")
+    world.slack.members["C1"].remove(OTHER)
+    world.click("perm_once")
+    world.finished(thread)
+    assert world.answers() == ["allow"]
+
+
+def test_unmentioned_messages_cost_no_membership_check(world, monkeypatch):
+    monkeypatch.setattr(world.slack, "conversations_info", lambda **k: pytest.fail("checked"))
+    world.message("just talking")
+    _nothing_happened(world)
+
+
+@pytest.mark.parametrize("cfg", [{}, {"owner": ["U0A", "U0B"]}, {"owner": "someone"},
+                                 {"owner": "U0OWNER", "allowed_bots": "U0BOT"}])
+def test_without_a_valid_owner_the_bridge_does_not_start(tmp_path, monkeypatch, cfg):
+    import yaml
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"channels": {"C1": {"project": "p"}}, **cfg}))
+    monkeypatch.setattr(bridge, "CONFIG_PATH", path)
+    with pytest.raises(SystemExit):
+        bridge.load_channel_map()
+
+
+# --- upgrading -----------------------------------------------------------------------------
+
+def test_one_time_grants_left_in_project_files_are_removed_at_start(tmp_path):
+    (tmp_path / "p.json").write_text(json.dumps(
+        {"permissionGrants": {"permissionGrants": {"allow": ["command(keep)", "command(once)"]}}}))
+    store = bridge.ThreadStore(tmp_path / "s.sqlite3")
+    store.put("C1", "1.0", "c1", "p")
+    store._write("INSERT INTO temp_grants (conversation_id, entry) VALUES ('c1', 'command(once)')")
+    permissions = bridge.ProjectPermissionsFile(tmp_path)
+    bridge.release_old_temp_grants(store, permissions)
+    assert permissions.list_entries("p") == ["command(keep)"] and store.take_temp_grants() == []
+
+
+def test_unclosed_fences_and_trailing_tables_wait():
+    assert bridge._safe_split("a\n```\ncode") == ("a", "```\ncode")
+    assert bridge._safe_split("a\n| x |\n| - |") == ("a", "| x |\n| - |")
+    assert bridge._safe_split("a\n```\ncode\n```\nb") == ("a\n```\ncode\n```\nb", "")
+
+
+def test_check_channels_reports_each_channel_without_posting(world):
+    import check_channels
+    world.slack.auth_test = lambda: {"user_id": SELF}
+    lines = []
+    cfg = {"channels": {"C1": {"project": "p"}}}
+    assert not check_channels.check(world.slack, cfg, out=lines.append) and "owner" in lines[-1]
+    assert check_channels.check(world.slack, cfg, OWNER, out=lines.append) and lines[-1].startswith("使える")
+    world.slack.private["C1"] = False
+    assert not check_channels.check(world.slack, cfg, OWNER, out=lines.append) and "非公開" in lines[-1]
+    assert world.slack.posts == []
