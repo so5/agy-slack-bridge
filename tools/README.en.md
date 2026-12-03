@@ -1,6 +1,6 @@
 # tools/ — Tools You Install and Use
 
-Safety rules and hooks shared by agy projects run through the Slack bridge,
+Safety rules shared by agy projects run through the Slack bridge,
 plus the scripts that set them up for a project. **Do not use them directly from this
 repository's checkout; install them to a fixed location with `install.py` and use them from
 there** (reasons below).
@@ -12,31 +12,25 @@ there** (reasons below).
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `agent-safety-rules.md` | Behavioral rules for agents (do not inspect the bridge internals, do not work around a denial, etc.) |
-| `hooks.json`, `hooks/script_integrity.py` | PreToolUse hook for `run_command`. Checks that a permanently allowed script has not been quietly modified after approval |
+| `sandbox.py` | Builds the bubblewrap command agy runs in (used by `bridge.py`). See "Isolation (bwrap) and permission_mode" in docs/usage.en.md |
 | `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
 | `cred_run.py` | A prefix that runs a command with a credential profile's environment variables (`<config dir>/credentials/NAME.json`) and masks their values as `***` in its output. `cred_profiles.py` is the shared part. See README 3-5 and "Credentials" in docs/permissions.en.md |
 
 ## Why install
 
-If the components that support the permission model (hooks, policy, and the
-bridge itself) are in a place the agent can write to (inside the project, or in a git
-checkout), the agent can modify them. So the following approach is used.
+If the components that support the permission model (policy and the bridge itself) are in a
+place the agent can write to (inside the project, or in a git checkout), the agent can modify
+them. So the following approach is used.
 
 - `install.py` makes the install location (default `~/.local/share/agy-slack-bridge`) and the
   config directory (default `~/.config/agy-slack-bridge`) targets of agy's
   `permissions.deny` (read and write).
-- The hook is not copied into the project; the ones in the install location are
-  used directly by absolute path. Since there is no script inside the project, no per-project
-  seal is needed.
-- Policy (allowed folders, upload restrictions, etc.) lives in profiles in the config directory.
-- The seals for permanent permissions (written by the bridge) and the hook's execution history
-  are also kept not inside the project but in `integrity/<project key>/` in the config
-  directory.
+- Policy (calendar/mail policy etc.) lives in profiles in the config directory.
 
-The agent runs as the same OS user, so a user-owned install location is protected only by
-deny rules. It is confirmed on a real agy that `accept-edits` does not deny writes outside the
-workspace by default, so this `deny` is effectively the only barrier. For the strongest
-setup, install as root, e.g. with `--prefix /opt/agy-slack-bridge`.
+The agent runs as the same OS user. agy run through the bridge is inside bwrap, where the
+install location is read-only and the config directory is invisible; the `deny` rules are added
+on top (they are all that applies to agy used interactively). For the strongest setup, install
+as root, e.g. with `--prefix /opt/agy-slack-bridge`.
 
 ## Usage
 
@@ -62,7 +56,7 @@ Installed files are 0444 (this prevents accidents; it is not a defense). The che
 cannot be used as `--prefix`.
 
 `setup_agy_project.py` is an interactive menu. First it shows the project list (plus new project, Slack tokens and quit);
-choosing a project shows that project's menu (set up everything, rules and hook, Slack channel, Google, state).
+choosing a project shows that project's menu (set up everything, rules, Slack channel, Google, state).
 With `--all` it runs everything in order without the menu. Path prompts complete with Tab. "Set up everything" is safe to run any number of times, and current
 values appear as defaults, so changing or repairing settings uses the same command (Enter:
 keep as is, `-`: clear the value). It performs the following in order.
@@ -78,17 +72,15 @@ keep as is, `-`: clear the value). It performs the following in order.
 3. Add the target to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`, and add
    a write `deny` for the safety rules link (`.agents/rules/agent-safety-rules.md`) (other
    rules in `.agents/rules/` and `AGENTS.md` remain editable). `allow` is not written here.
-   (The machine-wide `deny` that protects the install location and config directory, and the
-   hook registration in the global `hooks.json`, are done by `install.py`.)
-   Also create the hook's state directory (`<config directory>/integrity/…`).
-   Remove the per-project `.agents/hooks.json` hook placed by an earlier setup (it would run
-   twice alongside the global hook).
+   (The machine-wide `deny` that protects the install location and config directory is added by
+   `install.py`.) Remove the per-project script-integrity hook an earlier setup put in
+   `.agents/hooks.json`.
 4. Place a symbolic link to the safety rules in the target's `.agents/rules/` (`AGENTS.md` is
    not touched; the agent may edit it freely). Remove the links directly under `.agents/` and
    the `AGENTS.md` include lines created by earlier setups. Append `scratch/` to `.gitignore`
    (only if nothing about scratch is written there).
 5. Slack channel mapping (`channels` in `config.yaml`; only the channel ID is required, then it asks whether to set the optional items): display name, icon,
-   model (chosen from the `agy models` list, fetched in the background at start and shared with the bridge's `/agy-model` via `<config dir>/models-cache.json`, 1 hour), effort, config files to watch, permission button statistics. Optional items can be skipped. Only the relevant entry is rewritten; other comments and items are preserved
+   model (chosen from the `agy models` list, fetched in the background at start and cached in `<config dir>/models-cache.json`, 1 hour), effort. Optional items can be skipped. Only the relevant entry is rewritten; other comments and items are preserved
    (the original file is kept as `config.yaml.bak`).
 6. The Slack tokens in `env`, if not yet set.
 7. (Optional, after the required setup) Ask whether to use Google Drive, Docs, Sheets and Slides (the MCP server google-mcp; installed with `install.py --with-google-mcp`; only for "set up everything"); if so, use the profile name derived from the agy project ID (never colliding; if other projects have profiles, choose between a new profile and sharing that project's service account) and create the profile (`<google-mcp config directory>/profiles/NAME.json`) from a service-account JSON key (imported into `keys/NAME.sa.json`, 0600) or from a command that prints the key.
@@ -134,31 +126,10 @@ MCP permissions have the form `mcp(google/tool)` and are granted per tool (only 
 
 ### Prerequisites for using google-mcp
 
-- Install with `--with-google-mcp` to put google-mcp into its own venv (default `~/.local/share/google-mcp`; the repository is private, so git authentication is needed; `--google-mcp-src` also accepts a local directory).
+- Install with `--with-google-mcp` to put google-mcp into its own venv (default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory).
 - A command that retrieves credentials (`aws`, `op`, etc.), if used, must be runnable by the user running the bridge.
 - Share the target folders and files with the service account's email address (Viewer, Commenter or Editor).
 - There are no tools for deleting or changing sharing settings. Files cannot be created or copied in My Drive (only inside shared drives).
-
-## About the hook
-
-`install.py` registers a single hook in agy's **global `~/.gemini/config/hooks.json`** (its
-`command` is the absolute path of the hook in the install location with `--config-dir`
-appended; other hooks in the same file are preserved). The per-project `.agents/hooks.json`
-is not used. `~/.gemini/config/` is a deny target, so the agent cannot modify it.
-
-The hook protects scripts **inside the project** that were permanently allowed with
-`/agy-permissions add` (it denies them if they differ from the sealed hash, and requires a git
-commit). Both the seal (`permanent.json`) and the execution history of other scripts
-(`hashes.json`) are kept in `integrity/<project key>/` in the config directory. The key is a
-hash of the project root's real path, and `setup_agy_project.py` makes only the projects for
-which it created this directory targets of the hook (in projects where it has not been
-created, the hook does nothing. Because it is global, it also fires for the user's own
-interactive agy use, but it just passes through without doing anything). Tools in the install
-location are outside the project, so they are not subject to sealing.
-
-If `script-integrity` is left in a per-project `.agents/hooks.json`, the hook runs twice, the
-execution history is updated first, and detection stops working. `setup_agy_project.py`
-removes it if it finds one placed by an earlier setup.
 
 ## When adding shared files
 

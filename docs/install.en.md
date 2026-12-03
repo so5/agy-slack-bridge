@@ -6,6 +6,7 @@
 - Python 3.10+ (with `venv`) and `git`.
 - `agy` (Antigravity CLI) installed and **logged in as the user that runs the bridge**.
 - A Slack workspace and the two tokens of the Slack app you create ([slack-app.en.md](slack-app.en.md)).
+- `bubblewrap` (`bwrap`). The bridge always runs agy inside it and does not run agy without it. Where unprivileged user namespaces are restricted, make sure bwrap can start (`install.py` checks).
 - Optional: `playwright` and Chromium to render Mermaid diagrams ("Mermaid diagrams" in [usage.en.md](usage.en.md)).
 
 ## 1. Install
@@ -16,7 +17,7 @@ cd agy-slack-bridge
 python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 ```
 
-This puts the bridge, `tools/` (safety rules, hook, setup script) and a venv in a
+This puts the bridge, `tools/` (safety rules, setup script) and a venv in a
 **fixed install location**. The bridge does not run out of your checkout: the parts the
 permission model relies on must live where the agent cannot write (see
 [tools/README.en.md](../tools/README.en.md) for the reasoning).
@@ -37,8 +38,9 @@ What it does:
 - Installs the code read-only (0444) and creates `<prefix>/.venv`.
 - Creates sample `config.yaml` and `env` in the config dir (0700). **Existing files are never overwritten.**
 - Adds `deny` rules to agy's `~/.gemini/antigravity-cli/settings.json` (no read or write of the
-  install dir and config dir for the agent) and registers the script-integrity hook in
-  `~/.gemini/config/hooks.json`. It never writes an `allow`.
+  install dir and config dir for the agent). The script-integrity hook that earlier versions registered in
+  `~/.gemini/config/hooks.json` is retired and removed (other hooks stay). It never writes an `allow`.
+- Checks that `bwrap` can start (a warning if not; the bridge will not run agy that way).
 - Generates the systemd unit (`<prefix>/systemd/agy-slack-bridge.service`) with the absolute
   path of `agy` as `AGY_BIN` (a warning if it cannot find it).
 - Finally asks whether to run the project setup (next section) right away (Y runs it; N prints
@@ -72,7 +74,7 @@ in order without showing the menu.
 1. Picks the target (choose from the projects agy already knows, or enter a new directory path).
    A directory that is not a git repository gets `git init` (git is mandatory), and the files setup created (`.agents/`, `.gitignore`) are committed there. An existing repository is never committed to without asking: if files are uncommitted it asks whether to commit them (default Yes; only those files are committed; on No it prints the command to run later). If a `.gitignore` exists, `scratch/` and `inbox/` (where Slack attachments are saved) are added to it (left alone if already mentioned).
 2. Registers it with agy (`agy --new-project`, one model call) if needed.
-3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`), trustedWorkspaces and the hook registration. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
+3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`) and trustedWorkspaces. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
 5. Asks for the Slack tokens if they are not set yet.
 6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
@@ -106,8 +108,6 @@ Under systemd:
   absolute `AGY_BIN` (the generated unit does; for a hand-written unit put it in the env file). If
   `agy` is not runnable at startup the bridge exits with a clear message.
 - Logs go to the journal, not a file: `journalctl --user -u agy-slack-bridge.service -f`
-- The unit's `AGY_BRIDGE_CONFIG` and the hook's `--config-dir` must be the same directory
-  (`install.py` sets both; do not split them by hand).
 - If a credential command (`aws`, `op`, ...) lives outside `PATH`, write its absolute path or add
   `Environment=PATH=...` to the unit.
 
@@ -124,7 +124,7 @@ Under systemd:
 - After changing `config.yaml` or `env`, restart the bridge:
   `systemctl --user restart agy-slack-bridge.service`
 - Adding a project: run `setup_agy_project.py` again and map the new channel.
-- Permissions, model switching and usage checks are done from Slack ([usage.en.md](usage.en.md)).
+- Permission buttons work in Slack. To change models or permanent grants, edit `config.yaml` and the project's permission file ([usage.en.md](usage.en.md)).
 
 ## 6. Upgrade
 
@@ -142,7 +142,7 @@ Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untou
 2. Delete the install dir (`<prefix>`).
 3. Delete the config dir (it holds the tokens and the state DB; keep it if you want them).
 4. Remove what the bridge added to agy's settings: the install-dir / config-dir `deny` entries and
-   each project's `trustedWorkspaces` in `settings.json`, and `script-integrity` in `~/.gemini/config/hooks.json`.
+   each project's `trustedWorkspaces` in `settings.json`.
 5. Each project's `.agents/rules/agent-safety-rules.md` and `.agents/rules/tool-usage-rules.md` links (the latter is a work rule, separate from the safety rules: use built-in tools first, check a command exists before calling it) and any bridge-created grants in its `permissionGrants`.
 
 ## Troubleshooting
@@ -152,9 +152,10 @@ Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untou
 | The bot does not answer | Is the bot invited to the channel? Did the new message **mention** it? Is the channel ID in `channels` of `config.yaml`? Is the service running (`systemctl --user status …`)? Errors in the journal. The tokens in `env`, and the app's event subscriptions / Socket Mode |
 | Exits right after start (`agy not found`) | Set `AGY_BIN` to the absolute path of `agy`. Under systemd's minimal `PATH` a bare `agy` is not found |
 | `agy invocation failed` in Slack | Look at the journal. When `agy` exits non-zero, the tail of its stdout is logged. Is `agy` logged in (`agy -p hi` as the bridge user)? |
-| `RESOURCE_EXHAUSTED` | Model quota used up. Switch to another model family with `/agy-model` |
-| "Permission denied" shows up | Normal. Grant it with the button or `/agy-permissions add` |
-| The same instruction is rejected (with a script diff) | Protection for a script that changed since its last run. Check the diff, then approve with the Slack grant button (sending it again does not get it through) |
+| `RESOURCE_EXHAUSTED` | Model quota used up. Change `model` in `config.yaml` to another family and restart |
+| "Permission denied" shows up | Normal. Grant it with the button; add what is needed permanently to the project's permission file |
+| "隔離(bwrap)を用意できないため agy を実行しません" (cannot set up the sandbox) | Read the reason shown: is `bwrap` there, do the paths in `sandbox` exist, is there a `~/.gemini/antigravity-cli/settings.json` (`install.py` creates it)? |
+| agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
 | A config change has no effect | Restart the bridge |
 | The safety rules do not seem to apply | Is the `.agents/rules/agent-safety-rules.md` link there (re-run `setup_agy_project.py`)? A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
 | The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; without an `mcp` permission, headless runs deny them automatically |

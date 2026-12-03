@@ -1,8 +1,8 @@
 # Creating the Slack app
 
 Create the Slack app the bridge uses. The bundled manifest
-[`slack-app-manifest.yaml`](../slack-app-manifest.yaml) saves you from configuring scopes,
-events, slash commands and the shortcut by hand.
+[`slack-app-manifest.yaml`](../slack-app-manifest.yaml) saves you from configuring scopes
+and events by hand.
 
 ## Steps (with the manifest)
 
@@ -33,18 +33,13 @@ If you configure the app by hand instead, or want to review it later:
 | Socket Mode | enabled | run with an outbound connection only |
 | Bot Token Scopes | `chat:write` | post replies (required) |
 | | `channels:history` / `groups:history` | receive messages in public / private channels (match the channels you bridge) |
-| | `commands` | slash commands |
 | | `files:read` | take in files attached to messages (optional) |
 | | `files:write` | upload files agy generated (optional) |
 | | `chat:write.customize` | per-channel display name and icon (optional) |
 | Event Subscriptions (bot events) | `message.channels` / `message.groups` | receive messages (match the scopes) |
-| | `app_home_opened` | Home tab (optional) |
 | Interactivity | enabled | permission buttons etc. (no Request URL needed with Socket Mode) |
-| Slash Commands | `/agy-permissions` `/agy-model` `/agy-usage` `/agy-stats` `/agy` `/agy-link` | all optional; usage in [usage.en.md](usage.en.md) |
-| Message Shortcut | callback ID `agy_open_web_ui` | open a thread's conversation in the Web UI (optional) |
-| App Home | Home tab enabled | usage overview (optional) |
 
-If you do not use an optional feature you can leave out its scope or command.
+Drop the scopes of features you don't use. Delete the slash commands, shortcut and Home tab left over from earlier versions (the bridge no longer answers them).
 
 ## Security note
 

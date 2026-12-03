@@ -6,6 +6,7 @@
 - Python 3.10 以上（`venv` つき）、`git`。
 - `agy`（Antigravity CLI）がインストール済みで、**ブリッジを動かすユーザーでログイン済み**であること。
 - Slack ワークスペースと、作成した Slack アプリのトークン 2 つ（[slack-app.md](slack-app.md)）。
+- `bubblewrap`（`bwrap`）。ブリッジは agy を必ず bwrap の中で実行し、使えなければ実行しません。非特権のユーザー名前空間を制限している環境では、bwrap が起動できることを確認してください（`install.py` が確かめます）。
 - 任意: Mermaid 図の画像化に `playwright` と Chromium（[usage.md](usage.md) の「Mermaid diagrams」）。
 
 ## 1. インストール
@@ -16,7 +17,7 @@ cd agy-slack-bridge
 python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 ```
 
-ブリッジ本体、`tools/`（安全規則、フック、セットアップスクリプト）、venv を
+ブリッジ本体、`tools/`（安全規則、セットアップスクリプト）、venv を
 **固定のインストール先**に入れます。チェックアウトから直接は動かしません。権限モデルが頼る部品を、
 エージェントが書き換えられない場所に置くためです（理由の詳細は [tools/README.md](../tools/README.md)）。
 
@@ -36,8 +37,9 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 - インストール先にコードを 0444（読み取り専用）で置き、`<prefix>/.venv` を作る。
 - 設定ディレクトリ（0700）に `config.yaml` と `env` のひな形を作る。**既存のファイルは上書きしない。**
 - agy の `~/.gemini/antigravity-cli/settings.json` に、インストール先と設定ディレクトリを
-  エージェントに読み書きさせない `deny` を足し、`~/.gemini/config/hooks.json` に
-  script-integrity フックを登録する。`allow` は書かない。
+  エージェントに読み書きさせない `deny` を足す。以前の版が `~/.gemini/config/hooks.json` に登録した
+  script-integrity フックは、廃止したので外す（他のフックは残す）。`allow` は書かない。
+- `bwrap` が起動できるかを確かめる（できなければ警告。そのままでは、ブリッジは agy を実行しない）。
 - 起動用の systemd ユニット（`<prefix>/systemd/agy-slack-bridge.service`）を生成する。
   `agy` の絶対パスを `AGY_BIN` として書く（見つからなければ警告）。
 - 最後に、続けてセットアップ（次の節）を実行するか確認する（Y でそのまま実行、N なら後で実行する
@@ -69,7 +71,7 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
 1. 対象の指定（agy に登録済みのプロジェクトから選ぶか、新しいディレクトリのパスを入力）。
    ディレクトリが git リポジトリでなければ `git init` します（git 管理は必須です）。`git init` したリポジトリには、セットアップが作ったファイル（`.agents/`、`.gitignore`）をコミットします。既存のリポジトリには勝手にコミットせず、コミットしていないファイルがあれば、コミットしてよいかを聞きます（既定は Yes。これらのファイルだけをコミットします。No なら、あとでコミットするコマンドを表示します）。`.gitignore` がある場合は、`scratch/` と `inbox/`（Slack の添付の保存先）の除外を足します（すでに記載があれば触りません）。
 2. 未登録なら `agy --new-project` で登録（モデルを 1 回呼びます）。
-3. 安全規則（`.agents/rules/agent-safety-rules.md`）、trustedWorkspaces、フックの登録。安全規則のリンクの場所に別のリンクや実体のファイルが既にあれば、置き換えてよいかを聞きます（既定は No。ディレクトリは置き換えません）。確認の文には、元に戻せるか（git でコミット済みなら戻せる。未コミット・追跡外・git の外は戻せない）が出ます。バックアップは作りません。あわせて、プロジェクトの `.agents/mcp_config.json` と `.agents/hooks.json`（MCP サーバーとフックの設定）への書き込みを禁じる deny を足します（ファイルがまだ無くても。エージェントが書けると、次のセッションで承認なしに任意のコマンドが起動するため）。既存のプロジェクトは、セットアップをもう一度実行すると反映されます。
+3. 安全規則（`.agents/rules/agent-safety-rules.md`）と trustedWorkspaces。安全規則のリンクの場所に別のリンクや実体のファイルが既にあれば、置き換えてよいかを聞きます（既定は No。ディレクトリは置き換えません）。確認の文には、元に戻せるか（git でコミット済みなら戻せる。未コミット・追跡外・git の外は戻せない）が出ます。バックアップは作りません。あわせて、プロジェクトの `.agents/mcp_config.json` と `.agents/hooks.json`（MCP サーバーとフックの設定）への書き込みを禁じる deny を足します（ファイルがまだ無くても。エージェントが書けると、次のセッションで承認なしに任意のコマンドが起動するため）。既存のプロジェクトは、セットアップをもう一度実行すると反映されます。
 4. Slack チャンネルとの対応づけ（必須はチャンネル ID だけ。表示名・アイコン・モデルなどの任意項目は、続けるかを聞かれます）。
 5. Slack のトークン（未設定のとき）。
 6. （任意）Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使うなら、プロファイル（サービスアカウントの鍵）の作成と、
@@ -103,8 +105,6 @@ systemd で動かすときの注意:
   `AGY_BIN` で渡します（生成ユニットには入っています。自作ユニットなら env ファイルに書く）。
   起動時に `agy` が実行できないと、ブリッジは明確なメッセージを出して終了します。
 - ログはファイルではなくジャーナルに出ます: `journalctl --user -u agy-slack-bridge.service -f`
-- ユニットの `AGY_BRIDGE_CONFIG` と、フックの `--config-dir` は同じディレクトリでなければなりません
-  （`install.py` が両方を設定します。手で分けないでください）。
 - 資格情報コマンド（`aws`、`op` など）が `PATH` の外にあるなら、絶対パスで書くか、ユニットに
   `Environment=PATH=...` を足します。
 
@@ -121,7 +121,7 @@ systemd で動かすときの注意:
 - 設定（`config.yaml`、`env`）を変えたら、ブリッジを再起動します:
   `systemctl --user restart agy-slack-bridge.service`
 - プロジェクトを増やす: `setup_agy_project.py` をもう一度実行し、新しいチャンネルを対応づける。
-- 許可の管理、モデルの切り替え、使用量の確認は Slack から行えます（[usage.md](usage.md)）。
+- 許可ボタンは Slack で使えます。モデルや恒久許可の変更は、`config.yaml` とプロジェクトの許可ファイルを編集します（[usage.md](usage.md)）。
 
 ## 6. アップグレード
 
@@ -139,8 +139,7 @@ systemctl --user restart agy-slack-bridge.service
 2. インストール先（`<prefix>`）の削除。
 3. 設定ディレクトリの削除（トークンと状態 DB が含まれます。残したいなら残す）。
 4. agy の設定から、ブリッジが足したものを削除: `settings.json` の `deny`（インストール先・設定
-   ディレクトリに関するもの）と各プロジェクトの `trustedWorkspaces`、`~/.gemini/config/hooks.json` の
-   `script-integrity`。
+   ディレクトリに関するもの）と各プロジェクトの `trustedWorkspaces`。
 5. 各プロジェクトの `.agents/rules/agent-safety-rules.md` と `.agents/rules/tool-usage-rules.md`（どちらもリンク。後者は、組み込みのツールを先に使う・コマンドは先に調べる、という作業の規則で、安全規則とは別）と、そのプロジェクトの
    `permissionGrants` にあるブリッジ由来の許可。
 
@@ -151,9 +150,10 @@ systemctl --user restart agy-slack-bridge.service
 | ボットが返事をしない | ボットがチャンネルに招待されているか。新しいメッセージに**メンション**を付けたか。チャンネル ID が `config.yaml` の `channels` にあるか。サービスが動いているか（`systemctl --user status …`）。ジャーナルのエラー。トークン（`env`）と、アプリのイベント購読・Socket Mode |
 | 起動直後に終了する（`agy not found`） | `AGY_BIN` に `agy` の絶対パスを設定する。`PATH` が最小限の systemd では、素の `agy` は見つからない |
 | Slack に `agy invocation failed` | ジャーナルを見る。`agy` が非ゼロで終了したときは、標準出力の末尾がログに残る。`agy` にログインできているか（ブリッジを動かすユーザーで `agy -p hi`） |
-| `RESOURCE_EXHAUSTED` | モデルの利用枠切れ。`/agy-model` で別系統のモデルに切り替える |
-| 「権限がない」と表示される | 正常な動作。ボタン、または `/agy-permissions add` で許可する |
-| 同じ指示が拒否される（スクリプトの差分つき） | スクリプトが前回から変わったときの保護。内容を確認して、Slack の許可ボタンで承認する(送り直しても通らない) |
+| `RESOURCE_EXHAUSTED` | モデルの利用枠切れ。`config.yaml` の `model` を別系統のモデルに変えて再起動する |
+| 「権限がない」と表示される | 正常な動作。ボタンで許可する。恒久的に必要なら、プロジェクトの許可ファイルに足す |
+| 「隔離(bwrap)を用意できないため agy を実行しません」 | 表示された理由を確認する。`bwrap` の有無、`sandbox` に指定したパスの存在、`~/.gemini/antigravity-cli/settings.json` の有無（`install.py` が作る） |
+| agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
 | 設定を変えたのに反映されない | ブリッジを再起動する |
 | 安全規則が効いていない | `.agents/rules/agent-safety-rules.md` のリンクがあるか（`setup_agy_project.py` を再実行）。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
 | Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。`mcp` の許可が無いと、ヘッドレスでは自動で拒否される |

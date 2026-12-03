@@ -9,7 +9,7 @@ can talk to your agy agents from Slack.
 - A message that **@-mentions the bot** starts a conversation; the reply is posted in a thread.
   Follow-up replies inside the thread need no mention.
 - When an action is denied, Slack shows **permission buttons**, so you can approve even from a phone.
-- Switching models, checking quota and running agy's slash commands also work from Slack.
+- agy always runs inside an OS sandbox (bubblewrap).
 - Images, PDFs, CSVs etc. that agy generates are uploaded to the thread; Mermaid diagrams become images.
 
 ## Related project: google-sa-mcp
@@ -35,7 +35,7 @@ sequenceDiagram
     U->>B: @agy tidy up the invoices (in the channel)
     B->>A: run in that channel's project
     A-->>B: an action that needs permission is denied
-    B-->>U: permission buttons (once / always)
+    B-->>U: permission buttons (allow and re-run / refuse)
     U->>B: press a button (even from a phone)
     B->>A: allow it and continue
     A-->>B: results and files
@@ -48,11 +48,11 @@ Anyone who can post in a bridged channel can have agy run commands, edit files, 
 of the user running agy. Make the channel **private, with only the person who runs agy and the bridge, plus the
 bot**. Inviting anyone else amounts to handing them that user account.
 
-Mechanisms that restrict what agy can do are also provided. See "Keeping the agent inside its lane" in [docs/usage.en.md](docs/usage.en.md) and [docs/permissions.en.md](docs/permissions.en.md). When safety mechanisms are missing, the bridge repairs them automatically (and tells you), and does not run `agy` if something cannot be repaired ([details](docs/permissions.en.md#9-when-a-safety-mechanism-is-missing)).
+agy always runs inside an OS sandbox (bubblewrap); where that is not available it does not run. See "Isolation (bwrap) and permission_mode" in [docs/usage.en.md](docs/usage.en.md) and [docs/permissions.en.md](docs/permissions.en.md).
 
 ## Setup walkthrough
 
-**You need**: Linux with `systemd --user`, Python 3.10+ (with `venv`), `git`, **`agy` logged in as the user who
+**You need**: Linux with `systemd --user`, Python 3.10+ (with `venv`), `git`, **`bubblewrap` (`bwrap`)**, **`agy` logged in as the user who
 will run the bridge**, and a Slack workspace where you can create apps.
 
 A human runs the setup from a terminal. The setup screen is in Japanese; each prompt below is quoted as
@@ -106,11 +106,10 @@ A menu opens. Choose by typing a number or key (the `[...]` item is chosen with 
 | Item | What it does |
 |---|---|
 | `1` Set up everything | 3-1 → 3-2 → 3-4 → 3-6 → 3-5 in order (first time, or updating). Required items come first; the optional Google Drive etc. (3-4), Google Calendar/Mail (3-6) and credentials (3-5) come last |
-| `2` Place / update the rules and hook | Only the placement part of 3-1 |
+| `2` Place / update the rules | Only the placement part of 3-1 |
 | `3` Set up the Slack channel mapping | Only the `チャンネル ID` prompt of 3-2 |
 | `4` Set up the channel appearance | The `表示名` / `アイコン絵文字` / `アイコン画像 URL` prompts of 3-2. Needs item `3` first |
 | `5` Set up the channel model | The `モデル` / `effort` prompts of 3-2. Needs item `3` first |
-| `6` Set up change watching and statistics | The `監視するファイル` / `権限ボタンの統計` / summary-and-content prompt of 3-2. Needs item `3` first |
 | `7` Set up Google Drive, Docs, Sheets and Slides (google-mcp) | 3-4 |
 | `8` Show the current state | |
 | `9` Set up credentials (op and others) | 3-5 |
@@ -126,7 +125,7 @@ Items `2`–`7` show their current state on the right (`[設定済み]` = set / 
 
 | Shown | Meaning |
 |---|---|
-| `[利用可能]` (available) | The required settings (safety mechanisms: rules, hook, `deny`; and a Slack channel) are in place, so it can be used from Slack. "Available" does **not** mean setup is finished: every unset optional item is listed after `未設定（任意）:` (Drive CLI, credentials, display name, icon, model, effort, watched files, permission-button stats). Leave alone what you do not use |
+| `[利用可能]` (available) | The required settings (the safety rules and `deny`, and a Slack channel) are in place, so it can be used from Slack. "Available" does **not** mean setup is finished: every unset optional item is listed after `未設定（任意）:` (Drive CLI, credentials, display name, icon, model, effort, watched files, permission-button stats). Leave alone what you do not use |
 | `[利用不可]` (unavailable) | Some required settings are missing, so it cannot be used from Slack; they are listed after `未設定（必須）:` |
 | `[未設定]` (not set up) | None of the required settings exist (exactly one of available / unavailable / not set up is shown) |
 | `⚠ …` | An inconsistency (a Drive permission without its profile, etc.) |
@@ -149,7 +148,7 @@ If the files setup created in 3-1 and later (`.agents/`, `.gitignore`, and `.age
 |---|---|
 | `Slack チャンネルを対応づけますか? [Y/n]` (map a Slack channel?) | Asked only for item `1` (set up everything). **N** to skip (go on); **Y** to map |
 | `チャンネル ID` (channel ID) | **The only required item.** The `C…` / `G…` from step 1 |
-| `任意の項目（表示名・アイコン・モデル・effort・監視ファイル・統計）も設定しますか? [y/N]` (also set the optional items?) | Asked only for item `1` (set up everything); item `3` does not ask, items `4`–`6` go straight to their group of questions. **N** (default): stop here. No display name etc. is set and the defaults apply (values already set are kept). **y**: go on to the questions below |
+| `任意の項目（表示名・アイコン・モデル・effort）も設定しますか? [y/N]` (also set the optional items?) | Asked only for item `1` (set up everything); item `3` does not ask, items `4`–`5` go straight to their group of questions. **N** (default): stop here. No display name etc. is set and the defaults apply (values already set are kept). **y**: go on to the questions below |
 
 Questions when you answer **y** to the optional items:
 
@@ -158,10 +157,8 @@ Questions when you answer **y** to the optional items:
 | `表示名` (display name) | Optional. The name on the bot's replies (needs `chat:write.customize`) |
 | `アイコン絵文字` (icon emoji) | Optional, e.g. `test_tube` (the surrounding `:` are optional). **English names only** (lowercase letters, digits, `_` `-` `+`). In a Slack message box, typing a Japanese name such as `:試験管:` is converted by the client, but a post made through the API (as the bridge does) is not converted and shows the literal text `:試験管:`. To find the English name, type `:` and a few letters in the message box, or use an emoji list site (a custom emoji is the name it was registered with). If given, the image URL is not asked |
 | `アイコン画像 URL` (icon image URL) | Only when the emoji is empty. A URL starting with `https://` |
-| `モデル` (model) | A list from `agy models`, fetched in the background when the setup script starts (reused for up to 1 hour; shared with the bridge's `/agy-model`); pick by number. `-` = not specified (agy's default model). If the list cannot be fetched, type the ID. A name with `-high` / `-low` already includes the reasoning depth, so leave `effort` empty |
+| `モデル` (model) | A list from `agy models`, fetched in the background when the setup script starts (reused for up to 1 hour); pick by number. `-` = not specified (agy's default model). If the list cannot be fetched, type the ID. A name with `-high` / `-low` already includes the reasoning depth, so leave `effort` empty |
 | `effort（low / medium / high / xhigh / max）` | Empty = agy's default. How deeply the model reasons. Leave it empty if the model name above ends in `-high` etc. (they conflict) |
-| `監視するファイル（相対パス、カンマ区切り）` (files to watch) | Default: empty (nothing is watched). Paths relative to the project directory (e.g. `AGENTS.md`). Changes are not blocked: after a change, Slack gets a notice with a diff (checked every 30 minutes by default), and its buttons let you accept the change or restore the file. See "Config drift detection" in [usage.en.md](docs/usage.en.md) |
-| `権限ボタンの統計を取りますか? [y/N]` (collect permission-button stats?) | **y**: record permission-button requests (one-time / permanent) and their results in this machine's state DB (nothing is sent elsewhere). **N**: do not record (default). Can also be switched later with `/agy-stats on\|off` in Slack. See "Usage statistics" in [usage.en.md](docs/usage.en.md) |
 
 The original `config.yaml` is kept as `config.yaml.bak`.
 
@@ -181,7 +178,7 @@ Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-s
 
 - **The range of access is decided by Google Drive sharing.** Only what you share with the service account (SA) is visible: Viewer means read only, Commenter means comments too, Editor means editing too. The bridge has no allowed-folder or command narrowing (to separate ranges, use one SA per project).
 - Deleting, changing sharing permissions and sending mail are not possible. An SA has no storage quota, so **it cannot create or copy files in My Drive** (only inside shared drives). A human creates an empty file and shares it with the SA as Editor, and the agent updates it.
-- Install google-mcp first with `python3 tools/install.py --with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; the repository is private, so git authentication is needed; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
+- Install google-mcp first with `python3 tools/install.py --with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
 - Setup creates, in google-mcp's config directory, a profile (`profiles/<profile>.json`) and a key (`keys/<profile>.sa.json`, 0600), and registers the MCP server `google` (`google-mcp --profile … --workspace <project>`) in the project's `.agents/mcp_config.json`. Read tools go into the project's allow list. Write tools ask for **approval** in Slack every time. It also writes the agent-facing skill `.agents/skills/google-drive/SKILL.md`.
 - The profile name defaults to the agy project ID (unique per project). If another project has a profile, you can create a new one or use the same SA (`n`: new; a number: the same SA as that project).
 
@@ -285,7 +282,7 @@ bridge says so and exits). Details: [docs/install.en.md](docs/install.en.md).
 In the channel, send `@agy hello` as a mention. If a reply appears in the thread, you are done. If it says
 permission is missing, press the **permission button** (common at first).
 
-For usage (slash commands, `resume`, stats, per-channel settings) see [docs/usage.en.md](docs/usage.en.md).
+For usage (`resume`, permission buttons, per-channel settings) see [docs/usage.en.md](docs/usage.en.md).
 
 ## Operation
 
@@ -301,9 +298,9 @@ For usage (slash commands, `resume`, stats, per-channel settings) see [docs/usag
 |---|---|
 | [docs/install.en.md](docs/install.en.md) | prerequisites, install, start, check, upgrade, uninstall, troubleshooting |
 | [docs/slack-app.en.md](docs/slack-app.en.md) | creating the Slack app (manifest) and the full list of required settings |
-| [docs/usage.en.md](docs/usage.en.md) | using it from Slack (threads, `resume`, permission buttons, slash commands, stats, Mermaid, config drift detection) and per-channel settings |
-| [docs/permissions.en.md](docs/permissions.en.md) | how permissions work and where they are stored; script seals |
-| [tools/README.en.md](tools/README.en.md) | the installer, setup script and hook in detail |
+| [docs/usage.en.md](docs/usage.en.md) | using it from Slack (threads, `resume`, permission buttons, isolation and `permission_mode`, Mermaid) and per-channel settings |
+| [docs/permissions.en.md](docs/permissions.en.md) | how permissions work and where they are stored; credentials |
+| [tools/README.en.md](tools/README.en.md) | the installer and setup script in detail |
 
 Japanese editions: [README.md](README.md), `docs/*.md`, `tools/*.md`.
 

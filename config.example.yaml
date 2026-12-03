@@ -21,13 +21,14 @@
 # "default-cli-project" below) plus a high-reasoning model makes a plain
 # thinking-mode chat channel with no workspace/file access.
 #
-# watched_config_files is also optional: paths (relative to that agy
-# project's own workspace root) to locally-operated files you want drift-
-# protected - e.g. a local-tools.md describing what's installed on this
-# machine, or a project's own external-API access setup. These have no
-# published upstream to diff against, so the bridge tracks whatever a
-# human last confirmed via Slack buttons (see "Config drift detection" in
-# docs/usage.md) rather than fetching a canonical copy from anywhere.
+# permission_mode (optional): "ask" (default) - denied operations get permission buttons - or
+# "relaxed" - agy runs with --dangerously-skip-permissions; neither prompts nor deny rules apply
+# and the only boundary is the sandbox. agy ALWAYS runs inside bubblewrap in both modes.
+#
+# sandbox (optional): additions to what agy sees inside the sandbox. ro / rw: extra paths
+# (absolute or ~); project_ro: more read-only globs inside the project (scripts/, .venv/ etc.
+# already are). See "Isolation (bwrap)" in docs/usage.md.
+#
 # `channels:` is empty until tools/setup_agy_project.py (or you) add entries;
 # the commented block below shows the shape of an entry.
 channels: {}
@@ -38,8 +39,9 @@ channels: {}
 #     project: "11111111-1111-1111-1111-111111111111"
 #     display_name: "accountant"
 #     icon_emoji: ":abacus:"
-#     watched_config_files:
-#       - ".agents/local-tools.md"
+#     permission_mode: ask
+#     sandbox:
+#       ro: [~/.aws]
 #   C0678WXYZ789:
 #     project: "22222222-2222-2222-2222-222222222222"
 #     display_name: "secretary"
@@ -52,16 +54,7 @@ channels: {}
 
 # Optional: limits on permission buttons per conversation (defaults shown). After
 # `button_limit` button-bearing denials within `window_seconds` (and no grant click in
-# between) buttons stop being offered; `auto_grant_limit` is the separate, looser cap on
-# denials that script review grants automatically. Read at startup / config reload.
+# between) buttons stop being offered. Read at startup.
 #permission_throttle:
 #  button_limit: 3
 #  window_seconds: 600
-#  auto_grant_limit: 10
-
-# Optional usage statistics, both off by default. This top-level block applies
-# to every channel; a channel can override it with its own `telemetry:` block
-# under `channels:`. `/agy-stats on|off <feature>` rewrites these in place.
-# See "Usage statistics" in docs/usage.md.
-#telemetry:
-#  permission_stats: false   # permission button requests and outcomes

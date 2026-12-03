@@ -1,8 +1,8 @@
 # Slack アプリの作成
 
 ブリッジが使う Slack アプリを作ります。同梱のマニフェスト
-[`slack-app-manifest.yaml`](../slack-app-manifest.yaml) を使えば、スコープ、イベント、
-スラッシュコマンド、ショートカットを手で設定せずに済みます。
+[`slack-app-manifest.yaml`](../slack-app-manifest.yaml) を使えば、スコープやイベントを
+手で設定せずに済みます。
 
 ## 手順（マニフェストを使う）
 
@@ -33,18 +33,13 @@
 | Socket Mode | 有効 | 外向きの接続だけで動かす |
 | Bot Token Scopes | `chat:write` | 返信の投稿（必須） |
 | | `channels:history` / `groups:history` | 公開 / 非公開チャンネルのメッセージを受け取る（ブリッジするチャンネルの種類に合わせて） |
-| | `commands` | スラッシュコマンド |
 | | `files:read` | メッセージに添付されたファイルの取り込み（任意） |
 | | `files:write` | agy が作ったファイルのアップロード（任意） |
 | | `chat:write.customize` | チャンネルごとの表示名・アイコン（任意） |
 | Event Subscriptions（Bot Events） | `message.channels` / `message.groups` | メッセージの受信（スコープに合わせる） |
-| | `app_home_opened` | Home タブ（任意） |
 | Interactivity | 有効 | 許可ボタンなどの操作（Socket Mode なので Request URL は不要） |
-| Slash Commands | `/agy-permissions` `/agy-model` `/agy-usage` `/agy-stats` `/agy` `/agy-link` | すべて任意。使い方は [usage.md](usage.md) |
-| Message Shortcut | callback ID `agy_open_web_ui` | スレッドの会話を Web UI で開く（任意） |
-| App Home | Home タブを有効 | 使用量の表示（任意） |
 
-任意の機能を使わないなら、対応するスコープやコマンドは省いてかまいません。
+任意の機能を使わないなら、対応するスコープは省いてかまいません。以前の版のアプリに残っているスラッシュコマンド、ショートカット、Home タブは、削除してください（ブリッジは応答しません）。
 
 ## セキュリティ上の注意
 

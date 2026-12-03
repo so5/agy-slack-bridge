@@ -18,7 +18,7 @@
 <rect x="84" y="276" width="252" height="76" rx="12" fill="#ffffff" fill-opacity=".10"/>
 <text x="98" y="300" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">Permission needed</text>
 <rect x="98" y="312" width="104" height="28" rx="8" fill="#22c55e"/><text x="150" y="331" font-size="14" fill="#052e16" font-weight="700" text-anchor="middle">Once</text>
-<rect x="212" y="312" width="110" height="28" rx="8" fill="#e2e8f0"/><text x="267" y="331" font-size="14" fill="#0f172a" font-weight="700" text-anchor="middle">Always</text>
+<rect x="212" y="312" width="110" height="28" rx="8" fill="#e2e8f0"/><text x="267" y="331" font-size="14" fill="#0f172a" font-weight="700" text-anchor="middle">Deny</text>
 <rect x="84" y="364" width="252" height="40" rx="12" fill="#ffffff" fill-opacity=".10"/>
 <text x="98" y="390" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">Done. result.pdf</text>
 <rect x="450" y="140" width="300" height="290" rx="20" fill="url(#bridge)" filter="url(#sh)"/>
@@ -34,11 +34,11 @@
 <text x="864" y="180" font-size="24" fill="#ffffff" font-weight="700" text-anchor="start">agy</text>
 <text x="864" y="204" font-size="14" fill="#cbd5e1" font-weight="400" text-anchor="start">Runs in the project directory</text>
 <rect x="864" y="222" width="252" height="48" rx="12" fill="#ffffff" fill-opacity=".18"/>
-<text x="880" y="252" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">Safety rules + hook</text>
+<text x="880" y="252" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">Safety rules + bwrap sandbox</text>
 <rect x="864" y="284" width="252" height="48" rx="12" fill="#ffffff" fill-opacity=".18"/>
 <text x="880" y="314" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">deny rules (install dir, config)</text>
 <rect x="864" y="346" width="252" height="48" rx="12" fill="#ffffff" fill-opacity=".10" stroke="#ffffff" stroke-opacity=".5" stroke-dasharray="5 4"/>
-<text x="880" y="376" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">Google Drive CLI (optional)</text>
+<text x="880" y="376" font-size="15" fill="#ffffff" font-weight="400" text-anchor="start">google-sa-mcp (optional)</text>
 <line x1="366" y1="236" x2="444" y2="236" stroke="#94a3b8" stroke-width="3" marker-end="url(#ar)"/>
 <text x="405" y="222" font-size="14" fill="#cbd5e1" font-weight="400" text-anchor="middle">mention</text>
 <line x1="756" y1="236" x2="834" y2="236" stroke="#94a3b8" stroke-width="3" marker-end="url(#ar)"/>
@@ -55,5 +55,5 @@
 <text x="502" y="513" font-size="18" fill="#e2e8f0" font-weight="600" text-anchor="start">Approve from your phone</text>
 <rect x="820" y="470" width="360" height="72" rx="36" fill="#ffffff" fill-opacity=".07" stroke="#94a3b8" stroke-opacity=".35"/>
 <circle cx="856" cy="506" r="12" fill="#2dd4bf"/>
-<text x="882" y="513" font-size="18" fill="#e2e8f0" font-weight="600" text-anchor="start">Fenced by rules and a hook</text>
+<text x="882" y="513" font-size="18" fill="#e2e8f0" font-weight="600" text-anchor="start">Fenced by an OS sandbox</text>
 </svg>

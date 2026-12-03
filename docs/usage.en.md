@@ -162,17 +162,64 @@ Restart the bridge after changing it.
   built-in `default-cli-project` (no workspace) plus a high-reasoning model such as
   `gemini-3.1-pro-high` makes a plain thinking-mode chat channel with no file/tool access
   tied to a repo.
-- `watched_config_files`: files to drift-protect, see "Config drift detection" below.
-- `telemetry`: opt-in usage statistics, see "Usage statistics" below.
+- `permission_mode`: `ask` (default) or `relaxed`. See "Isolation (bwrap) and permission_mode" below.
+- `sandbox`: additions to this channel's sandbox (`ro` / `rw` / `project_ro`). Same section.
 - `permission_throttle` (top level, optional): limits for the permission-button throttle:
-  `button_limit` (default 3), `window_seconds` (default 600), `auto_grant_limit` (default 10),
-  all positive integers. See the button-throttle note below.
+  `button_limit` (default 3) and `window_seconds` (default 600), positive integers. See the button-throttle note below.
+
+## Isolation (bwrap) and permission_mode
+
+The bridge **always runs agy inside bubblewrap (`bwrap`)**. There is no setting that turns it off. When `bwrap` is
+missing or cannot start, agy is not run and the reason is posted to Slack. It guards against accidents and runaway
+behaviour, not malice (same Unix user; credentials you hand over are readable). The network stays open, and external
+effects (cloud, mail, ...) are not stopped by the sandbox.
+
+**What agy sees by default**
+
+- The whole filesystem read-only. The home directory, `/tmp` and `/run/user/<uid>` are empty tmpfs (writable, gone afterwards).
+- Of the home directory: `~/.local/bin`, the bridge's install dir, the agy binary, `~/.gemini` (read-only) and
+  `~/.gemini/antigravity-cli` (writable, but `settings.json` and `builtin/` read-only, `bin/` a tmpfs).
+  The bridge's config dir (Slack tokens, state DB) is invisible, and the Slack tokens are removed from the environment.
+- The project directory is writable, except (when present) read-only: `scripts/`, `aws-lambda/`, `.venv/`,
+  `.git/hooks/`, `.git/config`, `.agents/skills/*/run.py`, `.agents/skills/*/scripts/`.
+- `.agents/` is read-only (no adding MCP or hook configuration). `.agents/rules/`, `.agents/skills/` and `.agents/local-tools.md` are writable.
+- Directories above a protected place cannot be renamed to swap it out ("Device or resource busy").
+
+**Per-channel additions**
+
+```yaml
+channels:
+  C0123ABCD456:
+    project: "…"
+    permission_mode: ask            # ask (default) | relaxed
+    sandbox:
+      ro: [~/.aws, ~/.config/agy-slack-bridge/credentials]   # also visible (read-only)
+      rw: [~/.config/google-mcp/actions.log]                 # also writable
+      project_ro: ["*.py"]                                   # more read-only places inside the project (globs)
+```
+
+- `ro` / `rw` are absolute paths or start with `~`. A path that does not exist makes the sandbox fail to start, so agy does not run.
+- Entries that would expose the bridge's `env` or state DB, or let the install dir or agy's settings be rewritten, are refused.
+- `/run/user/<uid>` is always a writable tmpfs (enough for `op`; `run_user_dir_rw` is accepted but has no effect).
+
+**Limits**
+
+- Read-only globs are expanded at start; scripts created afterwards are not covered.
+- When a protected place is a symlink, its target is protected but the link itself can be replaced (a warning is logged).
+- Protecting the `*.py` at the project root still leaves room to change behaviour by adding a module of the same name or a `__pycache__`.
+
+**`permission_mode`**
+
+- `ask` (default): as before. agy runs with `--mode accept-edits` and denied operations get permission buttons.
+- `relaxed`: agy runs with `--dangerously-skip-permissions`. **Neither prompts nor `permissions.deny` apply.** The only
+  boundary is the sandbox. Buttons, temporary grants and the denial interpretation/recovery are not used (tool failures
+  are reported as they are). Do not use it for a channel that needs a way to stop external effects.
 
 ## Tool permissions
 
 **Tool permissions**: there's no human present in a headless `agy -p` call to
 click "approve" on a tool-permission prompt, so this bridge runs with
-`--mode accept-edits` rather than `--dangerously-skip-permissions`. In
+`--mode accept-edits` (in `permission_mode: ask`, the default) rather than `--dangerously-skip-permissions`. In
 testing: `accept-edits` auto-approves file edits and safe read-only shell
 commands (e.g. `ls`), but a command agy considers destructive (e.g. `rm`) is
 still denied unless it matches an allow entry, either in the project's own `permissionGrants.allow` in
@@ -226,13 +273,13 @@ always required an explicit match for every `run_command` call, full stop.
 
 ## Managing permissions from Slack
 
-Two ways to act on the project's allow list without leaving Slack:
+Acting on the project's allow list without leaving Slack:
 
 - **Buttons on a denial reply**: click 許可して再実行 to grant that entry for
   *this conversation only* and immediately re-run the *exact same prompt*
   against the *exact same conversation*, so you see the real result instead
   of just "permission added, try again yourself." There is deliberately no
-  one-click permanent grant - see `/agy-permissions add` below for that. Not
+  one-click permanent grant (the operator edits the project's permission file). Not
   just `run_command` - any denial whose own message spells out the exact
   grantable entry gets a button too (confirmed for `read_url_content`, e.g.
   `read_url(support.yayoi-kk.co.jp)` - note that one's granted per-domain,
@@ -250,29 +297,12 @@ Two ways to act on the project's allow list without leaving Slack:
     message already told it everything it knows, so there's nothing new to
     report, and nudging it to "find another way" on its own only invited it
     to work around the very thing you just said no to.
-- **`/agy-permissions` slash command** (only in a bridged channel):
-  - `/agy-permissions list` — every current entry as plain numbered text
-    (no per-entry buttons - simpler, and doesn't depend on Slack's
-    per-block length/count limits the way an earlier version did).
-  - `/agy-permissions add <command>` — add it permanently. A bare command
-    (no `kind(...)` wrapper typed) is wrapped as `command(<that>)`, same as
-    before; typing a full entry like `read_url(example.com)` is used as-is.
-  - `/agy-permissions remove <command>` — same rules, removes it. Also
-    accepts one or more of `list`'s numbers instead (space/comma-
-    separated, e.g. `/agy-permissions remove 1 3 5`), to delete several
-    at once without retyping long command strings.
-  - `/agy-permissions stats [days]` — the most-asked-for entries (args
-    included) over the last N days (default 30), with how many times each
-    was requested / granted once / granted permanently / denied. Every
-    request and outcome is recorded in the bridge's state db, so entries you
-    keep granting "once" can be promoted to a permanent grant on evidence.
-
-Both paths write to that **channel's own project**'s
+The buttons write to that **channel's own project**'s
 `~/.gemini/config/projects/<project-id>.json` (`permissionGrants.allow`),
 preserving everything else already in the file - never to agy's global
 `~/.gemini/antigravity-cli/settings.json`. A grant approved from one channel
 is never usable from a conversation in a different project. Every
-add/remove is logged.
+change is logged.
 
 ### Keeping the agent inside its lane
 
@@ -294,15 +324,9 @@ but these make the easy mistakes (and easy probing) fail loudly:
   `echo` also allows `echo x > file`, `cat`/`grep`/`tail` read anything, `agy`
   allows `agy --dangerously-skip-permissions ...`.
 - **Grant-button throttle**: more than 3 permission-button prompts in one
-  conversation within 10 minutes stops offering buttons (and says so), so an
-  agent can't cheaply provoke prompts hoping one gets clicked. Denials that
-  script review passes and grants automatically need no person, so they are
-  not counted (writing one fresh `scratch/` script after another must not be
-  stopped). Automatic grants have a looser limit of their own (10 per
-  conversation per 10 minutes); past it, denials are no longer reviewed and
-  go through the button limit like any other. The limits can be changed in `config.yaml` under the top-level `permission_throttle:` (`button_limit`, `window_seconds`, `auto_grant_limit`). Granting
-  something yourself in that conversation resets the count (you're evidently
-  watching), so a legitimate trial-and-error session isn't cut off.
+  conversation within 10 minutes stops offering buttons (and says so). The limits are
+  `permission_throttle:` (`button_limit`, `window_seconds`) in `config.yaml`. Granting
+  something yourself in that conversation resets the count.
 - **A shared rules file in each project** (`.agents/rules/agent-safety-rules.md`, linked
   by `tools/setup_agy_project.py`) telling the agent not to investigate the
   bridge/agy internals, to just report a cancelled/denied tool instead of
@@ -313,85 +337,6 @@ but these make the easy mistakes (and easy probing) fail loudly:
   button; such a step also doesn't count as progress for the empty-response
   auto-retry. A `DIAG` line is logged when agy reports a denial the bridge
   can't otherwise see.
-
-### Switching models from Slack
-
-A channel's `model`/`effort` in `config.yaml` (see above) is just the
-default. `/agy-model` (only in a bridged channel) overrides it per channel,
-at runtime, without editing `config.yaml` or restarting the bridge:
-
-- `/agy-model` or `/agy-model list` — shows the channel's current
-  model/effort (override or config default) and the full list of choices
-  (from `agy models`, cached for 1 hour, shared with the setup script).
-- `/agy-model set <model id> [low|medium|high|max]` — switches that channel
-  to it from the next message onward. Rejected if the model id isn't one
-  `agy models` lists. Some model ids already bake in a reasoning tier via a
-  `-high`/`-low`/etc. suffix and conflict with `effort` if both are set —
-  leave `effort` off for those.
-- `/agy-model clear` — drops the override, back to `config.yaml`'s default.
-
-The override is stored per channel in the bridge's own state db (survives a
-restart) and never touches `config.yaml` itself.
-
-### Passing agy slash commands through
-
-`/agy <command> [args]` (only in a bridged channel) hands any of agy's own
-slash commands straight to `agy`, so each one doesn't need a dedicated Slack
-command. `/agy` alone lists what's available.
-
-- agy's built-ins (`/agy usage`, `credits`, `skills`, `permissions`,
-  `config`, `changelog`, ...; the set is read from agy's own `/help`) are
-  answered instantly, only visible to you.
-- Anything else — skill commands such as `/agy plan <task>` or
-  `/agy boost <task>` — runs as a normal agent turn in a new thread, as if
-  the same text were typed after an @mention (same channel model, permission
-  buttons, thread continuation).
-- Commands agy only offers interactively (e.g. `/context`) come back with
-  agy's own "not available in print mode" error. Changing the model isn't
-  passed through - use `/agy-model`.
-
-When one of these turns out to be used a lot, give it its own Slack command
-(like `/agy-model`) instead.
-
-`/agy-link [conversation id]` replies (only to you) with a link that opens the
-channel's most recently active conversation in the antigravity.google.com web
-UI (Slack can't send slash commands from inside a thread, so "current" means
-"latest in this channel"; pass a conversation id to pick another). It needs
-the `agy remote-control` daemon registered and signed in with the same Google
-account. The URL's `<instance>` is the CLI's installation uuid + `-v2` (read
-from `~/.gemini/antigravity-cli/antigravity_state.pbtxt`; NOT the friendly name
-`agy remote-control status` prints) - set `AGY_REMOTE_INSTANCE` to override.
-
-To get the link for one specific thread, register a **message shortcut**
-(Slack app -> Interactivity & Shortcuts -> Create New Shortcut -> On messages)
-with callback ID `agy_open_web_ui`. It then shows up in the "..." menu of any
-message in a bridged channel's thread and replies (only to you, in that
-thread) with that thread's conversation link. No Request URL needed with
-Socket Mode, and it rides on the same Interactivity setting as the buttons.
-
-### Checking model usage (quota)
-
-- `/agy-usage` — remaining quota per model group (Gemini / Claude+GPT, each
-  with a 5-hour and a weekly window), with the reset time in JST and the
-  group your channel's current model draws from highlighted. Data comes from
-  agy's own `/usage` (no model call, so it costs no quota), cached for 60s.
-- **Quota is per model group.** A channel with no model set (`/agy-model` or
-  `config.yaml`) runs on agy's default model, so when that group's quota is
-  used up it fails even if other groups still have some. The quota error names
-  the model that ran (or "agy's default"). After a conversation has ended on a
-  429, agy may report the same error again (same "Resets in" time) at the end
-  of a later run; when the same text repeats in a conversation the bridge says
-  so - continue in a new conversation or from agy's Web UI. A run that ends in
-  an error still gets its permission buttons for a command denied in the same
-  run.
-- **Low-quota warning**: after a reply, if the channel's model group has a
-  window at or below 10%, the bridge adds a one-line warning in the thread
-  (at most once an hour per group), pointing at `/agy-model`.
-- **App Home tab**: opening the app's Home tab shows the same usage plus each
-  channel's current model. To enable it: Slack app -> App Home -> turn on
-  "Home Tab", and under Event Subscriptions -> Subscribe to bot events add
-  `app_home_opened`. Opening the tab costs one cached `agy /usage` at most
-  per minute.
 
 **Temporary grant lifetime**: a one-time grant used to be removed the
 instant its own retry finished, which turned out to be actively wrong for a
@@ -443,32 +388,6 @@ denial in the same turn: a fresh denial always comes with real
 `_tool_errors`, and that alone routes to the permission_errors/other_errors
 handling above (buttons and all) instead, with no auto-retry involved.
 
-### Usage statistics
-
-An opt-in feature records usage in the bridge's local state DB. It's
-off by default, and nothing is sent anywhere:
-
-- `permission_stats`: each one-time/permanent permission button request and
-  its outcome.
-
-Every record is tagged with its channel, so each project's usage can be
-read on its own. Settings can be set per channel or for all channels:
-
-- In `config.yaml`, under a channel's own `telemetry:` block, or at the top
-  level for every channel. A channel's own setting wins over the top-level one.
-- From Slack, `/agy-stats on|off <feature>` changes this channel only.
-  Add `all` to set it everywhere: the top-level default and every configured
-  channel's own setting. Either way, the change is written back to
-  `config.yaml` and takes effect immediately.
-
-Stats show this channel only:
-
-- `/agy-stats` — the current on/off state for this channel, and where it comes from.
-- `/agy-stats buttons [days]` — permission requests, one-time grants, permanent grants and denials per entry. This channel only.
-- `/agy-permissions stats [days]` — the same permission counts, for the "add a permanent grant" decision. This channel only.
-
-Turning a feature off stops new records; existing records stay in the DB.
-
 ### Mermaid diagrams
 
 A ` ```mermaid ` fenced block in agy's response is rendered to a PNG and
@@ -499,32 +418,3 @@ version here reuses that cache instead of downloading a second copy.
   `~/.gemini/antigravity-cli/brain/<id>/scratch/mermaid/` and not cleaned
   up automatically; they're small, but worth an occasional `find` if
   diagrams are a frequent part of your usage.
-
-### Config drift detection
-
-Some files an agy project depends on are deliberately **not** published
-anywhere - what's actually installed on this machine, how a project
-authenticates to an external API, and similar locally-operated setup.
-There's no canonical copy to re-fetch and diff against, so instead the
-bridge tracks whatever a human last explicitly confirmed as correct.
-
-Set `watched_config_files` on a channel (paths relative to that agy
-project's own workspace root - see `config.example.yaml`) to turn this on
-for it. A background check (at startup, then every
-`AGY_CONFIG_DRIFT_CHECK_INTERVAL_SEC` seconds, default 1800) hashes each
-watched file and compares it against the last confirmed baseline:
-
-- **Never confirmed yet**: posts to the channel with one button,
-  **この内容を正として確定** - click it to accept the current content as
-  the trusted baseline (hash + a backup copy, both kept by the bridge).
-- **Changed since the last confirmation**: posts a warning with two
-  buttons - the same **この内容を正として確定** (a deliberate edit; accept
-  it as the new baseline) and **確定済みの内容に戻す** (restore the file
-  from the last confirmed backup instead, e.g. if an agent changed it
-  without you asking).
-- **Unchanged**: silent. An unresolved state isn't re-posted every check
-  interval - only a *further* change (a new hash) notifies again.
-
-Backups and baselines live under `AGY_CONFIG_BACKUP_DIR` (default
-`~/.config/agy-slack-bridge/config-backups/`) and the bridge's own state
-db - not in the watched project's own git history.
