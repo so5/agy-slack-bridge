@@ -31,8 +31,8 @@ agy の deny ルールで読み書きを禁じる対象になります。
 
 settings.json には、インストール先と設定ディレクトリを agy のエージェントに読み書き
 させない deny ルール(と、agy 自身の設定を読ませない deny)を追加します。許可(allow)は
-書きません。hooks.json(全プロジェクトに効く置き場)には、script-integrity フックを
-登録します(他のフックは残す)。これはプロジェクトに依らない machine-wide の設定なので、ここで行います
+書きません。以前の版が hooks.json に登録した script-integrity フックは、廃止したので
+外します(他のフックは残す)。これはプロジェクトに依らない machine-wide の設定なので、ここで行います
 (root で実行したときは、root のホームの settings.json を書いてしまうので行いません。
 通常ユーザーでの --config-only で行います)。
 
@@ -40,7 +40,7 @@ settings.json には、インストール先と設定ディレクトリを agy �
 
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
-    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py, hooks/ ...)
+    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py ...)
     <prefix>/.venv/
     <prefix>/systemd/agy-slack-bridge.service   (このインストール先を指す unit)
 
@@ -59,7 +59,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_settings  # noqa: E402
-import safety_stack  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PREFIX = Path("~/.local/share/agy-slack-bridge").expanduser()
@@ -73,9 +72,7 @@ SYNC_DIRS = ["tools"]
 IGNORED_NAMES = {"__pycache__", ".pytest_cache"}
 
 SYSTEMD_UNIT = """\
-# AGY_BRIDGE_CONFIG's directory ({config_dir}) must be the same directory the
-# script-integrity hook gets as --config-dir (install.py sets both): the hook's
-# seals live in <config dir>/integrity/. Logs go to the journal:
+# Logs go to the journal:
 #   journalctl --user -u agy-slack-bridge.service
 [Unit]
 Description=Slack <-> Antigravity CLI (agy) bridge
@@ -209,15 +206,11 @@ def create_config(prefix: Path, config_dir: Path) -> None:
         shutil.copyfile(prefix / sample, dest)
         os.chmod(dest, mode)
         print(f"  [作成] {dest}")
-    saved = safety_stack.backup_safety_files(prefix, config_dir)
-    if saved:
-        print(f"  [控え] 安全機構の原本を {config_dir / safety_stack.BACKUP_DIRNAME} に保存"
-              "（インストール先から消えたら、ブリッジがここから戻します）")
 
 
 def apply_settings(prefix: Path, config_dir: Path) -> None:
     agy_settings.update_settings(agy_settings.machine_wide_deny_rules(prefix, config_dir, Path.home()))
-    agy_settings.install_global_hook(prefix, config_dir)
+    agy_settings.remove_global_hook()
 
 
 def setup_command(prefix: Path, config_dir: Path) -> list[str]:

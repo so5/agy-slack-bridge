@@ -10,7 +10,6 @@ import yaml
 import agy_models
 import agy_settings
 import install
-import script_integrity
 import setup_agy_project as setup
 
 
@@ -107,8 +106,6 @@ def test_fresh_setup_registers_links_and_denies(env):
     assert not (env.target / "AGENTS.md").exists()  # AGENTS.md stays the agent's to edit
     assert "scratch/" in (env.target / ".gitignore").read_text()
 
-    assert not (agents / "hooks.json").exists()  # the hook is global now (installed by install.py)
-
     s = settings(env)
     assert s["trustedWorkspaces"] == [str(env.target.resolve())]
     deny = s["permissions"]["deny"]
@@ -121,10 +118,6 @@ def test_fresh_setup_registers_links_and_denies(env):
         f"write_file({t}/.agents/rules/agent-safety-rules.md)",
         f"write_file({t}/.agents/mcp_config.json)", f"write_file({t}/.agents/hooks.json)"]
     assert "allow" not in s["permissions"]  # never writes machine-wide allow
-    # the hook's state (seals, ledger) is registered under the config dir, not in the project
-    state = script_integrity.state_dir(str(env.cfg.resolve()), str(env.target.resolve()))
-    assert os.path.isdir(state)
-    assert not (agents / ".permanent-commands.json").exists()
 
 
 def test_idempotent(env):
@@ -241,24 +234,21 @@ def test_refuses_without_a_terminal(env):
 def test_channel_mapping_written_with_project_id_and_all_fields(env):
     run(env, Scripted({
         "任意の項目": "y", "チャンネル ID": "C0TEST123", "表示名": "Helper", "アイコン絵文字": ":abacus:",
-        "モデル": "2", "effort": "high", "監視するファイル": ".agents/local-tools.md, a/b.md",
-        "権限ボタンの統計": "y"}))
+        "モデル": "2", "effort": "high"}))
     pid = project_json(env).stem
     assert channels(env) == {"C0TEST123": {
         "project": pid, "display_name": "Helper", "icon_emoji": ":abacus:",
-        "model": "gemini-x", "effort": "high",
-        "watched_config_files": [".agents/local-tools.md", "a/b.md"],
-        "telemetry": {"permission_stats": True}}}
+        "model": "gemini-x", "effort": "high"}}
     assert (env.cfg / "config.yaml.bak").exists()
     assert "# Example entries" in (env.cfg / "config.yaml").read_text()  # comments survive
 
 
 def test_channel_prompts_reject_bad_values_then_accept(env):
     ask = Scripted({"任意の項目": "y", "チャンネル ID": ["nope", "C0TEST123"], "effort": ["extreme", "low"],
-                    "アイコン絵文字": ["bad name", "abacus"], "監視するファイル": ["/etc/passwd", "../x", "ok.md"]})
+                    "アイコン絵文字": ["bad name", "abacus"]})
     run(env, ask)
     e = channels(env)["C0TEST123"]
-    assert (e["effort"], e["icon_emoji"], e["watched_config_files"]) == ("low", ":abacus:", ["ok.md"])
+    assert (e["effort"], e["icon_emoji"]) == ("low", ":abacus:")
 
 
 def test_rerun_shows_current_values_and_dash_clears(env):
@@ -461,14 +451,14 @@ def _status(env, capsys):
 def test_list_shows_unset_for_a_registered_but_unconfigured_project(env, capsys):
     setup.register_agy_project(env.target.resolve())
     out = _status(env, capsys)
-    assert "[未設定]" in out and "未設定（必須）: ルールとフック, Slack チャンネル" in out
+    assert "[未設定]" in out and "未設定（必須）: ルール, Slack チャンネル" in out
     assert "未設定（任意）" not in out
 
 
 def test_list_shows_in_progress_with_what_is_missing(env, capsys):
     run(env)                                  # rules + hook, but no channel
     out = _status(env, capsys)
-    assert "[利用不可]" in out and "未設定（必須）: Slack チャンネル" in out and "ルールとフック" not in out.split("未設定（必須）:")[1].splitlines()[0]
+    assert "[利用不可]" in out and "未設定（必須）: Slack チャンネル" in out and "ルール" not in out.split("未設定（必須）:")[1].splitlines()[0]
 
 
 def test_configured_project_lists_every_unset_optional_item(env, capsys):
@@ -476,7 +466,7 @@ def test_configured_project_lists_every_unset_optional_item(env, capsys):
     out = _status(env, capsys)
     assert "[利用可能]" in out and "Slack: C0TEST123" in out
     optional = [l for l in out.splitlines() if "未設定（任意）" in l][0]
-    for item in ("Google（Drive・ドキュメント等）", "認証情報", "表示名", "アイコン", "モデル", "effort", "監視ファイル", "権限ボタンの統計"):
+    for item in ("Google（Drive・ドキュメント等）", "認証情報", "表示名", "アイコン", "モデル", "effort"):
         assert item in optional
 
 
@@ -498,7 +488,7 @@ def _google_answers(env, profile="personal", **extra):
 
 def test_optional_items_disappear_from_the_list_once_set(env, capsys):
     run(env, Scripted({**_google_answers(env), "任意の項目": "y", "チャンネル ID": "C0TEST123", "表示名": "Bot", "アイコン絵文字": "robot_face",
-                       "モデル": "1", "effort": "high", "監視するファイル": "AGENTS.md", "権限ボタンの統計": "n",
+                       "モデル": "1", "effort": "high", 
                        **mcp_answers(env), "認証情報（op など）を使いますか": "y"}, {"OP_SERVICE_ACCOUNT_TOKEN": "ops_token_1234567"}))
     out = _status(env, capsys)
     assert "[利用可能]" in out and "未設定（任意）" not in out
@@ -508,7 +498,7 @@ def test_broken_safety_mechanism_makes_a_configured_project_incomplete(env, caps
     run(env, Scripted({"チャンネル ID": "C0TEST123"}))
     (env.target / ".agents/rules/agent-safety-rules.md").unlink()
     out = _status(env, capsys)
-    assert "[利用不可]" in out and "未設定（必須）: ルールとフック" in out
+    assert "[利用不可]" in out and "未設定（必須）: ルール" in out
 
 
 def test_list_warns_when_the_drive_profile_is_missing(env, capsys):
@@ -627,19 +617,19 @@ def test_interrupt_message_names_the_operation_in_progress_and_what_finished(env
 
 def test_interrupt_message_lists_finished_operations():
     setup._OPS["stack"].clear()
-    setup._OPS["done"][:] = ["ルールとフックの配置"]
+    setup._OPS["done"][:] = ["ルールの配置"]
     with pytest.raises(setup.QuitSetup):
         with setup.operation("Slack トークンの設定"):
             raise setup.QuitSetup
     msg = setup.interrupt_message()
-    assert "「Slack トークンの設定」は保存されていません" in msg and "この実行で完了した操作: ルールとフックの配置" in msg
+    assert "「Slack トークンの設定」は保存されていません" in msg and "この実行で完了した操作: ルールの配置" in msg
 
 
 def test_interrupt_message_for_a_partial_operation_says_it_can_be_completed():
     setup._OPS["stack"].clear()
     setup._OPS["done"].clear()
     with pytest.raises(setup.QuitSetup):
-        with setup.operation("ルールとフックの配置", atomic=False, redo="プロジェクトのメニューの 2)"):
+        with setup.operation("ルールの配置", atomic=False, redo="プロジェクトのメニューの 2)"):
             raise setup.QuitSetup
     assert "ここまでの変更は保存されています。プロジェクトのメニューの 2)をもう一度実行してください。保存済みの内容は、そのまま使われます。" in setup.interrupt_message()
 

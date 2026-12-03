@@ -5,12 +5,8 @@ from pathlib import Path
 
 import pytest
 
-import bridge
 import cred_profiles as cp
 import cred_run
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools", "hooks"))
-import script_integrity as si  # noqa: E402
 
 TOKEN = "tok_ABCdef123456"
 
@@ -71,24 +67,5 @@ def test_missing_profile_and_command_do_not_leak(cfg, capsys):
     assert cred_run.main(["--profile", "op"]) == 2
 
 
-CMD = "/p/.venv/bin/python -I /p/tools/cred_run.py --profile op -- op run --env-file=.env -- python scratch/x.py"
-
-
-def test_hook_and_bridge_look_past_the_wrapper_to_the_script(tmp_path):
-    (tmp_path / "scratch").mkdir()
-    (tmp_path / "scratch" / "x.py").write_text("print(1)\n")
-    assert si.find_script_targets(CMD, str(tmp_path)) == [str(tmp_path / "scratch" / "x.py")]
-    assert bridge._resolve_permanent_script_path(f"command({CMD})", tmp_path) == str(tmp_path / "scratch" / "x.py")
-    direct = "/p/.venv/bin/python -I /p/tools/cred_run.py --profile op -- python scratch/x.py"
-    assert si.find_script_targets(direct, str(tmp_path)) == [str(tmp_path / "scratch" / "x.py")]
-
-
-def test_unwrap_agrees_between_hook_and_bridge():
-    for cmd in (CMD, "python3 a.py", "x/cred_run.py --profile op -- ./b.sh", "cred_run.py --profile op -- op read x"):
-        toks = cmd.split()
-        assert si.unwrap_credential_command(toks) == bridge._unwrap_credential_command(toks)
-
-
-def test_outgoing_text_masks_every_profile_value(cfg, monkeypatch):
-    monkeypatch.setattr(bridge, "CONFIG_PATH", cfg / "config.yaml")
+def test_outgoing_text_masks_every_profile_value(cfg):
     assert cp.mask(f"leaked {TOKEN}", cp.all_secrets(str(cfg))) == "leaked ***"

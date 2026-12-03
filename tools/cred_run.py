@@ -11,8 +11,7 @@ profile's variables in its environment and nothing else is changed, e.g.
 
 (`op` reads its own token from the environment, not from .env).
 
-The command is the agent's, and so are the scripts behind it - script_integrity.py and the
-script review look past this prefix at the script it runs. What this wrapper adds is the
+The command is the agent's, and so are the scripts behind it. What this wrapper adds is the
 masking of the profile's values in stdout/stderr and a refusal of the obvious ways to print the
 environment (`env`, `printenv`, `python -c ...`, `sh -c ...`). That refusal is best effort,
 not a sandbox: a script can still print what it reads, which is why the review looks for it.

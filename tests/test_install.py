@@ -27,7 +27,7 @@ def test_installs_code_readonly_and_config(dirs):
     prefix, cfg = dirs
     run(dirs)
     for rel in ("bridge.py", "requirements.txt", "tools/google_mcp_setup.py",
-                "tools/setup_agy_project.py", "tools/hooks/script_integrity.py", "tools/hooks.json"):
+                "tools/setup_agy_project.py", "tools/agent-safety-rules.md"):
         assert (prefix / rel).is_file(), rel
         assert mode(prefix / rel) == 0o444
     assert not list(prefix.rglob("__pycache__"))
@@ -119,21 +119,16 @@ def test_setup_offer_yes_runs_setup_no_prints_command(dirs, capsys, monkeypatch)
                           "--bridge-config-dir", str(cfg.resolve())]
 
 
-def test_global_hook_is_registered_alongside_other_hooks_and_idempotently(dirs):
-    prefix, cfg = dirs
-    agy_settings.GLOBAL_HOOKS_PATH.write_text(json.dumps({"other": {"Stop": []}}))
+def test_the_retired_hook_is_unregistered_and_other_hooks_stay(dirs):
+    agy_settings.GLOBAL_HOOKS_PATH.write_text(json.dumps({"other": {"Stop": []}, "script-integrity": {"PreToolUse": []}}))
     run(dirs)
-    data = json.loads(agy_settings.GLOBAL_HOOKS_PATH.read_text())
-    assert data["other"] == {"Stop": []}
-    cmd = data["script-integrity"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert cmd == f"python3 {prefix.resolve()}/tools/hooks/script_integrity.py --config-dir {cfg.resolve()}"
-    run(dirs)
-    assert json.loads(agy_settings.GLOBAL_HOOKS_PATH.read_text()) == data
+    assert json.loads(agy_settings.GLOBAL_HOOKS_PATH.read_text()) == {"other": {"Stop": []}}
 
 
-def test_no_settings_flag_also_skips_the_hook(dirs):
+def test_no_settings_flag_also_leaves_hooks_alone(dirs):
+    agy_settings.GLOBAL_HOOKS_PATH.write_text(json.dumps({"script-integrity": {}}))
     run(dirs, "--no-settings")
-    assert not agy_settings.GLOBAL_HOOKS_PATH.exists()
+    assert "script-integrity" in agy_settings.GLOBAL_HOOKS_PATH.read_text()
 
 
 def test_unit_pins_agy_by_absolute_path_and_documents_the_invariants(dirs, monkeypatch, tmp_path):
@@ -147,7 +142,6 @@ def test_unit_pins_agy_by_absolute_path_and_documents_the_invariants(dirs, monke
     unit = (prefix / "systemd/agy-slack-bridge.service").read_text()
     assert f"Environment=AGY_BIN={fake_agy.resolve()}\n" in unit
     assert "journalctl --user -u agy-slack-bridge.service" in unit
-    assert "must be the same directory the" in unit
 
 
 def test_unit_without_agy_on_path_warns_and_omits_the_line(dirs, monkeypatch, capsys):
@@ -156,13 +150,6 @@ def test_unit_without_agy_on_path_warns_and_omits_the_line(dirs, monkeypatch, ca
     run(dirs)
     assert "AGY_BIN" not in (prefix / "systemd/agy-slack-bridge.service").read_text()
     assert "agy が PATH に見つかりません" in capsys.readouterr().out
-
-
-def test_install_saves_a_private_backup_of_the_safety_files(tmp_path):
-    prefix, cfg = tmp_path / "prefix", tmp_path / "cfg"
-    install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv", "--no-setup", "--no-settings"])
-    for rel in ("tools/hooks/script_integrity.py", "tools/hooks.json", "tools/agent-safety-rules.md"):
-        assert (cfg / "safety-backup" / rel).read_bytes() == (prefix / rel).read_bytes()
 
 
 def test_offer_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp_path):

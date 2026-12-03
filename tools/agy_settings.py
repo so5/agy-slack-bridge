@@ -9,9 +9,8 @@ import os
 from pathlib import Path
 
 GLOBAL_SETTINGS_PATH = Path("~/.gemini/antigravity-cli/settings.json").expanduser()
-# 全プロジェクトに効く agy の hooks.json。ここにフックを一つ置く(プロジェクトごとの
-# .agents/hooks.json は使わない)。フック自身は、設定ディレクトリに状態ディレクトリがある
-# プロジェクトにしか働かない(setup_agy_project.py が作る)。
+# 全プロジェクトに効く agy の hooks.json。以前の版は、ここに script-integrity フックを登録した。
+# フックは廃止したので、install.py が外す(スクリプトが無いのに登録が残ると、agy のコマンドが失敗する)。
 GLOBAL_HOOKS_PATH = Path("~/.gemini/config/hooks.json").expanduser()
 HOOK_NAME = "script-integrity"
 
@@ -66,23 +65,16 @@ def machine_wide_deny_rules(prefix: Path, config_dir: Path, home: Path) -> list[
     ]
 
 
-def install_global_hook(prefix: Path, config_dir: Path, path: "Path | None" = None) -> bool:
-    """インストール先のフックを、グローバルの hooks.json に登録する(他のフックは残す)。
-    書いたら True。path 省略時は GLOBAL_HOOKS_PATH。"""
+def remove_global_hook(path: "Path | None" = None) -> bool:
+    """廃止した script-integrity フックを、グローバルの hooks.json から外す(他のフックは残す)。
+    外したら True。"""
     path = path or GLOBAL_HOOKS_PATH
-    template = json.loads((prefix / "tools" / "hooks.json").read_text(encoding="utf-8"))
-    entry = template[HOOK_NAME]
-    hook = prefix / "tools" / "hooks" / "script_integrity.py"
-    for group in entry.get("PreToolUse", []):
-        for h in group.get("hooks", []):
-            h["command"] = f"python3 {hook} --config-dir {config_dir}"
     data = load_json(path)
-    if data.get(HOOK_NAME) == entry:
-        print("  [OK] スクリプト検査フックは、すでに agy に登録されています")
+    if HOOK_NAME not in data:
         return False
-    data[HOOK_NAME] = entry
+    data.pop(HOOK_NAME)
     save_json(path, data)
-    print(f"  [書込] スクリプト実行の検査フック（{HOOK_NAME}）を agy に登録しました（{path.name}）")
+    print(f"  [削除] 廃止したスクリプト検査フック（{HOOK_NAME}）の登録を外しました（{path.name}）")
     return True
 
 

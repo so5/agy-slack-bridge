@@ -19,8 +19,6 @@ event subscriptions) and docs/install.md (install, systemd unit) for setup.
 """
 from __future__ import annotations
 
-import difflib
-import hashlib
 import json
 import logging
 import os
@@ -35,22 +33,15 @@ import threading
 import time
 import urllib.request
 import uuid
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
 
 import yaml
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
-import agy_models  # noqa: E402
-import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
-import grant_scope  # noqa: E402
-import script_review  # noqa: E402
-import safety_stack  # noqa: E402  (tools/ sits next to bridge.py in the install directory)
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -77,154 +68,12 @@ AGY_TEMP_GRANT_SWEEP_INTERVAL_SEC = int(os.environ.get("AGY_TEMP_GRANT_SWEEP_INT
 # usable from another channel's (different project's) conversations.
 AGY_PROJECTS_DIR = Path("~/.gemini/config/projects").expanduser()
 AGY_BRAIN_DIR = Path("~/.gemini/antigravity-cli/brain").expanduser()
-# Read-only here (see _safety_mechanism_problems): agy's global hook list and settings.
-AGY_GLOBAL_HOOKS_PATH = Path("~/.gemini/config/hooks.json").expanduser()
-AGY_GLOBAL_SETTINGS_PATH = Path("~/.gemini/antigravity-cli/settings.json").expanduser()
-SAFETY_RULES_RELPATH = Path(".agents") / "rules" / "agent-safety-rules.md"
-SAFETY_HOOK_NAME = "script-integrity"
-SAFETY_MISSING_PREFIX = "安全機構が見つからないため agy を実行しません"
 # Extensions worth auto-uploading a local file agy mentions by file:// link
 # (a generated chart, report, etc.) - deliberately narrow so this can't turn
 # into a generic "fetch me any file on the box" primitive.
 UPLOADABLE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".csv", ".xlsx", ".md", ".txt"}
 UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 
-# --- Locally-operated config drift detection -------------------------------
-# "Category B" files (local-tools.md's content, a project's own Drive/API
-# access setup, ...) are deliberately NOT distributed from a shared
-# template - they're specific to whoever runs this bridge and what they've
-# installed/authorized. There's nothing upstream to diff against, so the
-# trusted baseline is whatever a human last explicitly confirmed via the
-# config_seal/config_restore Slack buttons (see _check_config_drift).
-AGY_CONFIG_BACKUP_DIR = Path(
-    os.environ.get("AGY_CONFIG_BACKUP_DIR", str(Path.home() / ".config" / "agy-slack-bridge" / "config-backups"))
-)
-AGY_CONFIG_DRIFT_CHECK_INTERVAL_SEC = int(os.environ.get("AGY_CONFIG_DRIFT_CHECK_INTERVAL_SEC", "1800"))
-
-
-def _file_hash(path: Path) -> Optional[str]:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def _config_backup_path(abs_path: str) -> Path:
-    name = hashlib.sha256(abs_path.encode("utf-8")).hexdigest()[:20]
-    return AGY_CONFIG_BACKUP_DIR / f"{name}.bak"
-
-
-def _config_seal_blocks(rel_path: str, abs_path: str, text: str) -> list[dict]:
-    value = json.dumps({"path": abs_path, "rel_path": rel_path})
-    blocks = _text_to_section_blocks(text)
-    blocks.append({
-        "type": "actions",
-        "elements": [{
-            "type": "button",
-            "text": {"type": "plain_text", "text": "この内容を正として確定"},
-            "style": "primary",
-            "action_id": "config_seal",
-            "value": value,
-        }],
-    })
-    return blocks
-
-
-def _config_drift_blocks(rel_path: str, abs_path: str, text: str) -> list[dict]:
-    value = json.dumps({"path": abs_path, "rel_path": rel_path})
-    blocks = _text_to_section_blocks(text)
-    blocks.append({
-        "type": "actions",
-        "elements": [
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "今の内容を新しく確定"},
-                "style": "primary",
-                "action_id": "config_seal",
-                "value": value,
-            },
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "確定済みの内容に戻す"},
-                "style": "danger",
-                "action_id": "config_restore",
-                "value": value,
-            },
-        ],
-    })
-    return blocks
-
-
-CONFIG_PREVIEW_MAX_CHARS = 2500  # leaves room for the notice line so the
-# whole message (notice + fence + preview) stays under _text_to_section_blocks'
-# own 2900-char chunk size - otherwise a long preview could get split mid-fence.
-
-
-def _read_text_preview(path: Path, max_chars: int = CONFIG_PREVIEW_MAX_CHARS) -> str:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"(読み取り失敗: {exc})"
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n... (省略、全{len(text)}文字)"
-    return text
-
-
-def _config_diff_preview(old_text: str, new_text: str, max_chars: int = CONFIG_PREVIEW_MAX_CHARS) -> str:
-    diff = "\n".join(difflib.unified_diff(
-        old_text.splitlines(), new_text.splitlines(),
-        fromfile="確定済み", tofile="現在", lineterm="",
-    ))
-    if not diff:
-        return "(差分なし - 改行コード等、見た目に出ない違いの可能性があります)"
-    if len(diff) > max_chars:
-        diff = diff[:max_chars] + f"\n... (省略、全{len(diff)}文字)"
-    return diff
-
-
-def _check_config_drift(store: "ThreadStore", client, channel_id: str, channel_cfg: dict) -> None:
-    """Hashes each of this channel's `watched_config_files` (relative to its
-    agy project's workspace root) against the last sealed baseline, and
-    posts a one-time (per hash) Slack message - with the actual content (or
-    a diff) attached, not just a bare notice, so sealing isn't a blind click
-    - with seal/restore buttons if it's unsealed or has drifted. A clean
-    match is silent."""
-    rel_paths = channel_cfg.get("watched_config_files") or []
-    if not rel_paths:
-        return
-    proj_root = _project_root(channel_cfg["project"])
-    if not proj_root:
-        return
-    persona = _persona_kwargs(channel_cfg)
-    for rel_path in rel_paths:
-        abs_path = proj_root / rel_path
-        cur_hash = _file_hash(abs_path)
-        if cur_hash is None:
-            continue  # doesn't exist (yet) - nothing to protect
-        abs_str = str(abs_path)
-        baseline = store.get_config_baseline(abs_str)
-        if baseline and baseline["content_hash"] == cur_hash:
-            continue  # matches the sealed baseline - clean
-        if store.get_last_notified_hash(abs_str) == cur_hash:
-            continue  # already notified about this exact state; don't spam
-        try:
-            if baseline is None:
-                notice = f":new: `{rel_path}` はまだ内容が確定(seal)されていません。内容:"
-                preview = _read_text_preview(abs_path)
-                text = f"{notice}\n```\n{preview}\n```"
-                blocks = _config_seal_blocks(rel_path, abs_str, text)
-            else:
-                notice = (f":warning: `{rel_path}` の内容が、最後に確定した内容と一致しません"
-                          f"（{baseline['sealed_at']} に {baseline['sealed_by'] or '?'} が確定）。差分:")
-                old_text = _read_text_preview(Path(baseline["backup_path"]))
-                new_text = _read_text_preview(abs_path)
-                diff = _config_diff_preview(old_text, new_text)
-                text = f"{notice}\n```\n{diff}\n```"
-                blocks = _config_drift_blocks(rel_path, abs_str, text)
-            client.chat_postMessage(channel=channel_id, text=text, blocks=blocks, **persona)
-            store.mark_config_notified(abs_str, cur_hash)
-        except Exception:
-            log.exception("failed to post config-drift notice for %s", abs_str)
 
 
 # --- Mermaid diagram rendering --------------------------------------------
@@ -557,101 +406,17 @@ def _persona_kwargs(channel_cfg: dict) -> dict:
     return kwargs
 
 
-TELEMETRY_FEATURES = ("permission_stats",)
-TELEMETRY_DEFAULTS = {feature: False for feature in TELEMETRY_FEATURES}
-CHANNEL_TELEMETRY: dict = {}
-
-
-def _set_yaml_value(text: str, path: list, value: str) -> str:
-    """Sets `path` (e.g. ["channels", "C1", "telemetry", "permission_stats"]) to a
-    scalar in a block-style YAML document, editing only that line (or
-    inserting the missing keys) so every other line and comment stays as it
-    was. Indentation is taken from the existing lines."""
-    lines = text.splitlines(keepends=True)
-
-    def indent_of(line: str) -> int:
-        return len(line) - len(line.lstrip(" "))
-
-    def content_lines(start: int, end: int):
-        return [i for i in range(start, end)
-                if lines[i].strip() and not lines[i].lstrip().startswith("#")]
-
-    region_start, region_end, parent_indent = 0, len(lines), -1
-    for depth, key in enumerate(path[:-1]):
-        found = None
-        idx = content_lines(region_start, region_end)
-        level_indent = indent_of(lines[idx[0]]) if idx else (parent_indent + 2 if parent_indent >= 0 else 0)
-        for i in idx:
-            if indent_of(lines[i]) == level_indent and re.match(r"^\s*" + re.escape(key) + r":(\s|$)", lines[i]):
-                found = i
-                break
-        if found is None:
-            child_indent = parent_indent + 2 if parent_indent >= 0 else 0
-            new = []
-            for k in path[depth:]:
-                new.append(" " * child_indent + k + ":" + ("" if k != path[-1] else " " + value) + "\n")
-                child_indent += 2
-            if region_end > 0 and not lines[region_end - 1].endswith("\n"):
-                lines[region_end - 1] += "\n"
-            lines[region_end:region_end] = new
-            return "".join(lines)
-        k_indent = indent_of(lines[found])
-        end = found + 1
-        while end < region_end and (not lines[end].strip() or indent_of(lines[end]) > k_indent):
-            end += 1
-        region_start, region_end, parent_indent = found + 1, end, k_indent
-
-    key = path[-1]
-    idx = content_lines(region_start, region_end)
-    child_indent = indent_of(lines[idx[0]]) if idx else (parent_indent + 2 if parent_indent >= 0 else 0)
-    for i in idx:
-        if indent_of(lines[i]) == child_indent and re.match(r"^\s*" + re.escape(key) + r":(\s|$)", lines[i]):
-            lines[i] = " " * child_indent + key + ": " + value + "\n"
-            return "".join(lines)
-    insert_at = region_end
-    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
-        lines[insert_at - 1] += "\n"
-    lines.insert(insert_at, " " * child_indent + key + ": " + value + "\n")
-    return "".join(lines)
-
-
-def set_telemetry_flag(feature: str, enabled: bool, channel_id: Optional[str] = None) -> None:
-    """Writes one telemetry entry into config.yaml - under the channel's own
-    `telemetry:` block when channel_id is given, otherwise the top-level
-    one - then updates the running value. Everything else in the file is
-    left as it was."""
-    path = (["telemetry", feature] if channel_id is None
-            else ["channels", channel_id, "telemetry", feature])
-    text = CONFIG_PATH.read_text(encoding="utf-8")
-    new_text = _set_yaml_value(text, path, "true" if enabled else "false")
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    tmp.write_text(new_text, encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)
-    if channel_id is None:
-        TELEMETRY_DEFAULTS[feature] = enabled
-    else:
-        CHANNEL_TELEMETRY.setdefault(channel_id, {})[feature] = enabled
-
-
-def telemetry_enabled(channel_id: Optional[str], feature: str) -> bool:
-    """A channel's own setting wins, then the top-level one, then off."""
-    if channel_id is not None and feature in CHANNEL_TELEMETRY.get(channel_id, {}):
-        return CHANNEL_TELEMETRY[channel_id][feature]
-    return TELEMETRY_DEFAULTS.get(feature, False)
-
-
 def apply_permission_throttle(block) -> None:
-    """Top-level `permission_throttle:` in config.yaml overrides the button / auto-grant limits
-    (DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC, AUTO_GRANT_LIMIT). A missing key keeps the
+    """Top-level `permission_throttle:` in config.yaml overrides the button limits
+    (DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC). A missing key keeps the
     built-in default; a value that is not a positive integer is ignored with a warning."""
-    global DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC, AUTO_GRANT_LIMIT
+    global DENIAL_BUTTON_LIMIT, DENIAL_BUTTON_WINDOW_SEC
     DENIAL_BUTTON_LIMIT = _DEFAULT_DENIAL_BUTTON_LIMIT
     DENIAL_BUTTON_WINDOW_SEC = _DEFAULT_DENIAL_BUTTON_WINDOW_SEC
-    AUTO_GRANT_LIMIT = _DEFAULT_AUTO_GRANT_LIMIT
     if not isinstance(block, dict):
         return
     for key in block:
-        if key not in ("button_limit", "window_seconds", "auto_grant_limit"):
+        if key not in ("button_limit", "window_seconds"):
             log.warning("config.yaml permission_throttle: unknown key %r ignored", key)
     def pick(key: str, default: int) -> int:
         v = block.get(key)
@@ -664,23 +429,31 @@ def apply_permission_throttle(block) -> None:
         return v
     DENIAL_BUTTON_LIMIT = pick("button_limit", DENIAL_BUTTON_LIMIT)
     DENIAL_BUTTON_WINDOW_SEC = pick("window_seconds", DENIAL_BUTTON_WINDOW_SEC)
-    AUTO_GRANT_LIMIT = pick("auto_grant_limit", AUTO_GRANT_LIMIT)
+
+
+# Settings of features that no longer exist: accepted and ignored, so an old config.yaml still starts.
+REMOVED_TOP_KEYS = ("telemetry",)
+REMOVED_CHANNEL_KEYS = ("watched_config_files", "telemetry")
+
+
+def _warn_removed_keys(cfg: dict, channel_map: dict) -> None:
+    for key in REMOVED_TOP_KEYS:
+        if key in cfg:
+            log.warning("config.yaml: %r is no longer supported and is ignored", key)
+    if "auto_grant_limit" in (cfg.get("permission_throttle") or {}):
+        log.warning("config.yaml: permission_throttle.auto_grant_limit is no longer supported and is ignored")
+    for channel_id, entry in channel_map.items():
+        for key in REMOVED_CHANNEL_KEYS:
+            if key in (entry or {}):
+                log.warning("config.yaml channels.%s: %r is no longer supported and is ignored", channel_id, key)
 
 
 def load_channel_map() -> dict:
     with CONFIG_PATH.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
-    for feature, enabled in (cfg.get("telemetry") or {}).items():
-        if feature in TELEMETRY_DEFAULTS:
-            TELEMETRY_DEFAULTS[feature] = bool(enabled)
     apply_permission_throttle(cfg.get("permission_throttle"))
     channel_map = cfg.get("channels") or {}
-    for channel_id, entry in channel_map.items():
-        CHANNEL_TELEMETRY[channel_id] = {
-            feature: bool(enabled)
-            for feature, enabled in ((entry or {}).get("telemetry") or {}).items()
-            if feature in TELEMETRY_DEFAULTS
-        }
+    _warn_removed_keys(cfg, channel_map)
     if not channel_map:
         raise SystemExit(f"No channels configured in {CONFIG_PATH}")
     for channel_id, entry in channel_map.items():
@@ -730,47 +503,6 @@ class ThreadStore:
                 PRIMARY KEY (conversation_id, entry)
             )"""
         )
-        # Every permission ask and its outcome, args included, so that
-        # entries asked for over and over can be reviewed (see
-        # `/agy-permissions stats`) and promoted to a permanent grant.
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS permission_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL DEFAULT (datetime('now')),
-                channel_id TEXT,
-                conversation_id TEXT,
-                event TEXT NOT NULL,
-                entry TEXT NOT NULL,
-                user TEXT
-            )"""
-        )
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS channel_settings (
-                channel_id TEXT PRIMARY KEY,
-                model TEXT,
-                effort TEXT,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )"""
-        )
-        # "Category B" locally-operated config files (local-tools.md, Drive
-        # access config, ...) have no published upstream to re-fetch and
-        # diff against, unlike the GitHub-distributed safety rules/hooks -
-        # so the trusted baseline here is whatever a human last explicitly
-        # "sealed" via the config_seal/config_restore buttons (see
-        # _check_config_drift). last_notified_hash exists only so an
-        # unresolved drift doesn't re-post the same Slack message every
-        # sweep interval - it's set whenever we post, and compared against
-        # on the next sweep so only an actual *change* re-notifies.
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS config_baselines (
-                path TEXT PRIMARY KEY,
-                content_hash TEXT,
-                backup_path TEXT,
-                sealed_at TEXT,
-                sealed_by TEXT,
-                last_notified_hash TEXT
-            )"""
-        )
         self._conn.commit()
 
     def get(self, channel_id: str, thread_ts: str) -> Optional[str]:
@@ -793,100 +525,6 @@ class ThreadStore:
                 (channel_id, thread_ts, conversation_id, project_id),
             )
             self._conn.commit()
-
-    def latest_conversation(self, channel_id: str) -> Optional[str]:
-        """The most recently active conversation in a channel - what
-        `/agy-link` means by "current", since Slack won't deliver a slash
-        command from inside a thread."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT conversation_id FROM threads WHERE channel_id=? "
-                "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                (channel_id,),
-            ).fetchone()
-            return row[0] if row else None
-
-    def get_config_baseline(self, path: str) -> Optional[dict]:
-        """None only if this path has never been sealed - it may still have
-        a row (just to remember `last_notified_hash` pre-seal; see
-        mark_config_notified) with content_hash NULL, which doesn't count
-        as a real baseline."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT content_hash, backup_path, sealed_at, sealed_by, last_notified_hash "
-                "FROM config_baselines WHERE path=? AND content_hash IS NOT NULL",
-                (path,),
-            ).fetchone()
-        if not row:
-            return None
-        return {"content_hash": row[0], "backup_path": row[1], "sealed_at": row[2],
-                "sealed_by": row[3], "last_notified_hash": row[4]}
-
-    def seal_config(self, path: str, content_hash: str, backup_path: str, sealed_by: Optional[str]) -> None:
-        with self._lock:
-            self._conn.execute(
-                """INSERT INTO config_baselines (path, content_hash, backup_path, sealed_at, sealed_by, last_notified_hash)
-                   VALUES (?, ?, ?, datetime('now'), ?, ?)
-                   ON CONFLICT(path) DO UPDATE SET
-                     content_hash=excluded.content_hash, backup_path=excluded.backup_path,
-                     sealed_at=excluded.sealed_at, sealed_by=excluded.sealed_by,
-                     last_notified_hash=excluded.last_notified_hash""",
-                (path, content_hash, backup_path, sealed_by, content_hash),
-            )
-            self._conn.commit()
-
-    def get_last_notified_hash(self, path: str) -> Optional[str]:
-        """Works pre-seal too (unlike get_config_baseline), so an unsealed
-        file's "still not sealed" notice doesn't repeat every sweep."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT last_notified_hash FROM config_baselines WHERE path=?", (path,),
-            ).fetchone()
-            return row[0] if row else None
-
-    def mark_config_notified(self, path: str, content_hash: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                """INSERT INTO config_baselines (path, last_notified_hash) VALUES (?, ?)
-                   ON CONFLICT(path) DO UPDATE SET last_notified_hash=excluded.last_notified_hash""",
-                (path, content_hash),
-            )
-            self._conn.commit()
-
-    def log_permission(self, channel_id: Optional[str], conversation_id: Optional[str],
-                       event: str, entries: list, user: Optional[str] = None) -> None:
-        if not telemetry_enabled(channel_id, "permission_stats"):
-            return
-        with self._lock:
-            self._conn.executemany(
-                "INSERT INTO permission_log (channel_id, conversation_id, event, entry, user) "
-                "VALUES (?, ?, ?, ?, ?)",
-                [(channel_id, conversation_id, event, e, user) for e in entries],
-            )
-            self._conn.commit()
-
-    def permission_stats(self, days: int = 30, limit: int = 15, channel_id: Optional[str] = None) -> list:
-        """(entry, requested, granted_once, granted_permanent, denied) for the
-        most-asked-for entries in the last `days` days; channel_id None means
-        all channels."""
-        where, params = "ts >= datetime('now', ?)", [f"-{int(days)} days"]
-        if channel_id is not None:
-            where += " AND channel_id = ?"
-            params.append(channel_id)
-        with self._lock:
-            return self._conn.execute(
-                f"""SELECT entry,
-                          SUM(event IN ('requested', 'throttled')),
-                          SUM(event = 'granted_once'),
-                          SUM(event = 'granted_permanent'),
-                          SUM(event = 'denied')
-                   FROM permission_log
-                   WHERE {where}
-                   GROUP BY entry
-                   ORDER BY SUM(event IN ('requested', 'throttled')) DESC, MAX(id) DESC
-                   LIMIT ?""",
-                (*params, limit),
-            ).fetchall()
 
     def put_retry(self, retry_id: str, channel_id: str, thread_ts: str, project_id: str,
                    conversation_id: Optional[str], prompt_text: str) -> None:
@@ -1022,35 +660,6 @@ class ThreadStore:
                 if remaining == 0:
                     to_revoke.append((project_id, entry))
             return to_revoke
-
-    def get_channel_settings(self, channel_id: str) -> Optional[dict]:
-        """The per-channel model/effort override set via `/agy-model set`,
-        if any - takes precedence over that channel's static `model`/`effort`
-        in config.yaml. None means "no override, use the config default"."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT model, effort FROM channel_settings WHERE channel_id=?",
-                (channel_id,),
-            ).fetchone()
-        return {"model": row[0], "effort": row[1]} if row else None
-
-    def set_channel_settings(self, channel_id: str, model: Optional[str], effort: Optional[str]) -> None:
-        with self._lock:
-            self._conn.execute(
-                """INSERT INTO channel_settings (channel_id, model, effort, updated_at)
-                   VALUES (?, ?, ?, datetime('now'))
-                   ON CONFLICT(channel_id) DO UPDATE SET
-                     model=excluded.model, effort=excluded.effort, updated_at=excluded.updated_at""",
-                (channel_id, model, effort),
-            )
-            self._conn.commit()
-
-    def clear_channel_settings(self, channel_id: str) -> bool:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM channel_settings WHERE channel_id=?", (channel_id,))
-            self._conn.commit()
-            return cur.rowcount > 0
-
 
 class ProjectPermissionsFile:
     """Read-modify-write helper for one agy project's own
@@ -1208,8 +817,6 @@ def _describe_tool_error(err: dict) -> str:
     message = err.get("message") or ""
     if "denied permission" in message.lower():
         return head  # the grant button / surrounding text already covers this one
-    if _is_script_changed_error(err):
-        return f"{head} — スクリプトの内容が前回から変わっています"   # the hook's diff isn't shown
 
     # Not a permission issue (e.g. a file edit whose target text no longer
     # matches the file) - the reason itself is the useful part here, so
@@ -1224,12 +831,6 @@ def _describe_tool_error(err: dict) -> str:
 # (confirmed by testing against a live denial) - trust that instead of
 # guessing the syntax per tool kind ourselves.
 _ENTRY_IN_MESSAGE_RE = re.compile(r"\b([a-z_]+\([^()]*\))")
-# Whether a string typed into /agy-permissions add/remove already looks like
-# a full "<kind>(...)" entry (e.g. "read_url(example.com)") rather than a
-# bare shell command that should get wrapped as command(<that>).
-_FULL_ENTRY_RE = re.compile(r"^[a-z_]+\(.*\)$")
-
-
 def _is_permission_error(err: dict) -> bool:
     """Distinguishes a genuine permission denial (grantable via
     permissions.allow) from some other tool failure - e.g.
@@ -1251,15 +852,6 @@ def _is_permission_error(err: dict) -> bool:
     literally says "user denied permission ..." (to run a command, or for
     read_file(...)/read_url(...)), so anchor on that instead."""
     return "denied permission" in (err.get("message") or "").lower()
-
-
-# The wording tools/hooks/script_integrity.py uses when a non-permanent script's content changed
-# since the same command last ran (the hook stops it once; the ledger is already updated).
-_SCRIPT_CHANGED_MARK = "の中身が、前回この同じコマンドを実行した時から変わっています"
-
-
-def _is_script_changed_error(err: dict) -> bool:
-    return err.get("tool_name") == "run_command" and _SCRIPT_CHANGED_MARK in (err.get("message") or "")
 
 
 def _is_deny_rule_error(err: dict) -> bool:
@@ -1302,27 +894,6 @@ def _stuck_denial_reason(err: dict, permissions: "ProjectPermissionsFile", proje
     return None
 
 
-_GRANT_SCOPE_RULES: Optional[list] = None
-
-
-def _grant_scopes() -> list:
-    """tools/grant_scopes.json (installed with the code): see tools/grant_scope.py."""
-    global _GRANT_SCOPE_RULES
-    if _GRANT_SCOPE_RULES is None:
-        here = Path(__file__).resolve().parent
-        _GRANT_SCOPE_RULES = grant_scope.load_rules(here / "tools" / "grant_scopes.json", here)
-    return _GRANT_SCOPE_RULES
-
-
-def _permission_line(err: dict) -> str:
-    """What a denied command is listed as above the buttons: the question for a command a
-    grant scope covers, else the usual description."""
-    g = _grantable_entry(err)
-    if g and g.get("label"):
-        return f"「{g['label']}」を許可しますか?\n  `{g['describe']}`"
-    return _describe_tool_error(err)
-
-
 def _grantable_entry(err: dict) -> Optional[dict]:
     """Figures out the literal permissions.allow entry that would have let
     one run_agy() tool error through, plus a short human-readable
@@ -1336,9 +907,6 @@ def _grantable_entry(err: dict) -> Optional[dict]:
         cmd = params.get("CommandLine")
         if not cmd:
             return None
-        scope = grant_scope.match(cmd, _grant_scopes())
-        if scope:
-            return {"entry": f"command({scope['entry_command']})", "describe": cmd, "label": scope["label"]}
         return {"entry": f"command({cmd})", "describe": cmd}
 
     m = _ENTRY_IN_MESSAGE_RE.search(err.get("message") or "")
@@ -1347,40 +915,6 @@ def _grantable_entry(err: dict) -> Optional[dict]:
     entry = m.group(1)
     describe = params.get("Url") or params.get("FilePath") or params.get("Path") or entry
     return {"entry": entry, "describe": describe}
-
-
-def _approve_changed_scripts(project_id: str, entries: list) -> None:
-    """A person (grant button) or script review approved these entries: the content the
-    integrity hook last denied a changed command with becomes the approved content, so the
-    command runs. Mirrors tools/hooks/script_integrity.py approve_pending (the hook's own
-    files: pending.json -> hashes.json, in the config dir the agent cannot write)."""
-    try:
-        root = _project_root(project_id)
-        if root is None or not entries:
-            return
-        state = _integrity_state_dir(root)
-        pending_path, hashes_path = state / "pending.json", state / "hashes.json"
-        pending = json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.exists() else {}
-        if not pending:
-            return
-        try:
-            hashes = json.loads(hashes_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            hashes = {}
-        approved = []
-        for cmdline in list(pending):
-            g = _grantable_entry({"tool_name": "run_command", "parameters": {"CommandLine": cmdline}})
-            if g and g["entry"] in entries:
-                hashes[cmdline] = pending.pop(cmdline)
-                approved.append(cmdline)
-        if approved:
-            for path, data in ((hashes_path, hashes), (pending_path, pending)):
-                tmp = path.with_name(path.name + ".tmp")
-                tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-                os.replace(tmp, path)
-            log.info("approved changed script content for %d command(s)", len(approved))
-    except Exception:
-        log.exception("could not approve pending script content")
 
 
 def _project_root(project_id: str) -> Optional[Path]:
@@ -1402,175 +936,6 @@ def _project_root(project_id: str) -> Optional[Path]:
         if uri and uri.startswith("file://"):
             return Path(uri[len("file://"):])
     return None
-
-
-def _integrity_state_dir(root: Path) -> Path:
-    """Where the script-integrity hook (tools/hooks/script_integrity.py) keeps
-    this project's permanent-command seals: under the bridge's config dir, not
-    in the (agent-writable) project. Must match the hook's `state_dir`."""
-    key = hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
-    return CONFIG_PATH.resolve().parent / "integrity" / key
-
-class SafetyMechanismMissing(RuntimeError):
-    """The safety mechanisms (rules, hook, deny rules) are absent for a project."""
-
-
-_safety_repair_notices: list = []
-_safety_repair_lock = threading.Lock()
-
-
-def _safety_paths(project_id: str):
-    prefix = Path(__file__).resolve().parent
-    config_dir = CONFIG_PATH.resolve().parent
-    root = _project_root(project_id)
-    state_dir = _integrity_state_dir(root) if root is not None else None
-    return prefix, config_dir, root, state_dir
-
-
-def _safety_mechanism_problems(project_id: str) -> list:
-    """What is missing of the safety mechanisms agy must never run without
-    (see tools/safety_stack.py): the project's agent-safety rules, the global
-    script-integrity hook and its script, the hook's state directory for this
-    project, and the deny rules that keep the agent out of the bridge's
-    install and config dirs. Only *presence* is checked: a policy the user
-    deliberately loosened is theirs to make, but a mechanism that was deleted
-    or never installed is not something the bridge will run without. An empty
-    list = fine. A project without a workspace (agy's built-in chat-only
-    project) has no project-side mechanisms; the machine-wide ones still apply."""
-    prefix, config_dir, root, state_dir = _safety_paths(project_id)
-    return safety_stack.check(prefix, config_dir, root, state_dir,
-                              AGY_GLOBAL_HOOKS_PATH, AGY_GLOBAL_SETTINGS_PATH)
-
-
-def _ensure_safety_mechanisms(project_id: str) -> list:
-    """Checks; puts back what setup would have put there (only what is missing,
-    never a user's own file); returns the problems that remain. What was
-    repaired is logged and queued for a notice in the channel - something
-    deleted them, and that is worth knowing."""
-    problems = _safety_mechanism_problems(project_id)
-    if any(p.fixable for p in problems):
-        prefix, config_dir, root, state_dir = _safety_paths(project_id)
-        done = safety_stack.repair(prefix, config_dir, root, state_dir,
-                                   AGY_GLOBAL_HOOKS_PATH, AGY_GLOBAL_SETTINGS_PATH, problems)
-        for line in done:
-            log.warning("safety mechanism repaired (project=%s): %s", project_id, line)
-        with _safety_repair_lock:
-            _safety_repair_notices.extend(done)
-        problems = _safety_mechanism_problems(project_id)
-    return problems
-
-
-def _take_safety_repair_notices() -> list:
-    with _safety_repair_lock:
-        notes = list(_safety_repair_notices)
-        _safety_repair_notices.clear()
-    return notes
-
-
-def _require_safety_mechanisms(project_id: str) -> None:
-    problems = _ensure_safety_mechanisms(project_id)
-    if problems:
-        raise SafetyMechanismMissing(
-            f"{SAFETY_MISSING_PREFIX}（project={project_id}）:\n- " + "\n- ".join(p.message for p in problems)
-            + "\n自動では直せませんでした。`tools/setup_agy_project.py` を実行して、足りないものを配置してください。")
-
-
-_SCRIPT_INTERPRETER_BASENAMES = {
-    "python", "python3", "python3.10", "python3.11", "python3.12", "python3.13",
-    "python3.14", "bash", "sh", "zsh", "node", "ruby", "perl",
-}
-_SCRIPT_EXTS = (".py", ".sh", ".js", ".mjs", ".rb", ".pl")
-
-
-def _unwrap_credential_command(tokens: list) -> list:
-    """Same as script_integrity.unwrap_credential_command: the script behind a
-    `cred_run.py --profile NAME -- [op run ... --] <script run>` prefix is what gets reviewed."""
-    for i, tok in enumerate(tokens[:4]):
-        if os.path.basename(tok) == "cred_run.py" and "--" in tokens[i + 1:]:
-            inner = tokens[i + 1:][tokens[i + 1:].index("--") + 1:]
-            if inner:
-                head = inner[0]
-                if os.path.basename(head) not in _SCRIPT_INTERPRETER_BASENAMES and not head.endswith(_SCRIPT_EXTS) \
-                        and "--" in inner[1:]:
-                    inner = inner[inner.index("--", 1) + 1:]
-            return inner
-    return tokens
-
-
-def _resolve_permanent_script_path(entry: str, root: Path) -> Optional[str]:
-    """Extracts the script a `command(...)` permission entry would run and
-    resolves it to an absolute, normalized path under `root` - mirrors
-    script_integrity.py's own find_script_targets so the two stay in
-    agreement. Matching between the hook and this manifest is by resolved
-    script path, not raw command text (text would miss the same script
-    invoked a different way - absolute path, `./`-relative, ...). Returns
-    None for anything that isn't "run this script" (e.g. a bare command
-    with no script argument, or a non-command() entry kind like
-    read_url(...)) - there's no script path to track for those."""
-    if not (entry.startswith("command(") and entry.endswith(")")):
-        return None
-    cmdline = entry[len("command("):-1]
-    try:
-        tokens = shlex.split(cmdline)
-    except ValueError:
-        return None
-    tokens = _unwrap_credential_command(tokens)
-    if not tokens:
-        return None
-    head = tokens[0]
-    head_base = os.path.basename(head)
-    candidate = None
-    if head_base in _SCRIPT_INTERPRETER_BASENAMES:
-        for tok in tokens[1:]:
-            if tok.startswith("-"):
-                continue
-            candidate = tok
-            break
-    elif head.endswith(_SCRIPT_EXTS):
-        candidate = head
-    if not candidate or not candidate.endswith(_SCRIPT_EXTS):
-        return None
-    return os.path.normpath(candidate if os.path.isabs(candidate) else os.path.join(str(root), candidate))
-
-
-def _mark_permanent_command(project_id: str, entry: str, present: bool) -> None:
-    """Keeps a project's `<config dir>/integrity/<key>/permanent.json` in sync
-    with its *permanent* permissions.allow entries (never its one-time/temp
-    grants) - the manifest script_integrity.py (the
-    PreToolUse hook) reads to decide whether a run_command target needs
-    git-commit enforcement or just the lighter hash-ledger check. Stores
-    resolved script paths (see _resolve_permanent_script_path), not the
-    raw entry text. Called from /agy-permissions add/remove, so the manifest stays
-    accurate for every permanent grant made from Slack. (The installed Drive
-    CLI is not sealed here: it lives in the install prefix, which the agent
-    cannot write, not in the project.) Each path maps to the sha256 of the
-    script content approved at grant time (the seal); re-adding re-seals."""
-    root = _project_root(project_id)
-    if not root:
-        return
-    script_path = _resolve_permanent_script_path(entry, root)
-    if script_path is None:
-        return
-    path = _integrity_state_dir(root) / "permanent.json"
-    try:
-        pins = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (json.JSONDecodeError, OSError):
-        pins = {}
-    if not isinstance(pins, dict):
-        pins = {}
-    if present:
-        digest = _file_hash(Path(script_path))
-        if digest is None:
-            log.warning("not sealing %s: cannot read it", script_path)
-            return
-        pins[script_path] = digest
-    else:
-        pins.pop(script_path, None)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(dict(sorted(pins.items())), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    except OSError:
-        log.exception("failed to update %s", path)
 
 
 INBOX_MAX_FILES = 5
@@ -1694,110 +1059,6 @@ def _extract_uploadable_files(response_text: str, project_id: str, conversation_
     return found
 
 
-# How long a fetched `agy models` list is trusted before refetching, for
-# /agy-model's validation and listing - that call shells out and can be slow,
-# and the model catalog doesn't change within the lifetime of one bridge run.
-AGY_MODELS_CACHE_TTL_SEC = 300
-# The `agy models` list is cached in <config dir>/models-cache.json, shared with
-# setup_agy_project.py (tools/agy_models.py): whichever fetches first saves it.
-AGY_MODELS_FILE_TTL_SEC = 3600
-
-
-_QUOTE_CHARS = "`\"'\u2018\u2019\u201c\u201d"
-
-
-def _strip_quotes(text: str) -> str:
-    """Drops backticks and quotes: IDs copied from the `/agy-model` list arrive wrapped in them."""
-    return text.translate({ord(c): None for c in _QUOTE_CHARS})
-
-
-def _fetch_agy_models() -> list[tuple[str, str]]:
-    """The `agy models` list as (id, label). Best-effort: on any failure returns the
-    last cached list (possibly empty) rather than raising, since this only feeds a UX
-    nicety (listing/validating choices in /agy-model), not the actual --model flag
-    passed to run_agy."""
-    try:
-        return agy_models.get_models(CONFIG_PATH.resolve().parent, AGY_BIN, AGY_MODELS_FILE_TTL_SEC)
-    except Exception:
-        log.warning("failed to fetch agy models", exc_info=True)
-        return []
-
-
-def _effective_model_effort(store: "ThreadStore", channel_id: str, channel_cfg: dict) -> tuple:
-    """A /agy-model override for this channel, if set, otherwise the
-    channel's static model/effort from config.yaml."""
-    override = store.get_channel_settings(channel_id)
-    if override:
-        return override.get("model"), override.get("effort")
-    return channel_cfg.get("model"), channel_cfg.get("effort")
-
-
-_AGY_INSTALL_UUID_RE = re.compile(r'installation_uuid:\s*"([0-9a-fA-F-]+)"')
-AGY_STATE_PBTXT = Path.home() / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt"
-
-
-def _remote_instance_id() -> Optional[str]:
-    """The <instance> in antigravity.google.com/r/<instance>. It's not the
-    human-readable name `agy remote-control status` prints; it's the CLI's
-    installation uuid plus "-v2" (the id the daemon logs as its
-    remote-control connection). AGY_REMOTE_INSTANCE overrides it."""
-    override = os.environ.get("AGY_REMOTE_INSTANCE")
-    if override:
-        return override
-    try:
-        m = _AGY_INSTALL_UUID_RE.search(AGY_STATE_PBTXT.read_text())
-        return f"{m.group(1)}-v2" if m else None
-    except Exception:
-        log.warning("failed to read agy installation uuid", exc_info=True)
-        return None
-
-
-def _web_ui_link(conversation_id: str) -> Optional[str]:
-    instance = _remote_instance_id()
-    if not instance:
-        return None
-    return f"https://antigravity.google.com/r/{instance}?p={quote('c/' + conversation_id, safe='')}"
-
-
-_NO_INSTANCE_TEXT = ":x: agy のインスタンスID（installation_uuid）が取得できません。"
-
-
-# agy's built-in slash commands (the ones handled locally by the CLI itself,
-# as opposed to skill commands like /plan or /boost, which are just prompts
-# for the agent) come back instantly with a `command` field in the result
-# and no conversation. `/agy <name>` uses this set to decide between
-# "answer right here, ephemerally" and "run it as a normal agent turn".
-# Fetched from `/help` so it tracks the installed agy; this is only the
-# fallback for when that fetch fails.
-_AGY_BUILTIN_FALLBACK = frozenset({
-    "agents", "changelog", "config", "settings", "credits", "effort", "help",
-    "hooks", "model", "permissions", "skills", "usage", "quota",
-})
-_agy_builtin_cache: dict = {"ts": 0.0, "names": frozenset()}
-_HELP_LINE_RE = re.compile(r"^/(\S+)(?: \(([^)]*)\))?\t")
-
-
-def _fetch_agy_builtin_commands(project_id: str) -> frozenset:
-    now = time.time()
-    if _agy_builtin_cache["names"] and now - _agy_builtin_cache["ts"] < AGY_MODELS_CACHE_TTL_SEC:
-        return _agy_builtin_cache["names"]
-    try:
-        result = run_agy("/help", project_id, None)
-        names = set()
-        for line in (result.get("response") or "").splitlines():
-            m = _HELP_LINE_RE.match(line)
-            if m:
-                names.add(m.group(1).lower())
-                names.update(a.strip().lower() for a in (m.group(2) or "").split(",") if a.strip())
-        if names:
-            _agy_builtin_cache["ts"] = now
-            _agy_builtin_cache["names"] = frozenset(names)
-            return _agy_builtin_cache["names"]
-    except Exception:
-        log.warning("failed to fetch agy builtin slash commands", exc_info=True)
-    return _agy_builtin_cache["names"] or _AGY_BUILTIN_FALLBACK
-
-
 def _descendant_pids(pid: int) -> list[int]:
     children: dict[int, list[int]] = {}
     for entry in os.listdir("/proc"):
@@ -1846,7 +1107,6 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
     # denied one carries the exact command line / file path / etc. Parse
     # that stream ourselves and fold the detail into the final result dict
     # under "_tool_errors" for the caller to report.
-    _require_safety_mechanisms(project_id)
     cmd = [
         AGY_BIN, "-p", text,
         "--project", project_id,
@@ -1862,8 +1122,8 @@ def run_agy(text: str, project_id: str, conversation_id: Optional[str],
         cmd += ["--effort", effort]
     log.info("running agy for project=%s conversation=%s", project_id, conversation_id or "(new)")
     # agy's shell tool starts in the process's working directory. Without this it is the
-    # bridge's own (the install dir under systemd), so relative paths, `scratch/` and
-    # installed tools like scratch_clean.py would act on the install dir instead of the project.
+    # bridge's own (the install dir under systemd), so relative paths and
+    # `scratch/` would act on the install dir instead of the project.
     root = _project_root(project_id)
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              cwd=str(root) if root is not None and root.is_dir() else None)
@@ -2031,7 +1291,7 @@ def _text_to_section_blocks(text: str, chunk_size: int = 2900) -> list[dict]:
 
 
 # Entries the person refused with the "拒否" button, per conversation: asked for again in the same
-# conversation they are refused without a review or a button (until restart or /agy-permissions add).
+# conversation they are refused without a button (until restart).
 _USER_DENIED: dict = {}
 
 
@@ -2053,187 +1313,7 @@ def _remember_user_denial(conversation_id: Optional[str], entries: list) -> None
         _USER_DENIED.setdefault(conversation_id, set()).update(e for e in entries if isinstance(e, str))
 
 
-# Entries that run a script and were allowed in a conversation (automatically, or by a click) stay
-# allowed until the age sweep (AGY_TEMP_GRANT_MAX_AGE_SEC) instead of at the first clean turn, so
-# running the same script again in that conversation is not asked again. Lost on restart, which
-# only means they are released at the next clean turn, as before.
-_KEPT_SCRIPT_GRANTS: dict = {}
-
-
-def _keep_for_conversation(project_id: str, conversation_id: str, entry: str) -> None:
-    """Grants for a script, or widened by a grant scope, last for the conversation (the age
-    sweep, at most an hour) instead of being released at the first clean turn."""
-    root = _project_root(project_id)
-    scoped = (entry.startswith("command(") and entry.endswith(")")
-              and grant_scope.is_scope_entry(entry[len("command("):-1], _grant_scopes()))
-    if scoped or _is_cleanup_entry(entry) or (root is not None and _resolve_permanent_script_path(entry, root)):
-        _KEPT_SCRIPT_GRANTS.setdefault(conversation_id, set()).add(entry)
-
-
-_SCRATCH_CLEAN_PATH = Path(__file__).resolve().parent / "tools" / "scratch_clean.py"
-
-
-def _is_cleanup_entry(entry: str) -> bool:
-    return entry.startswith("command(") and f" -I {_SCRATCH_CLEAN_PATH} --root " in entry
-
-
-def _cleanup_for(project_id: str, entries: list) -> Optional[dict]:
-    """The deletion grant that goes with allowing a script the agent made under the project's
-    scratch/: {"entry", "prefix"}, or None. `rm` cannot be granted for one path (agy's prefix match
-    lets more paths follow), so the grant is for tools/scratch_clean.py, which checks its own
-    arguments, with the project root fixed in the granted prefix."""
-    root = _project_root(project_id)
-    if root is None:
-        return None
-    scratch = os.path.realpath(root / "scratch")
-    for entry in entries:
-        path = _resolve_permanent_script_path(entry, root)
-        if path and os.path.realpath(path).startswith(scratch + os.sep) and _writable_by_us(path):
-            py = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
-            parts = [str(py), "-I", str(_SCRATCH_CLEAN_PATH), "--root", str(root)]
-            if any(re.search(r"\s", x) or _SHELL_SYNTAX.search(x) for x in parts):
-                return None
-            prefix = " ".join(parts)
-            return {"entry": f"command({prefix})", "prefix": prefix}
-    return None
-
-
-def _cleanup_note(cleanup: dict) -> str:
-    return (f"(使い終わった `scratch/` のスクリプトを削除するときは、`rm` ではなく、必ず次の形で実行してください: "
-            f"`{cleanup['prefix']} <削除するパス>`)\n")
-
-
-def _grant_cleanup(store: "ThreadStore", permissions: "ProjectPermissionsFile", project_id: str,
-                   conversation_id: str, cleanup: dict) -> None:
-    if permissions.add_entry(project_id, cleanup["entry"]):
-        store.add_temp_grant(conversation_id, cleanup["entry"])
-    _keep_for_conversation(project_id, conversation_id, cleanup["entry"])
-
-
-_SHELL_SYNTAX = re.compile(r"[<>|&;`$(){}\n]")
-
-
-def _is_plain_command(command: str) -> bool:
-    """No redirection, pipe, substitution or chaining. agy's allow matching is a prefix match, so a
-    granted `command(python3 a.py)` also lets `python3 a.py > /anywhere` through; only a command
-    without shell syntax is granted automatically, so what was reviewed is what was granted."""
-    return not _SHELL_SYNTAX.search(command or "")
-
-
-SCRIPT_SHOWN_CHARS = 2500
-# Said wherever a script is about to be allowed: the hook only stops a changed script once, and a
-# repeat of the same command (by the agent, unasked) is fine - the person's OK covers the conversation.
-SCRIPT_GRANT_NOTE = "（許可は、この会話の間（最大 1 時間）有効です。同じコマンドの再実行も許可されます）"
-_FILE_RULE_PREFIXES = ("read_file(", "write_file(")
-
-
-def _file_rules(project_id: str, permissions: "ProjectPermissionsFile") -> dict:
-    """The file read/write rules agy enforces on its own tools: machine-wide
-    settings.json deny/allow plus the project's allow list. They don't bind what a
-    script does itself, so the script review (stage 1) checks the script against them."""
-    try:
-        perms = (agy_settings.load_json(AGY_GLOBAL_SETTINGS_PATH).get("permissions") or {})
-    except Exception:
-        perms = {}
-
-    def pick(entries):
-        return [e for e in entries or [] if isinstance(e, str) and e.startswith(_FILE_RULE_PREFIXES)]
-    return {"deny": pick(perms.get("deny")),
-            "allow": pick(perms.get("allow")) + pick(permissions.list_entries(project_id))}
-
-
-def _script_listing(text: str, truncated: bool) -> str:
-    shown = text[:SCRIPT_SHOWN_CHARS].replace("```", "ˋˋˋ")   # keep the script from closing our code block
-    cut = len(text) > SCRIPT_SHOWN_CHARS or truncated
-    return "```\n" + shown + "\n```" + ("\n（長いため先頭のみ表示しています）" if cut else "")
-
-
-def _summary_text(path: str, root: str, command: str) -> str:
-    """Stage 3 of the script review, as the Slack text: summary, then the script itself."""
-    res = script_review.summarize(path, command, AGY_BIN)
-    return (f"`{os.path.relpath(path, root)}` の要約: {res['summary'] or '（要約を作れませんでした）'}\n"
-            + _script_listing(res["script_text"], res["truncated"]))
-
-
-def _writable_by_us(path: str) -> bool:
-    """Could the agent (running as this user) have created or changed this file? Its shell
-    commands run as this user, so a file neither writable itself nor inside a writable
-    directory cannot be the agent's work."""
-    real = os.path.realpath(path)
-    return os.access(real, os.W_OK) or os.access(os.path.dirname(real), os.W_OK)
-
-
-def _review_scripts(permission_errors: list[dict], project_id: str, user_request: str,
-                    permissions: "ProjectPermissionsFile",
-                    reviewed: "list | None" = None) -> tuple[list[str], list[dict], list[str]]:
-    """Before the grant buttons go out, reviews every script the denied commands would
-    run (tools/script_review.py: harm check, then intent check) and returns (short notes
-    to show above the buttons, errors to grant automatically, entries that get a "show
-    summary" button - only scripts that don't look like the request). Every error that got a
-    note (not the auto-granted ones) is appended to `reviewed`: the note speaks for it.
-    A command whose script passed stage 1 completely (nothing harmful, whole script
-    checked) is returned in the second list: the caller grants it for this
-    conversation only, without a button. Every other command keeps its button and the
-    review only informs the person pressing it. A review failure adds a "not checked"
-    note and never grants anything."""
-    root = _project_root(project_id)
-    file_rules = _file_rules(project_id, permissions)
-    notes: list[str] = []
-    auto: list[dict] = []
-    offer: list[str] = []
-    for err in permission_errors:
-        grantable = _grantable_entry(err)
-        path = None
-        if grantable and root is not None and err.get("tool_name") == "run_command":
-            path = _resolve_permanent_script_path(grantable["entry"], root)
-        if not path or not os.path.isfile(path):
-            continue
-        if not _writable_by_us(path):
-            continue    # root-owned (/usr/local, /opt, ...): the agent cannot have written it, nothing to review
-        name = os.path.relpath(path, str(root))
-        noted = len(notes)
-        try:
-            res = script_review.review(path, user_request, grantable["describe"], AGY_BIN,
-                                       str(root), file_rules)
-        except script_review.ReviewError as exc:
-            log.warning("script review failed for %s: %s", path, exc)
-            notes.append(f":grey_question: `{name}` は自動チェックできませんでした（{exc}）。"
-                         "中身を自分で確認してから許可してください。")
-            if reviewed is not None:
-                reviewed.append(err)
-            continue
-        log.info("script review %s: %s ops=%r reasons=%r", path, res["outcome"], res["operations"], res["reasons"])
-        cut = "（長いため先頭のみ検査）" if res["truncated"] else ""
-        if res["outcome"] == "harmless":
-            if cut:      # only part of it was checked: not enough to skip the person
-                notes.append(f":grey_question: `{name}` は長いため、先頭のみ自動チェックしました。")
-            elif not _is_plain_command(grantable["describe"]):
-                notes.append(f":grey_question: `{name}`: コマンドにリダイレクトやパイプなどが含まれるため、"
-                             "自動では許可しません。コマンドを確認してください。")
-            else:
-                auto.append(err)
-        elif res["outcome"] == "intended":
-            ops = "".join(f"\n  • {o}" for o in res["operations"])
-            notes.append(f":white_check_mark: `{name}`: 次の操作を行なうスクリプトを実行しようとしています。{cut}"
-                         f"{ops}\n内容を確認して、下のボタンで許可するか決めてください。")
-        else:
-            lines = "".join(f"\n  • {r}" for r in res["reasons"] or res["operations"])
-            note = f":warning: `{name}` は、依頼と合わない処理を含む可能性があります。{cut}{lines}"
-            note += "\n（AI の判定です。内容を確認して、許可するか決めてください）"
-            note += "\n「要約を見る」を押すと、要約とスクリプトの内容を表示します（20 秒ほどかかります）。"
-            if grantable["entry"] not in offer:
-                offer.append(grantable["entry"])
-            notes.append(note)
-        if len(notes) > noted:
-            if _is_script_changed_error(err):
-                notes[-1] = f"`{name}` の内容が前回から変わっています。\n" + notes[-1]
-            if reviewed is not None:
-                reviewed.append(err)
-    return [f"{n}\n{SCRIPT_GRANT_NOTE}" for n in notes], auto, offer
-
-
 def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: str,
-                        summary_entries: "list[str] | tuple" = (),
                         refused_entries: "set[str] | frozenset" = frozenset(),
                         base_blocks: "list[dict] | None" = None) -> list[dict]:
     """Reply blocks for a turn that hit at least one grantable denial: the
@@ -2244,7 +1324,6 @@ def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: s
     ever grant one and immediately re-run the whole prompt, possibly
     hitting the others all over again. Denials we can't map to a
     permissions.allow entry (see _grantable_entry) stay text-only. An entry in
-    `summary_entries` also gets a "show summary" button (the script review's stage 3). An entry in
     `refused_entries` (the person refused it earlier in this conversation) gets only an
     "allow after all" button, and is left out of the grant-all pair. `base_blocks`, when given,
     replaces the section blocks made from `outgoing_text` (a reply shown as markdown blocks)."""
@@ -2262,8 +1341,7 @@ def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: s
 
     for i, g in enumerate(entries):
         entry, describe = g["entry"], g["describe"]
-        value = json.dumps({"retry_id": retry_id, "entries": [entry], "describe": describe,
-                            **({"label": g["label"]} if g.get("label") else {})})
+        value = json.dumps({"retry_id": retry_id, "entries": [entry], "describe": describe})
         if entry in refused_entries:
             blocks.append({
                 "type": "actions",
@@ -2296,14 +1374,6 @@ def _build_reply_blocks(outgoing_text: str, tool_errors: list[dict], retry_id: s
                 },
             ],
         })
-        if entry in summary_entries:
-            blocks[-1]["elements"].append({
-                "type": "button",
-                "text": {"type": "plain_text", "text": "要約を見る"},
-                "action_id": "script_summary",
-                "value": json.dumps({"retry_id": retry_id, "entry": entry, "describe": describe}),
-            })
-
     entries = [g for g in entries if g["entry"] not in refused_entries]
     if len(entries) >= 2:
         all_entries = [g["entry"] for g in entries]
@@ -2344,19 +1414,12 @@ GREY_QUESTION_PROGRESS_RETRIES = 5
 # purpose. After this many button-bearing denials in a conversation within
 # the window - without the user granting anything in between (see
 # _reset_denial_throttle) - stop offering buttons and say so instead.
-# Denials that script review passed and granted automatically need no human, so they are not
-# counted here (a conversation writing one fresh scratch/ script after another is normal: each
-# is denied once, reviewed, granted, re-run). They get a looser limit of their own, because each
-# review is an LLM call: past it, denials go through the button limit above like any other.
 _DEFAULT_DENIAL_BUTTON_LIMIT = 3
 _DEFAULT_DENIAL_BUTTON_WINDOW_SEC = 600
-_DEFAULT_AUTO_GRANT_LIMIT = 10
 # Overridable in config.yaml under `permission_throttle:` (see apply_permission_throttle).
 DENIAL_BUTTON_LIMIT = _DEFAULT_DENIAL_BUTTON_LIMIT
 DENIAL_BUTTON_WINDOW_SEC = _DEFAULT_DENIAL_BUTTON_WINDOW_SEC
-AUTO_GRANT_LIMIT = _DEFAULT_AUTO_GRANT_LIMIT
 _denial_log: dict = {}
-_auto_grant_log: dict = {}
 
 
 def _recent(log_: dict, conversation_id: str) -> list:
@@ -2377,14 +1440,6 @@ def _denial_buttons_throttled(conversation_id: str) -> bool:
     return throttled
 
 
-def _auto_grants_exhausted(conversation_id: str) -> bool:
-    return len(_recent(_auto_grant_log, conversation_id)) >= AUTO_GRANT_LIMIT
-
-
-def _count_auto_grant(conversation_id: str) -> None:
-    _recent(_auto_grant_log, conversation_id).append(time.time())
-
-
 def _reset_denial_throttle(conversation_id: Optional[str]) -> None:
     """A human just clicked a grant in this conversation: they're watching
     and engaged, so it isn't an unattended agent provoking prompts. Restart
@@ -2392,7 +1447,6 @@ def _reset_denial_throttle(conversation_id: Optional[str]) -> None:
     the user was approving every step)."""
     if conversation_id:
         _denial_log.pop(conversation_id, None)
-        _auto_grant_log.pop(conversation_id, None)
 
 
 AUTO_RETRY_TEXT = (
@@ -2403,110 +1457,7 @@ AUTO_RETRY_TEXT = (
 )
 
 
-# --- usage (model quota) -------------------------------------------------
-# `/usage` is answered locally by agy (no model call, no quota spent), so it
-# is cheap - but still a ~4s process start, hence the short cache.
-USAGE_CACHE_TTL_SEC = 60
-USAGE_WARN_PCT = 10            # warn under a reply once a window drops to this
-USAGE_WARN_CACHE_SEC = 300     # ...checked against data at most this old
-USAGE_WARN_INTERVAL_SEC = 3600  # ...and at most once per hour per model group
-JST = timezone(timedelta(hours=9))
-_agy_usage_cache: dict = {"ts": 0.0, "rows": []}
-_usage_warned: dict = {}
-_USAGE_GROUP_LABEL = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude / GPT"}
-
-
-def _fetch_agy_usage(project_id: str, max_age: float = USAGE_CACHE_TTL_SEC) -> list[dict]:
-    now = time.time()
-    if _agy_usage_cache["rows"] and now - _agy_usage_cache["ts"] < max_age:
-        return _agy_usage_cache["rows"]
-    try:
-        res = run_agy("/usage", project_id, None)
-        rows = []
-        for line in (res.get("response") or "").splitlines():
-            cols = line.split("\t")
-            if len(cols) < 4:
-                continue
-            m = re.match(r"(\d+)", cols[2])
-            rows.append({"group": cols[0], "window": cols[1],
-                          "pct": int(m.group(1)) if m else None, "reset": cols[3]})
-        if rows:
-            _agy_usage_cache["ts"] = now
-            _agy_usage_cache["rows"] = rows
-            return rows
-    except Exception:
-        log.warning("failed to fetch agy usage", exc_info=True)
-    return _agy_usage_cache["rows"]
-
-
-def _usage_group_for_model(model: Optional[str]) -> str:
-    # agy's own default (no --model) is a Gemini model.
-    return "Claude and GPT models" if (model or "").lower().startswith(("claude", "gpt")) else "Gemini Models"
-
-
-def _usage_window_label(window: str) -> str:
-    return "5時間枠" if "Five Hour" in window else "週次枠" if "Weekly" in window else window
-
-
-def _format_reset(reset_iso: str) -> str:
-    try:
-        dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
-    except ValueError:
-        return reset_iso
-    jst = dt.astimezone(JST).strftime("%m/%d %H:%M")
-    secs = int((dt - datetime.now(timezone.utc)).total_seconds())
-    if secs <= 0:
-        return f"リセット {jst}（経過済み・表示は更新待ちの可能性）"
-    hours, minutes = divmod(secs // 60, 60)
-    rel = f"{hours // 24}日{hours % 24}時間" if hours >= 48 else f"{hours}時間{minutes}分"
-    return f"リセットまで {rel}（{jst} JST）"
-
-
-def _format_usage(rows: list[dict], highlight_group: Optional[str] = None) -> str:
-    if not rows:
-        return "(利用状況を取得できませんでした)"
-    groups: dict = {}
-    for r in rows:
-        groups.setdefault(r["group"], []).append(r)
-    out = []
-    for group, items in groups.items():
-        mark = "  ← このチャンネルのモデル" if group == highlight_group else ""
-        out.append(f"*{_USAGE_GROUP_LABEL.get(group, group)}*{mark}")
-        for r in items:
-            pct = r["pct"]
-            icon = (":white_circle:" if pct is None else ":large_green_circle:" if pct >= 30
-                    else ":large_yellow_circle:" if pct >= USAGE_WARN_PCT else ":red_circle:")
-            out.append(f"{icon} {_usage_window_label(r['window'])}: *{'?' if pct is None else pct}%*"
-                       f"　{_format_reset(r['reset'])}")
-        out.append("")
-    return "\n".join(out).strip()
-
-
-def _low_quota_warning(model: Optional[str], project_id: str) -> Optional[str]:
-    group = _usage_group_for_model(model)
-    low = [r for r in _fetch_agy_usage(project_id, max_age=USAGE_WARN_CACHE_SEC)
-           if r["group"] == group and r["pct"] is not None and r["pct"] <= USAGE_WARN_PCT]
-    now = time.time()
-    if not low or now - _usage_warned.get(group, 0.0) < USAGE_WARN_INTERVAL_SEC:
-        return None
-    _usage_warned[group] = now
-    detail = " / ".join(f"{_usage_window_label(r['window'])} {r['pct']}%" for r in low)
-    return (f":warning: {_USAGE_GROUP_LABEL.get(group, group)} の残り枠が少なくなっています（{detail}）。"
-            "`/agy-usage` で詳細、`/agy-model` で別系統のモデルに切り替えられます。")
-
-
 _QUOTA_RESET_RE = re.compile(r"Resets in (\w+)")
-
-
-def _post_safety_repair_notices(client, channel_id: str, thread_key: str, persona_kwargs: dict) -> None:
-    notes = _take_safety_repair_notices()
-    if notes:
-        client.chat_postMessage(
-            channel=channel_id, thread_ts=thread_key,
-            text=(":wrench: 欠けていた安全機構を自動で修復しました。誰かが削除した可能性があります。"
-                  "心当たりが無ければ確認してください:\n- " + "\n- ".join(notes)),
-            **persona_kwargs,
-        )
 
 
 # The last quota error text per conversation. "Resets in" counts down, so the same text twice
@@ -2521,10 +1472,8 @@ def _model_label(model: Optional[str]) -> str:
 def _agy_failure_text(err: str, model: Optional[str] = None,
                       conversation_id: Optional[str] = None) -> str:
     """Slack text for a failed agy invocation. A model-quota 429 is common
-    enough (and fixable from Slack) to deserve its own explanation instead
+    enough to deserve its own explanation instead
     of the generic "check the logs"."""
-    if SAFETY_MISSING_PREFIX in err:
-        return f":no_entry: {err}"
     if "timed out after" in err:
         minutes = AGY_TIMEOUT_SEC // 60
         return (f":x: agy が {minutes} 分で打ち切られました。途中で止まっていた処理（認証待ちなど）が無いか確認してください。"
@@ -2533,8 +1482,7 @@ def _agy_failure_text(err: str, model: Optional[str] = None,
         m = _QUOTA_RESET_RE.search(err)
         reset = f"（回復まであと {m.group(1)}）" if m else ""
         text = (f":x: モデルの利用枠を使い切りました{reset}（使用モデル: {_model_label(model)}）。\n"
-                "別系統の枠のモデルに切り替えれば続けられます（例: `/agy-model set claude-sonnet-4-6`）。"
-                "枠の残りは `/agy usage` で確認できます。")
+                "別系統の枠のモデルに切り替えれば続けられます（`config.yaml` の `model` の変更は、運用担当に依頼してください）。")
         if m and conversation_id:
             seen = _LAST_QUOTA_ERROR.get(conversation_id)
             _LAST_QUOTA_ERROR[conversation_id] = m.group(0)
@@ -2571,14 +1519,12 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         )
     except Exception as exc:
         log.exception("agy invocation failed")
-        _post_safety_repair_notices(client, channel_id, thread_key, persona_kwargs)
         client.chat_postMessage(
             channel=channel_id, thread_ts=thread_key,
             text=_agy_failure_text(str(exc), model, conversation_id),
             **persona_kwargs,
         )
         return
-    _post_safety_repair_notices(client, channel_id, thread_key, persona_kwargs)
 
     log.info("agy result=%r", {k: v for k, v in result.items() if k not in ("_tool_events", "_stderr")})
     if result.get("denied_actions") and not result.get("_tool_errors"):
@@ -2597,7 +1543,7 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         if "利用枠" not in failure_text:
             failure_text = f":x: agy status={result.get('status')}: {result.get('error') or '(no error detail)'}"
         # An error that ended the run does not make a permission denial from the same run
-        # go away: when there is one, carry on so its button / auto-grant is still offered
+        # go away: when there is one, carry on so its button is still offered
         # (otherwise the person sees only the error and can never allow the command).
         if not result.get("_tool_errors") or not result.get("conversation_id"):
             client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
@@ -2637,8 +1583,7 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         # down the moment a *different* one gets granted. Safe across
         # conversations: clear_temp_grants only returns entries no other
         # conversation still needs.
-        for entry in store.clear_temp_grants(conversation_id, project_id,
-                                             keep=_KEPT_SCRIPT_GRANTS.get(conversation_id, ())):
+        for entry in store.clear_temp_grants(conversation_id, project_id):
             log.info("auto-releasing temp grant (clean turn, conversation=%s, project=%s): %r",
                       conversation_id, project_id, entry)
             permissions.remove_entry(project_id, entry)
@@ -2665,10 +1610,8 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
 
     permission_candidates = _dedupe([e for e in tool_errors if _is_permission_error(e)])
     blocked_errors = _dedupe([e for e in tool_errors if _is_deny_rule_error(e)])
-    script_changed_errors = _dedupe([e for e in tool_errors if _is_script_changed_error(e)])
     other_errors = _dedupe([e for e in tool_errors
-                             if not _is_permission_error(e) and not _is_deny_rule_error(e)
-                             and not _is_script_changed_error(e)])
+                             if not _is_permission_error(e) and not _is_deny_rule_error(e)])
 
     # Split off denials that only *look* like an ordinary permission gap -
     # a button offering to "grant and retry" would be actively misleading
@@ -2683,12 +1626,7 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         else:
             permission_errors.append(e)
 
-    # A script that changed since its last run is reviewed like a first run (and then granted
-    # or offered a button like a denied one): the hook keeps the new content as pending
-    # until a person (or the review) approves it here (_approve_changed_scripts). It is never "stuck" - it may well be allowed already.
-    permission_errors.extend(script_changed_errors)
-
-    # Already refused by the person in this conversation: refuse again, no review, no button.
+    # Already refused by the person in this conversation: refuse again, no button.
     refused = _USER_DENIED.get(conversation_id) or set()
     refused_errors = [e for e in permission_errors if (_grantable_entry(e) or {}).get("entry") in refused]
     refused_offer: list[dict] = []
@@ -2710,11 +1648,8 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
             lines = "\n".join(f"- {_describe_tool_error(e)}" for e in repeated)
             parts.append(
                 ":no_entry_sign: 先ほどあなたが拒否したため、自動で拒否しました（確認のボタンは、さきほど出しています）:\n"
-                f"{lines}\n許可したいときは、`/agy-permissions add <エントリ>` で明示的に許可してください。"
+                f"{lines}\n恒久的に必要な操作は、運用担当にプロジェクトの許可リストへの追加を依頼してください。"
             )
-        store.log_permission(channel_id, conversation_id, "refused_auto",
-                              [(_grantable_entry(e) or {}).get("entry") or "?" for e in refused_errors])
-
     # other_errors (no buttons) is deliberately placed *before*
     # permission_errors (which gets buttons) in the text, not after -
     # confirmed by testing: the buttons always render at the very end of
@@ -2739,8 +1674,6 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
             "（許可はできません）:\n"
             f"{lines}"
         )
-        store.log_permission(channel_id, conversation_id, "blocked",
-                              [_describe_tool_error(e) for e in blocked_errors])
     if stuck_errors:
         log.warning("agy denials that aren't really a permission gap: %r", stuck_errors)
         lines = "\n".join(f"- {_describe_tool_error(e)}\n  → {reason}" for e, reason in stuck_errors)
@@ -2750,82 +1683,24 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
             f"{lines}\n"
             "内容を確認し、別の指示を出してください。"
         )
-        store.log_permission(channel_id, conversation_id, "stuck",
-                              [_describe_tool_error(e) for e, _ in stuck_errors])
-    # Only denials that would have needed a person count toward the button limit: ones that
-    # script review grants automatically don't (they have AUTO_GRANT_LIMIT). Review is skipped
-    # once either limit is reached - it is an LLM call an agent could otherwise keep provoking.
-    review_notes: list[str] = []
-    auto_errors: list[dict] = []
-    summary_entries: list[str] = []
-    reviewed_errors: list[dict] = []
-    if (permission_errors and not _denial_throttle_reached(conversation_id)
-            and not _auto_grants_exhausted(conversation_id)):
-        review_notes, auto_errors, summary_entries = _review_scripts(
-            permission_errors, project_id, remember_text if remember_text is not None else text,
-            permissions, reviewed_errors)
-    if auto_errors:
-        _count_auto_grant(conversation_id)
-    needs_person = [e for e in permission_errors if e not in auto_errors]
-    buttons_throttled = bool(needs_person) and _denial_buttons_throttled(conversation_id)
-    if buttons_throttled:
-        # No button will be offered, so the review's "decide below" notes would mislead.
-        review_notes, reviewed_errors = [], []
-    auto_entries: list[str] = []
-    if auto_errors:
-        _approve_changed_scripts(project_id, [(_grantable_entry(e) or {}).get("entry") for e in auto_errors])
-        for e in auto_errors:
-            g = _grantable_entry(e)
-            if g and g["entry"] not in auto_entries:
-                auto_entries.append(g["entry"])
-                if permissions.add_entry(project_id, g["entry"]):
-                    store.add_temp_grant(conversation_id, g["entry"])
-                _keep_for_conversation(project_id, conversation_id, g["entry"])
-        store.log_permission(channel_id, conversation_id, "granted_auto", auto_entries)
-        auto_cleanup = _cleanup_for(project_id, auto_entries)
-        if auto_cleanup:
-            _grant_cleanup(store, permissions, project_id, conversation_id, auto_cleanup)
-        permission_errors = [e for e in permission_errors if e not in auto_errors]
-        review_notes.insert(0, ":zap: 実害の出る操作が見つからなかったため、この会話の間だけ自動で許可しました:\n"
-                               + "\n".join(f"  • `{a}`" for a in auto_entries) + f"\n{SCRIPT_GRANT_NOTE}"
-                               + ("\n（実行後に、`scratch/` のスクリプトを削除することも許可しています）" if auto_cleanup else ""))
+    buttons_throttled = bool(permission_errors) and _denial_buttons_throttled(conversation_id)
     if permission_errors:
         log.warning("agy permission errors: %r (buttons throttled=%s)", permission_errors, buttons_throttled)
-        # A reviewed script's own note says what to decide; the generic warning would only repeat it.
-        lines = "\n".join(f"- {_permission_line(e)}" for e in permission_errors if e not in reviewed_errors)
+        lines = "\n".join(f"- {_describe_tool_error(e)}" for e in permission_errors)
         if buttons_throttled:
             parts.append(
                 ":no_entry: 短時間に権限拒否が続いたため、許可ボタンを一時停止しました"
                 "（エージェントが権限確認を繰り返している可能性があります）。拒否された操作:\n"
                 f"{lines}\n"
-                "本当に必要な操作だけ `/agy-permissions add` で明示的に許可してください。"
+                "恒久的に必要な操作は、運用担当にプロジェクトの許可リストへの追加を依頼してください。"
             )
-        elif lines:
+        else:
             parts.append(
                 ":warning: 一部のツール実行が権限不足で拒否されました:\n"
                 f"{lines}\n"
-                "下のボタンでこの会話だけ許可して再実行するか、今後もずっと許可したい場合は "
-                "`/agy-permissions add <エントリ>` で恒久的に登録してください。"
+                "下のボタンでこの会話だけ許可して再実行できます（今後もずっと許可したい場合は、"
+                "運用担当にプロジェクトの許可リストへの追加を依頼してください）。"
             )
-    if review_notes:
-        parts.append("\n".join(review_notes))
-    if auto_entries and not permission_errors and not other_errors and not blocked_errors and not stuck_errors:
-        # Everything that was denied has been granted automatically: say so and run it again.
-        client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
-                                text="\n".join(review_notes), **persona_kwargs)
-        describe = ", ".join(auto_entries)
-        retry_prompt = (
-            f"(先ほど拒否された次の操作が許可されました。実行してください: `{describe}`)\n"
-            + (_cleanup_note(auto_cleanup) if auto_cleanup else "") + "\n"
-            f"{remember_text if remember_text is not None else text}"
-        )
-        _run_and_reply(
-            client, store, permissions, channel_id, thread_key, project_id, conversation_id,
-            retry_prompt, persona_kwargs, status_text="自動で許可して再実行しています...",
-            remember_text=remember_text if remember_text is not None else text,
-            model=model, effort=effort,
-        )
-        return
     if not tool_errors and result.get("denied_actions") and not result.get("response"):
         # Confirmed by testing (see GREY_QUESTION_AUTO_RETRIES and the log
         # analysis behind its value): this situation usually clears up on
@@ -2888,27 +1763,18 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
             parts.append(
                 f":grey_question: 今回の処理中に非同期実行されていた操作({denied_desc})が"
                 "権限不足で拒否されたようですが、結果が確定する前にこのターンが終了したため詳細は表示できません。"
-                "もう一度はっきり「実行して」と頼むか、`/agy-permissions` で先に許可しておいてください。"
+                "もう一度はっきり「実行して」と頼んでください。"
             )
         else:
             parts.append(
                 f":grey_question: この会話には過去に拒否された操作({denied_desc})が残っていますが、"
                 "今回のターンでは新たなツール実行は発生しませんでした。"
-                "もう一度はっきり「実行して」と頼むか、`/agy-permissions` で先に許可しておいてください。"
+                "もう一度はっきり「実行して」と頼んでください。"
             )
 
     outgoing_text = "\n\n".join(parts) if parts else "(empty response)"
     # Credential values the agent may have come across never go to Slack (tools/cred_profiles.py).
     outgoing_text = cred_profiles.mask(outgoing_text, cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent)))
-
-    if permission_errors:
-        asked = []
-        for e in permission_errors:
-            g = _grantable_entry(e)
-            if g and g["entry"] not in asked:
-                asked.append(g["entry"])
-        store.log_permission(channel_id, conversation_id,
-                              "throttled" if buttons_throttled else "requested", asked)
 
     secrets = cred_profiles.all_secrets(str(CONFIG_PATH.resolve().parent))
     md_groups = None
@@ -2928,11 +1794,11 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         refused = {(_grantable_entry(e) or {}).get("entry") for e in refused_offer}
         if md_groups:
             blocks = _build_reply_blocks(
-                outgoing_text, button_errors, retry_id, summary_entries, refused_entries=refused,
+                outgoing_text, button_errors, retry_id, refused_entries=refused,
                 base_blocks=_markdown_last_blocks(md_groups[-1], md_extra))
         else:
             blocks = _build_reply_blocks(
-                outgoing_text, button_errors, retry_id, summary_entries, refused_entries=refused)
+                outgoing_text, button_errors, retry_id, refused_entries=refused)
 
     posts = _reply_posts(outgoing_text, blocks, md_groups, md_extra)
 
@@ -2983,14 +1849,6 @@ def _run_and_reply(client, store: "ThreadStore", permissions: "ProjectPermission
         except Exception:
             log.exception("failed to upload mermaid diagram %s", path)
 
-    try:
-        warning = _low_quota_warning(model, project_id)
-        if warning:
-            client.chat_postMessage(channel=channel_id, thread_ts=thread_key,
-                                     text=warning, **persona_kwargs)
-    except Exception:
-        log.exception("low-quota check failed")
-
 
 def build_app() -> App:
     channel_map = load_channel_map()
@@ -3015,27 +1873,6 @@ def build_app() -> App:
     self_user_id = app.client.auth_test()["user_id"]
     mention_re = re.compile(rf"<@{re.escape(self_user_id)}>\s*")
     log.info("bridge bot user id=%s (mention required to start a new conversation)", self_user_id)
-
-    for channel_id, channel_cfg in channel_map.items():   # tell the operator at startup, not on the first message
-        for problem in _ensure_safety_mechanisms(channel_cfg["project"]):
-            log.error("safety mechanism missing for channel=%s: %s (agy will not run for this channel)",
-                      channel_id, problem.message)
-    _take_safety_repair_notices()   # already logged above; don't repeat them in the first reply
-
-    def _check_all_config_drift() -> None:
-        for channel_id, channel_cfg in channel_map.items():
-            try:
-                _check_config_drift(store, app.client, channel_id, channel_cfg)
-            except Exception:
-                log.exception("config-drift check failed for channel=%s", channel_id)
-
-    def _config_drift_loop() -> None:
-        _check_all_config_drift()  # once at startup, not just after the first interval
-        while True:
-            time.sleep(AGY_CONFIG_DRIFT_CHECK_INTERVAL_SEC)
-            _check_all_config_drift()
-
-    threading.Thread(target=_config_drift_loop, daemon=True).start()
 
     @app.event("message")
     def handle_message(event, client, logger):  # noqa: ANN001 - Bolt signature
@@ -3124,7 +1961,7 @@ def build_app() -> App:
                 **_persona_kwargs(channel_cfg),
             )
 
-        model, effort = _effective_model_effort(store, channel_id, channel_cfg)
+        model, effort = channel_cfg.get("model"), channel_cfg.get("effort")
         with locks.get((channel_id, thread_key)):
             _run_and_reply(
                 client, store, permissions, channel_id, thread_key, project_id,
@@ -3165,11 +2002,8 @@ def build_app() -> App:
         persona = _persona_kwargs(channel_cfg)
         label = "恒久的に許可" if permanent else "今回だけ許可"
         conversation_id = ctx["conversation_id"]
-        store.log_permission(ctx["channel_id"], conversation_id,
-                              "granted_permanent" if permanent else "granted_once", entries, clicker)
         _reset_denial_throttle(conversation_id)
         _forget_user_denial(conversation_id, entries)
-        _approve_changed_scripts(ctx["project_id"], entries)
 
         for entry in entries:
             newly_added = permissions.add_entry(ctx["project_id"], entry)
@@ -3182,18 +2016,11 @@ def build_app() -> App:
                 # different entry later in the same conversation doesn't
                 # undo it.
                 store.add_temp_grant(conversation_id, entry)
-                _keep_for_conversation(ctx["project_id"], conversation_id, entry)
-
-        cleanup = None if permanent else _cleanup_for(ctx["project_id"], entries)
-        if cleanup:
-            _grant_cleanup(store, permissions, ctx["project_id"], conversation_id, cleanup)
 
         if message_ts:
             client.chat_update(
                 channel=origin_channel_id, ts=message_ts,
-                text=(f":gear: 「{payload['label']}」を許可して再実行しています... (`{describe}`)"
-                      if payload.get("label") else f":gear: {label}して再実行しています... (`{describe}`)")
-                     + ("\n（実行後に、`scratch/` のスクリプトを削除することも許可しています）" if cleanup else ""),
+                text=f":gear: {label}して再実行しています... (`{describe}`)",
                 blocks=[],
             )
 
@@ -3206,11 +2033,11 @@ def build_app() -> App:
         # allowed, so the retry actually exercises the grant.
         retry_prompt = (
             f"(先ほど拒否された次の操作が許可されました。実行してください: `{describe}`)\n"
-            + (_cleanup_note(cleanup) if cleanup else "") + "\n"
+            + "\n"
             f"{ctx['prompt_text']}"
         )
 
-        model, effort = _effective_model_effort(store, ctx["channel_id"], channel_cfg)
+        model, effort = channel_cfg.get("model"), channel_cfg.get("effort")
         try:
             _run_and_reply(
                 client, store, permissions, ctx["channel_id"], ctx["thread_ts"],
@@ -3248,8 +2075,6 @@ def build_app() -> App:
 
         clicker = (body.get("user") or {}).get("username") or (body.get("user") or {}).get("id") or "?"
         log.info("denied grant for %r by user=%s", describe, clicker)
-        store.log_permission(ctx["channel_id"], ctx.get("conversation_id"), "denied",
-                              payload.get("entries") or [describe], clicker)
         _remember_user_denial(ctx.get("conversation_id"), payload.get("entries") or [])
 
         # Deliberately no agy turn here: the permission_errors text this
@@ -3268,42 +2093,6 @@ def build_app() -> App:
             )
         store.delete_retry(retry_id)
 
-    _summaries_shown: set = set()
-
-    @app.action("script_summary")
-    def handle_script_summary(ack, body, client):  # noqa: ANN001 - Bolt signature
-        """Stage 3 of the script review, on request: a summary and the script text, in the thread."""
-        ack()
-        try:
-            payload = json.loads(body["actions"][0]["value"])
-        except (KeyError, json.JSONDecodeError):
-            log.error("bad button value: %r", body["actions"][0].get("value"))
-            return
-        retry_id, entry = payload.get("retry_id"), payload.get("entry") or ""
-        ctx = store.get_retry(retry_id) if retry_id else None
-        if not ctx:
-            client.chat_postMessage(channel=body["channel"]["id"], thread_ts=(body.get("message") or {}).get("ts"),
-                                    text=":warning: このボタンは期限切れです。もう一度メッセージを送ってください。")
-            return
-        key = (retry_id, entry)
-        if key in _summaries_shown:
-            return
-        _summaries_shown.add(key)
-        persona = _persona_kwargs(channel_map.get(ctx["channel_id"], {}))
-        root = _project_root(ctx["project_id"])
-        path = _resolve_permanent_script_path(entry, root) if root is not None else None
-        posted = client.chat_postMessage(channel=ctx["channel_id"], thread_ts=ctx["thread_ts"],
-                                         text=":hourglass_flowing_sand: 要約を作っています...", **persona)
-        try:
-            if not path or not os.path.isfile(path):
-                raise script_review.ReviewError("スクリプトが見つかりません")
-            text = _summary_text(path, str(root), payload.get("describe") or entry)
-        except script_review.ReviewError as exc:
-            _summaries_shown.discard(key)
-            log.warning("script summary failed for %s: %s", entry, exc)
-            text = f":grey_question: 要約を作れませんでした（{exc}）。中身を自分で確認してください。"
-        client.chat_update(channel=ctx["channel_id"], ts=posted["ts"], text=text)
-
     @app.action("grant_once")
     def handle_grant_once(ack, body, client):  # noqa: ANN001 - Bolt signature
         ack()
@@ -3318,469 +2107,6 @@ def build_app() -> App:
     def handle_deny_grant(ack, body, client):  # noqa: ANN001 - Bolt signature
         ack()
         _deny_and_retry(body, client)
-
-    @app.action("config_seal")
-    def handle_config_seal(ack, body, client):  # noqa: ANN001 - Bolt signature
-        """Confirms the file's *current* on-disk content as the trusted
-        baseline - the same action whether this is the first-ever seal or
-        accepting a deliberate edit after a drift notice."""
-        ack()
-        action = body["actions"][0]
-        try:
-            payload = json.loads(action["value"])
-        except (KeyError, json.JSONDecodeError):
-            log.error("bad config_seal button value: %r", action.get("value"))
-            return
-        abs_path, rel_path = payload["path"], payload["rel_path"]
-        clicker = (body.get("user") or {}).get("username") or (body.get("user") or {}).get("id") or "?"
-        message, channel_id, ts = body.get("message") or {}, body["channel"]["id"], (body.get("message") or {}).get("ts")
-        try:
-            content = Path(abs_path).read_bytes()
-        except OSError as exc:
-            client.chat_update(channel=channel_id, ts=ts, text=f":x: 読み取りに失敗しました: {exc}", blocks=[])
-            return
-        content_hash = hashlib.sha256(content).hexdigest()
-        backup_path = _config_backup_path(abs_path)
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        backup_path.write_bytes(content)
-        store.seal_config(abs_path, content_hash, str(backup_path), clicker)
-        log.info("config sealed: %s by %s", abs_path, clicker)
-        client.chat_update(
-            channel=channel_id, ts=ts,
-            text=f":white_check_mark: `{rel_path}` の現在の内容を正として確定しました（{clicker}）。",
-            blocks=[],
-        )
-
-    @app.action("config_restore")
-    def handle_config_restore(ack, body, client):  # noqa: ANN001 - Bolt signature
-        """Overwrites the live file with the last sealed backup - for when
-        the drift was unwanted rather than a deliberate edit to accept."""
-        ack()
-        action = body["actions"][0]
-        try:
-            payload = json.loads(action["value"])
-        except (KeyError, json.JSONDecodeError):
-            log.error("bad config_restore button value: %r", action.get("value"))
-            return
-        abs_path, rel_path = payload["path"], payload["rel_path"]
-        clicker = (body.get("user") or {}).get("username") or (body.get("user") or {}).get("id") or "?"
-        channel_id, ts = body["channel"]["id"], (body.get("message") or {}).get("ts")
-        baseline = store.get_config_baseline(abs_path)
-        if not baseline:
-            client.chat_update(channel=channel_id, ts=ts,
-                                text=":warning: 確定済みの内容がありません（先に「正として確定」してください）。",
-                                blocks=[])
-            return
-        try:
-            backup_content = Path(baseline["backup_path"]).read_bytes()
-            Path(abs_path).write_bytes(backup_content)
-        except OSError as exc:
-            client.chat_update(channel=channel_id, ts=ts, text=f":x: 復元に失敗しました: {exc}", blocks=[])
-            return
-        store.mark_config_notified(abs_path, baseline["content_hash"])
-        log.info("config restored from backup: %s by %s", abs_path, clicker)
-        client.chat_update(
-            channel=channel_id, ts=ts,
-            text=f":leftwards_arrow_with_hook: `{rel_path}` を確定済みの内容（{baseline['sealed_at']} / "
-                 f"{baseline['sealed_by'] or '?'}）に復元しました（{clicker}）。",
-            blocks=[],
-        )
-
-    @app.command("/agy-permissions")
-    def handle_permissions_command(ack, respond, command):  # noqa: ANN001 - Bolt signature
-        ack()
-        channel_cfg = channel_map.get(command.get("channel_id"))
-        if not channel_cfg:
-            respond(text="このチャンネルは agy-slack-bridge の対象外です。", response_type="ephemeral")
-            return
-        project_id = channel_cfg["project"]
-
-        text = (command.get("text") or "").strip()
-        parts = text.split(maxsplit=1)
-        sub = parts[0].lower() if parts else "list"
-        arg = parts[1].strip() if len(parts) > 1 else ""
-
-        if sub in ("", "list"):
-            entries = permissions.list_entries(project_id)
-            if not entries:
-                respond(text="このプロジェクトの恒久許可リストは現在空です。", response_type="ephemeral")
-                return
-            # Plain text, no per-entry buttons - simpler and doesn't depend
-            # on Slack's per-block length/count limits (a button+confirm
-            # per entry hit both of those already; see git history).
-            # Delete via `/agy-permissions remove <entry>` instead.
-            listing = "\n".join(f"{i}. `{e}`" for i, e in enumerate(entries, 1))
-            respond(
-                text=f"このプロジェクトの恒久許可リスト ({len(entries)}件):\n{listing}\n\n"
-                     "削除するには `/agy-permissions remove <エントリ>` を使ってください。",
-                response_type="ephemeral",
-            )
-        elif sub == "stats":
-            days = int(arg) if arg.isdigit() else 30
-            rows = store.permission_stats(days, channel_id=command.get("channel_id"))
-            if not rows:
-                respond(text=f"直近{days}日の許可リクエストはありません。", response_type="ephemeral")
-                return
-            listing = "\n".join(
-                f"{i}. 要求{req} / 今回{once} / 恒久{perm} / 拒否{den}  `{entry}`"
-                for i, (entry, req, once, perm, den) in enumerate(rows, 1)
-            )
-            respond(
-                text=f"直近{days}日に許可を求められた回数の多い順:\n{listing}\n\n"
-                     "頻繁に「今回だけ許可」しているものは、`/agy-permissions add <エントリ>` で恒久許可を検討できます。"
-                     "（`/agy-permissions stats [日数]`）",
-                response_type="ephemeral",
-            )
-        elif sub in ("add", "remove"):
-            # Slack's rendering of pasted text leaves backticks around code; a
-            # permission entry never contains one, so drop them all.
-            arg = arg.replace("`", "").strip()
-            if not arg:
-                respond(text=f"使い方: `/agy-permissions {sub} <コマンド または kind(引数)>`"
-                             + ("（`remove 1 3 5` のように `list` の番号を複数指定も可）" if sub == "remove" else ""),
-                        response_type="ephemeral")
-                return
-
-            if sub == "remove":
-                # Accept one or more list numbers (as shown by `list`),
-                # space/comma-separated, so removing several entries
-                # doesn't mean retyping long command strings by hand on
-                # mobile. Resolved against a single fresh snapshot, then
-                # removed by exact entry string - safe regardless of
-                # order, even if the list changes mid-way.
-                tokens = [t for t in re.split(r"[,\s]+", arg.strip()) if t]
-                if tokens and all(t.isdigit() for t in tokens):
-                    snapshot = permissions.list_entries(project_id)
-                    removed, invalid = [], []
-                    for i in sorted({int(t) for t in tokens}):
-                        if 1 <= i <= len(snapshot):
-                            entry = snapshot[i - 1]
-                            if permissions.remove_entry(project_id, entry):
-                                removed.append(entry)
-                                _mark_permanent_command(project_id, entry, present=False)
-                        else:
-                            invalid.append(i)
-                    text = (":wastebasket: 削除しました:\n" + "\n".join(f"- `{e}`" for e in removed)
-                            if removed else "該当エントリはありませんでした。")
-                    if invalid:
-                        text += f"\n無効な番号: {', '.join(map(str, invalid))}（`list` を確認してください）"
-                    respond(text=text, response_type="ephemeral")
-                    return
-
-            # A bare shell command (no "kind(...)" wrapper typed) gets
-            # wrapped as command(<that>), same as the old command-only
-            # /agy-permissions; typing a full entry like read_url(example.com)
-            # is used as-is.
-            entry = arg if _FULL_ENTRY_RE.match(arg) else f"command({arg})"
-            if sub == "add":
-                ok = permissions.add_entry(project_id, entry)
-                store.promote_temp_grant(project_id, entry)
-                _mark_permanent_command(project_id, entry, present=True)
-                respond(
-                    text=(f":white_check_mark: `{entry}` を追加しました。" if ok
-                          else f"`{entry}` はすでに登録されています。"),
-                    response_type="ephemeral",
-                )
-            else:
-                ok = permissions.remove_entry(project_id, entry)
-                _mark_permanent_command(project_id, entry, present=False)
-                respond(
-                    text=(f":wastebasket: `{entry}` を削除しました。" if ok
-                          else f"`{entry}` は登録されていません。"),
-                    response_type="ephemeral",
-                )
-        else:
-            respond(
-                text="使い方: `/agy-permissions [list|stats [日数]|add <コマンド>|remove <コマンド>]`",
-                response_type="ephemeral",
-            )
-
-    @app.command("/agy-model")
-    def handle_model_command(ack, respond, command):  # noqa: ANN001 - Bolt signature
-        ack()
-        channel_id = command.get("channel_id")
-        channel_cfg = channel_map.get(channel_id)
-        if not channel_cfg:
-            respond(text="このチャンネルは agy-slack-bridge の対象外です。", response_type="ephemeral")
-            return
-
-        tokens = _strip_quotes(command.get("text") or "").split()
-        sub = tokens[0].lower() if tokens else "list"
-        rest = tokens[1:]
-
-        if sub in ("", "list"):
-            override = store.get_channel_settings(channel_id)
-            if override:
-                current = override.get("model") or "(agyのデフォルト)"
-                if override.get("effort"):
-                    current += f" (effort={override['effort']})"
-                note = "このチャンネル専用に切り替え中。config.yaml の既定に戻すには `/agy-model clear`"
-            else:
-                current = channel_cfg.get("model") or "(agyのデフォルト)"
-                if channel_cfg.get("effort"):
-                    current += f" (effort={channel_cfg['effort']})"
-                note = "config.yaml の既定のまま"
-            models = _fetch_agy_models()
-            listing = "\n".join(f"- `{mid}`  {label}" for mid, label in models) if models else "(一覧の取得に失敗しました)"
-            respond(
-                text=f"現在のモデル: `{current}`\n({note})\n\n選べるモデル:\n{listing}\n\n"
-                     "切り替え: `/agy-model set <モデルID> [low|medium|high|max]`\n"
-                     "config.yaml の既定に戻す: `/agy-model clear`",
-                response_type="ephemeral",
-            )
-        elif sub == "set":
-            if not rest:
-                respond(text="使い方: `/agy-model set <モデルID> [low|medium|high|max]`", response_type="ephemeral")
-                return
-            model_id = rest[0]
-            effort = rest[1].lower() if len(rest) > 1 else None
-            models = _fetch_agy_models()
-            valid_ids = {mid for mid, _ in models}
-            if models and model_id not in valid_ids:
-                respond(
-                    text=f":x: `{model_id}` は `agy models` に無いモデルIDです。`/agy-model list` で確認してください。",
-                    response_type="ephemeral",
-                )
-                return
-            if effort and effort not in ("low", "medium", "high", "max"):
-                respond(text=":x: effort は low/medium/high/max のいずれかで指定してください。",
-                         response_type="ephemeral")
-                return
-            store.set_channel_settings(channel_id, model_id, effort)
-            respond(
-                text=f":white_check_mark: このチャンネルのモデルを `{model_id}`"
-                     + (f" (effort={effort})" if effort else "")
-                     + " に切り替えました。次のメッセージから反映されます。",
-                response_type="ephemeral",
-            )
-        elif sub == "clear":
-            had = store.clear_channel_settings(channel_id)
-            respond(
-                text=(":leftwards_arrow_with_hook: config.yaml の既定モデルに戻しました。" if had
-                      else "このチャンネルにモデルの切り替えはありませんでした（すでに既定のままです）。"),
-                response_type="ephemeral",
-            )
-        else:
-            respond(
-                text="使い方: `/agy-model [list|set <モデルID> [effort]|clear]`",
-                response_type="ephemeral",
-            )
-
-    @app.command("/agy")
-    def handle_agy_command(ack, respond, command, client):  # noqa: ANN001 - Bolt signature
-        """Transparent passthrough to agy's own slash commands:
-        `/agy usage`, `/agy plan <task>`, `/agy boost <task>` ...
-
-        agy's built-ins (usage/credits/skills/...) are answered ephemerally
-        right here; anything else (skill commands like /plan) is sent to the
-        agent as a normal turn in a fresh thread, exactly as if the same
-        text had been typed after an @mention - so replies, permission
-        buttons and the per-channel model all behave the same."""
-        ack()
-        channel_id = command.get("channel_id")
-        channel_cfg = channel_map.get(channel_id)
-        if not channel_cfg:
-            respond(text="このチャンネルは agy-slack-bridge の対象外です。", response_type="ephemeral")
-            return
-
-        project_id = channel_cfg["project"]
-        raw = (command.get("text") or "").strip().lstrip("/").strip()
-        model, effort = _effective_model_effort(store, channel_id, channel_cfg)
-
-        def _ephemeral_agy(cmd_text: str) -> str:
-            try:
-                res = run_agy(cmd_text, project_id, None, model=model, effort=effort)
-            except SafetyMechanismMissing as e:
-                log.error("%s", e)
-                return f":no_entry: {e}"
-            except Exception:
-                log.exception("agy slash command failed: %r", cmd_text)
-                return ":x: agy の実行に失敗しました。bridge のログを確認してください。"
-            if res.get("status") != "SUCCESS":
-                return f":x: {res.get('error') or res.get('status')}"
-            out = (res.get("response") or "").strip() or "(出力なし)"
-            if len(out) > 3500:
-                out = out[:3500] + "\n... (省略)"
-            return f"```\n{out}\n```"
-
-        if not raw:
-            respond(
-                text="*agy のスラッシュコマンド*\n"
-                     f"{_ephemeral_agy('/help')}\n"
-                     f"スキル:\n{_ephemeral_agy('/skills')}\n"
-                     "使い方: `/agy <コマンド> [引数]`（例: `/agy usage`, `/agy plan 〇〇を整理して`）\n"
-                     "上の組み込みコマンドはここに表示、それ以外は通常の会話として新しいスレッドで実行します。"
-                     "モデル切り替えは `/agy-model`。",
-                response_type="ephemeral",
-            )
-            return
-
-        name, _, args = raw.partition(" ")
-        if name.lower() in _fetch_agy_builtin_commands(project_id):
-            if name.lower() in ("model", "effort") and args.strip():
-                respond(text="モデル/effort の切り替えは `/agy-model set <モデルID> [effort]` を使ってください。",
-                         response_type="ephemeral")
-                return
-            respond(text=f"`/{raw}`\n{_ephemeral_agy('/' + raw)}", response_type="ephemeral")
-            return
-
-        shown = raw if len(raw) <= 200 else raw[:200] + "..."
-        root = client.chat_postMessage(
-            channel=channel_id,
-            text=f"<@{command.get('user_id')}> が `/{shown}` を実行します",
-            **_persona_kwargs(channel_cfg),
-        )
-        thread_key = root["ts"]
-        log.info("slash passthrough text=%r channel=%s thread_key=%s", "/" + raw, channel_id, thread_key)
-        with locks.get((channel_id, thread_key)):
-            _run_and_reply(
-                client, store, permissions, channel_id, thread_key, project_id,
-                None, "/" + raw, _persona_kwargs(channel_cfg),
-                model=model, effort=effort,
-            )
-
-    @app.command("/agy-stats")
-    def handle_stats_command(ack, respond, command):  # noqa: ANN001 - Bolt signature
-        """`/agy-stats` shows which features record usage for this channel and
-        what they've recorded. `on|off <feature>` switches one on or off for
-        this channel; add `all` to change it for every channel.
-        `buttons [days]` shows the permission button stats for this channel."""
-        ack()
-        channel_id = command.get("channel_id")
-        args = (command.get("text") or "").strip().split()
-        sub = args[0].lower() if args else "status"
-        rest = [a.lower() for a in args[1:]]
-        scope_all = "all" in rest
-        rest = [a for a in rest if a != "all"]
-
-        if sub in ("on", "off"):
-            # With a single feature there's nothing to choose, so the name is optional.
-            feature = rest[0] if rest else (TELEMETRY_FEATURES[0] if len(TELEMETRY_FEATURES) == 1 else None)
-            if feature not in TELEMETRY_FEATURES:
-                respond(text=f"使い方: `/agy-stats {sub} <{'|'.join(TELEMETRY_FEATURES)}> [all]`",
-                        response_type="ephemeral")
-                return
-            enabled = sub == "on"
-            if scope_all:
-                set_telemetry_flag(feature, enabled)
-                for cid in channel_map:
-                    set_telemetry_flag(feature, enabled, channel_id=cid)
-                where = f"全チャンネル（{len(channel_map)}件、全体の既定値も含む）"
-            else:
-                if channel_id not in channel_map:
-                    respond(text="このチャンネルは対象外です。全体の設定は `all` を付けてください。",
-                            response_type="ephemeral")
-                    return
-                set_telemetry_flag(feature, enabled, channel_id=channel_id)
-                where = "このチャンネル"
-            respond(text=f"`{feature}` を{'有効' if enabled else '無効'}にしました（{where}, config.yaml に保存）。",
-                    response_type="ephemeral")
-            return
-
-        days = next((int(a) for a in rest if a.isdigit()), 30)
-
-        if sub == "buttons":
-            rows = store.permission_stats(days, channel_id=channel_id)
-            if not rows:
-                respond(text=f"直近{days}日の一時許可ボタンの記録はありません（このチャンネル）。",
-                        response_type="ephemeral")
-                return
-            listing = "\n".join(
-                f"{i}. 要求{req} / 今回{once} / 恒久{perm} / 拒否{den}  `{entry}`"
-                for i, (entry, req, once, perm, den) in enumerate(rows, 1)
-            )
-            note = ("" if telemetry_enabled(channel_id, TELEMETRY_FEATURES[0])
-                    else "\n※ このチャンネルは現在記録が無効です。以下は無効化前に残った過去の記録です。")
-            respond(text=f"直近{days}日の一時許可ボタンの記録（このチャンネル、要求の多い順）:\n{listing}{note}",
-                    response_type="ephemeral")
-            return
-
-        feature = TELEMETRY_FEATURES[0]
-        enabled = telemetry_enabled(channel_id, feature)
-        if channel_id in CHANNEL_TELEMETRY and feature in CHANNEL_TELEMETRY[channel_id]:
-            source = "このチャンネルの設定"
-        else:
-            source = "全体の設定を継承"
-        lines = [f"*このチャンネルの許可統計: {'有効' if enabled else '無効'}*（{source}）",
-                 "切替: `/agy-stats on|off [all]`　集計: `/agy-stats buttons [日数]`"]
-        respond(text="\n".join(lines), response_type="ephemeral")
-
-    @app.command("/agy-link")
-    def handle_link_command(ack, respond, command):  # noqa: ANN001 - Bolt signature
-        ack()
-        channel_id = command.get("channel_id")
-        if channel_id not in channel_map:
-            respond(text="このチャンネルは agy-slack-bridge の対象外です。", response_type="ephemeral")
-            return
-        # Slack doesn't allow slash commands inside a thread, so "current"
-        # = this channel's most recently active conversation; an explicit
-        # conversation id (as shown by `resume <id>`) picks any other one.
-        conversation_id = (command.get("text") or "").strip() or store.latest_conversation(channel_id)
-        if not conversation_id:
-            respond(text="このチャンネルにはまだ会話がありません。", response_type="ephemeral")
-            return
-        url = _web_ui_link(conversation_id)
-        if not url:
-            respond(text=_NO_INSTANCE_TEXT, response_type="ephemeral")
-            return
-        respond(text=f"<{url}|Web UI で開く>\n会話ID: `{conversation_id}`", response_type="ephemeral")
-
-    @app.message_shortcut("agy_open_web_ui")
-    def handle_open_web_ui_shortcut(ack, shortcut, client):  # noqa: ANN001 - Bolt signature
-        """Message shortcut ("..." menu on a message in a thread): unlike
-        /agy-link this knows exactly which thread it was invoked on."""
-        ack()
-        channel_id = (shortcut.get("channel") or {}).get("id")
-        user_id = (shortcut.get("user") or {}).get("id")
-        message = shortcut.get("message") or {}
-        thread_key = message.get("thread_ts") or message.get("ts")
-        if channel_id not in channel_map or not thread_key:
-            text = "このチャンネルは agy-slack-bridge の対象外です。"
-        else:
-            conversation_id = store.get(channel_id, thread_key)
-            if not conversation_id:
-                text = "このスレッドにはまだ agy の会話がありません（メンションして会話を始めると作られます）。"
-            else:
-                url = _web_ui_link(conversation_id)
-                text = (f"<{url}|Web UI で開く>\n会話ID: `{conversation_id}`" if url
-                        else _NO_INSTANCE_TEXT)
-        client.chat_postEphemeral(channel=channel_id, user=user_id, thread_ts=thread_key, text=text)
-
-    @app.command("/agy-usage")
-    def handle_usage_command(ack, respond, command):  # noqa: ANN001 - Bolt signature
-        ack()
-        channel_id = command.get("channel_id")
-        channel_cfg = channel_map.get(channel_id)
-        if not channel_cfg:
-            respond(text="このチャンネルは agy-slack-bridge の対象外です。", response_type="ephemeral")
-            return
-        model, _ = _effective_model_effort(store, channel_id, channel_cfg)
-        rows = _fetch_agy_usage(channel_cfg["project"])
-        respond(text=f"*モデル利用枠*（このチャンネル: `{model or 'agyのデフォルト'}`）\n"
-                     + _format_usage(rows, _usage_group_for_model(model)),
-                response_type="ephemeral")
-
-    @app.event("app_home_opened")
-    def handle_home_opened(event, client):  # noqa: ANN001 - Bolt signature
-        if event.get("tab") != "home" or not channel_map:
-            return
-        try:
-            rows = _fetch_agy_usage(next(iter(channel_map.values()))["project"])
-            lines = []
-            for cid, cfg in channel_map.items():
-                model, effort = _effective_model_effort(store, cid, cfg)
-                lines.append(f"<#{cid}>  `{model or 'agyのデフォルト'}`" + (f"  (effort={effort})" if effort else ""))
-            client.views_publish(user_id=event["user"], view={"type": "home", "blocks": [
-                {"type": "header", "text": {"type": "plain_text", "text": "agy 利用状況"}},
-                {"type": "section", "text": {"type": "mrkdwn", "text": _format_usage(rows)}},
-                {"type": "divider"},
-                {"type": "section", "text": {"type": "mrkdwn",
-                                              "text": "*チャンネルごとの現在のモデル*\n" + "\n".join(lines)}},
-                {"type": "context", "elements": [{"type": "mrkdwn",
-                    "text": f"取得: {datetime.now(JST):%H:%M} JST（開くたびに更新、最大1分キャッシュ）"}]},
-            ]})
-        except Exception:
-            log.exception("failed to publish app home")
 
     return app
 

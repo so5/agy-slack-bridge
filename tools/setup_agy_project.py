@@ -7,7 +7,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
 
 事前に tools/install.py でインストールしておくこと。このスクリプトは、インストール先
 (<prefix>/tools/setup_agy_project.py)から実行する。インストール先と設定ディレクトリは
-エージェントに読み書きさせない(下記3の deny ルール)ので、安全規則・フックは
+エージェントに読み書きさせない(下記3の deny ルール)ので、安全規則は
 プロジェクトにコピーせず、インストール先のものを直接使う。
 
 冪等です。何度実行しても安全で、現在の設定が既定値として表示されるので、設定の変更・修復も
@@ -17,7 +17,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
     <prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [対象のパス] [オプション]
 
   プロジェクトの一覧のメニューが開く。プロジェクトを選ぶか新規作成すると、そのプロジェクトの
-  メニュー(全部設定 / ルールとフック / Slack チャンネル / Google / 状態)が出る。Slack の
+  メニュー(全部設定 / ルール / Slack チャンネル / Google / 状態)が出る。Slack の
   トークンは一覧のメニューから設定する(全体で共通)。--all を付けると、メニューを出さず、全部の
   段階を順に実行して終わる。
 
@@ -38,11 +38,8 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
      安全規則のリンク(.agents/rules/agent-safety-rules.md)と、.agents/mcp_config.json・.agents/hooks.json
      (MCP サーバーとフックの設定)への書き込みを禁じる deny を足す。
      (許可(allow)は、ここには決して書かない。インストール先・設定ディレクトリを守る
-     machine-wide の deny と、グローバルの hooks.json へのフック登録は、install.py が行う。)
-     併せて、フックの状態ディレクトリ(<設定ディレクトリ>/integrity/…、恒久許可の seal
-     と実行履歴の置き場)を作る。これがあるプロジェクトだけが、フックの対象になる。
-     以前のセットアップが置いたプロジェクトごとの .agents/hooks.json のフックは外す
-     (グローバルのフックと二重に動くため)。
+     machine-wide の deny は、install.py が行う。)
+     以前のセットアップが置いたプロジェクトごとの .agents/hooks.json の script-integrity フックは外す。
   4. 対象の .agents/rules/ に、安全規則と、ツールの使い方の規則(tool-usage-rules.md。安全規則とは別。どちらも
      インストール先のファイルへのシンボリックリンク。
      frontmatter 付き)と、あれば <設定ディレクトリ>/shared/ の local-tools.md(コピー)
@@ -52,7 +49,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
      作ったファイル(.agents/、.gitignore)は、このスクリプトが git init したリポジトリならコミットし、
      既存のリポジトリなら、コミットしていないことを警告してコマンドを示す。
   5. Slack チャンネルとの対応づけ(config.yaml の channels。必須はチャンネル ID だけで、
-     その後に任意の項目(表示名、アイコン、モデル、effort、監視する設定ファイル、統計)を
+     その後に任意の項目(表示名、アイコン、モデル、effort)を
      設定するかを聞く)。
   6. 未設定なら Slack のトークン(env)。
   7. Google Drive・ドキュメント・スプレッドシート・スライド(任意。必須の設定が終わってから。MCP サーバー
@@ -94,7 +91,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE / "hooks"))
 import agy_models  # noqa: E402
 import agy_settings  # noqa: E402
 import bridge_config  # noqa: E402
@@ -103,8 +99,6 @@ import google_mcp_setup  # noqa: E402
 import google_common  # noqa: E402
 import google_policy  # noqa: E402
 import google_skills  # noqa: E402
-import safety_stack  # noqa: E402
-import script_integrity  # noqa: E402
 from agy_settings import ensure_list_entries, load_json, save_json  # noqa: E402
 
 AGY_PROJECTS_DIR = Path("~/.gemini/config/projects").expanduser()
@@ -459,15 +453,28 @@ def finish_git(ask: "Prompter", target_dir: "Path | None", inited: bool) -> None
           f"自分でコミットする場合は、次を実行してください:\n    {cmd}")
 
 
-def register_with_hook(target_dir: Path, config_dir: Path) -> None:
-    """フックが状態(恒久許可の seal、実行履歴)を持つ場所を用意する。この場所がある
-    プロジェクトだけが、フックの対象になる。置き場は設定ディレクトリ(エージェントは読み書きできない)。"""
-    state = Path(script_integrity.state_dir(str(config_dir), str(target_dir)))
-    if state.is_dir():
-        print("  [OK] スクリプト検査フックの記録用ディレクトリは、すでにあります")
-        return
-    state.mkdir(parents=True)
-    print("  [作成] スクリプト検査フックが記録を残すディレクトリを作成しました")
+def setup_problems(prefix: Path, config_dir: Path, folder: "Path | None") -> "list[str]":
+    """このスクリプト(と install.py)が置くはずのもののうち、無いもの。状態の表示に使う
+    (ブリッジは、これらが無くても agy を実行する。境界は bwrap)。"""
+    problems = []
+    if folder is not None:
+        rules = folder / RULES_DIR / SAFETY_RULES
+        try:
+            head = rules.read_text(encoding="utf-8").split("\n---", 1)[0]
+        except OSError:
+            problems.append(f"安全規則がありません: {rules}")
+        else:
+            if not re.search(r"^trigger:\s*always_on\s*$", head, re.MULTILINE):
+                problems.append(f"安全規則の先頭に `trigger: always_on` がありません: {rules}")
+    try:
+        settings = load_json(agy_settings.GLOBAL_SETTINGS_PATH)
+    except (OSError, ValueError):
+        settings = {}
+    deny = set((settings.get("permissions") or {}).get("deny") or [])
+    for path in (prefix, config_dir):
+        if not any(f"write_file({f})" in deny for f in {str(path), os.path.realpath(path)}):
+            problems.append(f"{path} への書き込みを禁じる deny が settings.json にありません（install.py を実行してください）")
+    return problems
 
 
 # --- agy プロジェクト ------------------------------------------------------------
@@ -1249,7 +1256,7 @@ def configure_channel(ask: Prompter, config_path: Path, project_id: str, project
     if isinstance(options, str):
         CHANNEL_GROUPS[options][0](ask, entry, config_path.parent)
     elif options is None and ask.yes_no(
-            "任意の項目（表示名・アイコン・モデル・effort・監視ファイル・統計）も設定しますか?", default=False):
+            "任意の項目（表示名・アイコン・モデル・effort）も設定しますか?", default=False):
         for ask_group, _ in CHANNEL_GROUPS.values():
             ask_group(ask, entry, config_path.parent)
     _write_channel(config_path, text, channel_id, entry)
@@ -1260,7 +1267,7 @@ _models_prefetch: "threading.Thread | None" = None
 
 
 def prefetch_agy_models(config_dir: Path) -> None:
-    """起動時に裏で `agy models` を呼び、共有キャッシュ(bridge の /agy-model と同じ)を温める。"""
+    """起動時に裏で `agy models` を呼び、共有キャッシュを温める。"""
     global _models_prefetch
     _models_prefetch = threading.Thread(target=fetch_agy_models, args=(config_dir,), daemon=True)
     _models_prefetch.start()
@@ -1311,22 +1318,10 @@ def _ask_model_effort(ask: Prompter, entry: dict, config_dir: Path) -> None:
                                           validate=_validate_effort))
 
 
-def _ask_watch_stats(ask: Prompter, entry: dict, config_dir: Path) -> None:
-    watched = ask.text("監視するファイル（相対パス、カンマ区切り）",
-                       default=",".join(entry.get("watched_config_files") or []) or None,
-                       validate=_validate_rel_paths)
-    _set_or_pop(entry, "watched_config_files", [s.strip() for s in watched.split(",")] if watched else None)
-    telemetry = dict(entry.get("telemetry") or {})
-    stats = ask.yes_no("権限ボタンの統計を取りますか?", default=bool(telemetry.get("permission_stats")))
-    telemetry["permission_stats"] = stats          # N も記録する（一覧で「回答済み」と分かるように）
-    _set_or_pop(entry, "telemetry", telemetry or None)
-
-
-# 任意項目のグループ: メニューの項目 4〜6。(質問する関数, 設定済みと見なすキー)
+# 任意項目のグループ: メニューの項目 4〜5。(質問する関数, 設定済みと見なすキー)
 CHANNEL_GROUPS = {
     "appearance": (_ask_appearance, ("display_name", "icon_emoji", "icon_url")),
     "model": (_ask_model_effort, ("model", "effort")),
-    "watch": (_ask_watch_stats, ("watched_config_files", "telemetry")),
 }
 
 
@@ -1471,9 +1466,9 @@ class Session:
             self.project_name = project.get("name") or (target_dir.name if target_dir else self.project_id)
             print(f"  [OK] プロジェクト「{self.project_name}」を対象にしました（ID: {self.project_id}）")
 
-    @operation_method("ルールとフックの配置", atomic=False, redo="プロジェクトのメニューの 2)")
+    @operation_method("ルールの配置", atomic=False, redo="プロジェクトのメニューの 2)")
     def setup_files(self) -> None:
-        """ルール・フック・agy の設定(deny / trustedWorkspaces)をプロジェクトに配置・更新する。"""
+        """ルール・agy の設定(deny / trustedWorkspaces)をプロジェクトに配置・更新する。"""
         target_dir, prefix, config_dir = self.target_dir, self.prefix, self.config_dir
         if target_dir is None:
             print("  [スキップ] ディレクトリが無いので、ファイルの配置は行いません")
@@ -1488,7 +1483,6 @@ class Session:
                 place_shared_copy(self.ask, target_dir, f"{RULES_DIR / name}", src, config_dir / "shared")
                 warn_if_no_frontmatter(src)
         remove_project_hook(target_dir)
-        register_with_hook(target_dir, config_dir)
         ensure_scratch_ignored(target_dir)
         ensure_inbox_ignored(target_dir)
         finish_git(self.ask, target_dir, self.git_inited)
@@ -1807,8 +1801,7 @@ class Session:
         if not self.ready():
             return
         print("-- Slack チャンネル --" if not isinstance(options, str) else "-- チャンネルの任意設定 --")
-        names = {"appearance": ("チャンネルの見た目", "4)"), "model": ("チャンネルのモデル", "5)"),
-                 "watch": ("変更の監視と統計", "6)")}
+        names = {"appearance": ("チャンネルの見た目", "4)"), "model": ("チャンネルのモデル", "5)")}
         name, key = names.get(options, ("Slack チャンネルの設定", "3)"))
         with operation(name, redo=f"プロジェクトのメニューの {key}"):
             configure_channel(self.ask, self.config_dir / "config.yaml", self.project_id, self.project_name, options)
@@ -1854,30 +1847,24 @@ class Session:
     def item_states(self) -> "dict[str, str]":
         """プロジェクトのメニューに出す、項目ごとの状態（設定済み / 未設定）。"""
         folder = self.target_dir
-        ok_files = False
-        if folder:
-            state = Path(script_integrity.state_dir(str(self.config_dir), str(folder)))
-            ok_files = not safety_stack.check(self.prefix, self.config_dir, folder, state,
-                                              agy_settings.GLOBAL_HOOKS_PATH, agy_settings.GLOBAL_SETTINGS_PATH)
+        ok_files = bool(folder) and not setup_problems(self.prefix, self.config_dir, folder)
         has_channel = bool(self.project_id and self.channel_entries(self.project_id))
         has_drive = bool(google_mcp_setup.current_profile(folder))
         mark = lambda ok: "設定済み" if ok else "未設定"
         entries = self.channel_entries(self.project_id) if self.project_id else []
         group = lambda name: mark(any(e.get(k) for e in entries for k in CHANNEL_GROUPS[name][1]))
         return {"2": mark(ok_files), "3": mark(has_channel), "4": group("appearance"), "5": group("model"),
-                "6": group("watch"), "7": mark(has_drive),
+                "7": mark(has_drive),
                 "9": mark(bool(current_cred_profile(folder))),
                 "10": mark(bool(self.project_json is not None and current_google_profiles(self.project_json, self.prefix)))}
 
     def project_status(self, pr: dict) -> dict:
-        """一覧に出す状態。必須 = 安全機構（ルール・フック・deny）と Slack チャンネル。
+        """一覧に出す状態。必須 = 安全規則と deny、Slack チャンネル。
         label: 利用可能 / 利用不可 / 未設定。利用可能のときは、未設定の任意項目を全部挙げる。"""
         folder = pr["folder"]
-        state = Path(script_integrity.state_dir(str(self.config_dir), str(folder))) if folder else None
-        problems = safety_stack.check(self.prefix, self.config_dir, folder, state,
-                                      agy_settings.GLOBAL_HOOKS_PATH, agy_settings.GLOBAL_SETTINGS_PATH)
+        problems = setup_problems(self.prefix, self.config_dir, folder)
         entries = self.channel_entries(pr["id"])
-        missing = (["ルールとフック"] if problems else []) + ([] if entries else ["Slack チャンネル"])
+        missing = (["ルール"] if problems else []) + ([] if entries else ["Slack チャンネル"])
         label = "利用可能" if not missing else ("未設定" if len(missing) == 2 else "利用不可")
         optional, warnings = [], []
         if not missing:
@@ -1888,12 +1875,9 @@ class Session:
             if current_cred_profile(folder) is None:
                 optional.append("認証情報")
             for name, keys in (("表示名", ("display_name",)), ("アイコン", ("icon_emoji", "icon_url")),
-                               ("モデル", ("model",)), ("effort", ("effort",)),
-                               ("監視ファイル", ("watched_config_files",))):
+                               ("モデル", ("model",)), ("effort", ("effort",))):
                 if not any(e.get(k) for e in entries for k in keys):
                     optional.append(name)
-            if not any("permission_stats" in (e.get("telemetry") or {}) for e in entries):
-                optional.append("権限ボタンの統計")
         profile = google_mcp_setup.current_profile(folder)
         if profile and not google_mcp_setup.profile_path(profile).exists():
             warnings.append(f"Google のプロファイルがありません（{profile}）")
@@ -1960,11 +1944,10 @@ def project_menu(session: Session) -> bool:
     while True:
         st = session.item_states()
         options = [("1", "順に全部設定する（初めて・更新）"),
-                   ("2", f"ルールとフックを配置・更新する  [{st['2']}]"),
+                   ("2", f"ルールを配置・更新する  [{st['2']}]"),
                    ("3", f"Slack チャンネルとの対応づけを設定する  [{st['3']}]"),
                    ("4", f"チャンネルの見た目を設定する（表示名・アイコン）  [{st['4']}]"),
                    ("5", f"チャンネルのモデルを設定する（モデル・effort）  [{st['5']}]"),
-                   ("6", f"変更の監視と統計を設定する（監視ファイル・権限ボタンの統計）  [{st['6']}]"),
                    ("7", f"Google（Drive・ドキュメント・スプレッドシート・スライド）を設定する  [{st['7']}]"),
                    ("8", "現在の状態を表示する"),
                    ("9", f"認証情報（op など）を設定する  [{st['9']}]"),
@@ -1988,8 +1971,8 @@ def project_menu(session: Session) -> bool:
                 session.setup_files()
             elif key == "3":
                 session.channel(options=False)
-            elif key in ("4", "5", "6"):
-                session.channel(options=("appearance", "model", "watch")[int(key) - 4])
+            elif key in ("4", "5"):
+                session.channel(options=("appearance", "model")[int(key) - 4])
             elif key == "7":
                 session.drive()
             elif key == "8":
@@ -2071,7 +2054,7 @@ def main(argv: "list[str] | None" = None, ask: "Prompter | None" = None) -> None
 
     prefix = args.prefix.expanduser().resolve()
     config_dir = args.bridge_config_dir.expanduser().resolve()
-    if not (prefix / "bridge.py").exists() or not (prefix / "tools" / "hooks.json").exists():
+    if not (prefix / "bridge.py").exists() or not (prefix / "tools" / SAFETY_RULES).exists():
         sys.exit(f"エラー: {prefix} にインストールされていません。先に tools/install.py を実行してください。")
 
     if type(ask) is Prompter:                   # 対話の実行だけ(テストの差し替えでは agy を呼ばない)

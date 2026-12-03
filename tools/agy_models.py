@@ -1,4 +1,4 @@
-"""`agy models` の一覧と、その共有キャッシュ。bridge.py(/agy-model)と setup_agy_project.py(モデルの選択)が
+"""`agy models` の一覧と、その共有キャッシュ。setup_agy_project.py(モデルの選択)が使う。
 同じファイル(<設定ディレクトリ>/models-cache.json)を使う。どちらかが取得すれば、もう一方は agy を呼ばない。
 鮮度は読む側が決める(ttl)。取得に失敗したときは、古いキャッシュを返す。"""
 import json
