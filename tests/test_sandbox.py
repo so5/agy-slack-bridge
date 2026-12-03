@@ -26,6 +26,10 @@ def world(tmp_path):
     (config / "env").write_text("SLACK_BOT_TOKEN=x")
     (home / ".ssh").mkdir()
     (home / ".ssh" / "id").write_text("key")
+    (home / ".config" / "git").mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = u\n\temail = u@example.com\n")
+    (home / ".config" / "git" / "ignore").write_text("*.tmp\n")
+    (home / ".config" / "git" / "credentials").write_text("https://u:pw@example.com")
     proj = home / "proj"
     for d in ("scripts", ".venv", "scratch", "docs", ".agents/rules", ".agents/skills/s/scripts", ".git/hooks"):
         (proj / d).mkdir(parents=True)
@@ -58,6 +62,9 @@ def test_default_profile(world):
     for d in (".git", ".agents/rules", ".agents/skills", ".agents/skills/s"):
         assert m[str(p / d)] == "bind", d
     assert str(w.config) not in m
+    for f in (".gitconfig", ".config/git/config", ".config/git/ignore"):
+        assert m[str(w.home / f)] == "ro-bind", f
+    assert str(w.home / ".config" / "git") not in m
     assert ["--unsetenv", "SLACK_BOT_TOKEN"] == argv[argv.index("SLACK_BOT_TOKEN") - 1:argv.index("SLACK_BOT_TOKEN") + 1]
     assert "--die-with-parent" in argv and "--unshare-pid" in argv
     dests = [argv[i + 1] for i in range(len(argv)) if argv[i].startswith(("--ro-bind", "--bind"))]
@@ -214,6 +221,19 @@ def test_real_protection(world):
     assert (p / "scratch/new").exists() and not (w.cli / "bin/agentapi").exists()
     hidden = sh(w, f"cat {w.config}/env {w.home}/.ssh/id; echo \"token=[$SLACK_BOT_TOKEN]\"")
     assert "SLACK_BOT_TOKEN=x" not in hidden.stdout and "key" not in hidden.stdout and "token=[]" in hidden.stdout
+
+
+@real
+def test_real_git_commit_uses_the_users_git_settings(world):
+    w = world
+    shutil.rmtree(w.proj / ".git")
+    subprocess.run(["git", "init", "-q", str(w.proj)], check=True)
+    done = sh(w, f"export HOME={w.home}; touch note x.tmp && git add -A && git commit -qm m && git log -1 --format=%ae "
+                 "&& git status --porcelain --ignored x.tmp")
+    assert done.returncode == 0, done.stderr
+    assert "u@example.com" in done.stdout and "!! x.tmp" in done.stdout
+    assert sh(w, f"echo y >> {w.home}/.gitconfig").returncode != 0
+    assert "pw@" not in sh(w, f"cat {w.home}/.config/git/credentials").stdout
 
 
 @real

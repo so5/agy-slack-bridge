@@ -165,6 +165,10 @@
 - ホームのうち見えるのは、`~/.local/bin`、ブリッジのインストール先、agy 本体、`~/.gemini`(読み取り専用)と、
   `~/.gemini/antigravity-cli`(書き込み可。ただし `settings.json` と `builtin/` は読み取り専用、`bin/` は一時領域)。
   ブリッジの設定ディレクトリ(Slack のトークン、状態 DB)は見えず、Slack のトークンは環境変数からも外します。
+- git の設定は、`~/.gitconfig`、`~/.config/git/config`、`~/.config/git/ignore` の 3 ファイルを、あれば読み取り専用で
+  見せます(コミットの名前やメール、LFS などの挙動をそろえるため)。**これらにトークンを書いていると
+  (`insteadOf` の URL、`http.extraHeader` など)、エージェントから読めます。** 認証情報の保存先
+  (`~/.git-credentials`、`~/.config/git/credentials`、`~/.ssh` など)は見えません。
 - プロジェクトのディレクトリは書き込み可。ただし、次は(あれば)読み取り専用: `scripts/`、`aws-lambda/`、`.venv/`、
   `.git/hooks/`、`.git/config`、`.agents/skills/*/run.py`、`.agents/skills/*/scripts/`。
 - `.agents/` は読み取り専用(MCP やフックの設定を足せない)。`.agents/rules/`、`.agents/skills/`、`.agents/local-tools.md` は書き込み可。

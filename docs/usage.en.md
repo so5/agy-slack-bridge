@@ -180,6 +180,10 @@ effects (cloud, mail, ...) are not stopped by the sandbox.
 - Of the home directory: `~/.local/bin`, the bridge's install dir, the agy binary, `~/.gemini` (read-only) and
   `~/.gemini/antigravity-cli` (writable, but `settings.json` and `builtin/` read-only, `bin/` a tmpfs).
   The bridge's config dir (Slack tokens, state DB) is invisible, and the Slack tokens are removed from the environment.
+- Git settings: `~/.gitconfig`, `~/.config/git/config` and `~/.config/git/ignore` are visible read-only when present
+  (so that commit identity, LFS and the like behave as usual). **A token written in them (an `insteadOf` URL,
+  `http.extraHeader`, ...) is readable by the agent.** Credential stores (`~/.git-credentials`,
+  `~/.config/git/credentials`, `~/.ssh`, ...) stay invisible.
 - The project directory is writable, except (when present) read-only: `scripts/`, `aws-lambda/`, `.venv/`,
   `.git/hooks/`, `.git/config`, `.agents/skills/*/run.py`, `.agents/skills/*/scripts/`.
 - `.agents/` is read-only (no adding MCP or hook configuration). `.agents/rules/`, `.agents/skills/` and `.agents/local-tools.md` are writable.

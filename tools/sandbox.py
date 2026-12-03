@@ -5,7 +5,8 @@ agy を実行しない。目的は事故と暴走への備えで、悪意への�
 渡した認証情報は読める)。
 
 既定の見え方: ファイルシステム全体は読み取り専用。ホーム、/tmp、/run/user/<uid> は空の tmpfs。
-ホームのうち戻すのは、~/.local/bin、ブリッジのインストール先、agy 本体、~/.gemini(読み取り専用)と
+ホームのうち戻すのは、~/.local/bin、git の設定ファイル(GIT_CONFIG_FILES。読み取り専用)、ブリッジの
+インストール先、agy 本体、~/.gemini(読み取り専用)と
 ~/.gemini/antigravity-cli(書き込み可。ただし settings.json と builtin/ は読み取り専用、bin/ は tmpfs)。
 プロジェクトのディレクトリは書き込み可。ただし PROJECT_RO の場所と .agents/(AGENTS_RW を除く)は
 読み取り専用。
@@ -26,6 +27,9 @@ PROJECT_RO = ("scripts", "aws-lambda", ".venv", ".git/hooks", ".git/config",
               ".agents/skills/*/run.py", ".agents/skills/*/scripts")
 # .agents/ は読み取り専用。ただし、エージェントが自分で更新してよいものは書き込み可。
 AGENTS_RW = ("rules", "skills", "local-tools.md")
+# 読み取り専用で見せる git の設定(ホームからの相対パス)。~/.config/git はディレクトリごとは見せない
+# (平文の認証情報 credentials が置かれることがある)。
+GIT_CONFIG_FILES = (".gitconfig", ".config/git/config", ".config/git/ignore")
 # agy に渡さない環境変数(ブリッジの Slack トークン)。
 UNSET_ENV = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
 CONFIG_KEYS = ("ro", "rw", "project_ro", "run_user_dir_rw")
@@ -139,6 +143,8 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
 
     mounts = _Mounts()
     mounts.add(home / ".local" / "bin", True, optional=True)
+    for name in GIT_CONFIG_FILES:
+        mounts.add(home / name, True, optional=True)
     mounts.add(prefix, True)
     if agy_bin:
         real = Path(os.path.realpath(agy_bin))
