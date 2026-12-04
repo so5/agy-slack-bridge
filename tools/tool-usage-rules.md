@@ -4,9 +4,9 @@ trigger: always_on
 
 # ツールの使い方
 
-この規則は、Slack ブリッジ経由で動かす agy プロジェクトに共通です。実体はブリッジのインストール先の
-`tools/tool-usage-rules.md` で、各プロジェクトの `.agents/rules/tool-usage-rules.md` はそこへの
-シンボリックリンクです（`setup_agy_project.py` が張ります）。安全規則（`agent-safety-rules.md`）とは別の、
+この規則は、このマシンの agy 全体にかかります（Slack ブリッジ経由、端末からの直接起動、web UI）。実体は
+ブリッジのインストール先の `tools/tool-usage-rules.md` で、`~/.gemini/config/rules/tool-usage-rules.md` は
+そこへのシンボリックリンクです（`install.py` が張ります）。安全規則（`agent-safety-rules.md`）とは別の、
 作業を無駄なく進めるための規則です。
 
 1. **まず組み込みのツール（`read_file` など）を試します。** コマンドを実行したりスクリプトを書いたりするのは、
@@ -16,3 +16,5 @@ trigger: always_on
    許可の確認が出ることがあるので、回数を減らします。
 3. **入っていないものの代わりを試す場合や、インストールする場合は、事前に許可を取ります。** 何が必要で、
    なぜ必要かを返信で伝えて、そこで作業を終えてください。
+
+ルール確認用の合言葉: AGY-RULES-TOOLS-LOADED

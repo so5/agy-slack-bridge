@@ -13,6 +13,7 @@ there** (reasons below).
 | `report.py` | Where the setup operations' result lines go (printed, or collected by the caller) |
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
+| `check_rules.py` | Checks that the shared rules are placed, and that agy reads them (`--ask-agy`) |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
 | `agy_acp.py` | Client of `agy acp` (Agent Client Protocol), and the conversion of permission requests, MCP settings and model IDs (used by `bridge.py`) |
 | `access.py` | Decides who the bridge reacts to (only the owner, only private channels where the owner is alone) |
@@ -78,15 +79,16 @@ keep as is, `-`: clear the value). It performs the following in order.
 2. Register with agy (run `agy --new-project -p hi` in that directory. The project name
    becomes the directory name. This calls the model once).
 3. Add the target to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`, and add
-   a write `deny` for the safety rules link (`.agents/rules/agent-safety-rules.md`) (other
-   rules in `.agents/rules/` and `AGENTS.md` remain editable). `allow` is not written here.
+   write `deny` rules for `.agents/mcp_config.json` and `.agents/hooks.json` (rules in
+   `.agents/rules/` and `AGENTS.md` remain editable). `allow` is not written here.
    (The machine-wide `deny` that protects the install location and config directory is added by
    `install.py`.) Remove the per-project script-integrity hook an earlier setup put in
    `.agents/hooks.json`.
-4. Place a symbolic link to the safety rules in the target's `.agents/rules/` (`AGENTS.md` is
-   not touched; the agent may edit it freely). Remove the links directly under `.agents/` and
-   the `AGENTS.md` include lines created by earlier setups. Append `scratch/` to `.gitignore`
-   (only if nothing about scratch is written there).
+4. Link the shared rules into `~/.gemini/config/rules/` if missing, and remove the links an earlier
+   setup put in the project's `.agents/rules/` (agy does not read a link that leaves the project).
+   `AGENTS.md` is not touched. Remove the links directly under `.agents/` and the `AGENTS.md`
+   include lines created by earlier setups. Append `scratch/` to `.gitignore` (only if nothing about
+   scratch is written there).
 5. Slack channel mapping (`channels` in `config.yaml`; only the channel ID is required, then it asks whether to set the optional items): display name, icon,
    model (chosen from the `agy models` list, fetched in the background at start and cached in `<config dir>/models-cache.json`, 1 hour), effort. Optional items can be skipped. Only the relevant entry is rewritten; other comments and items are preserved
    (the original file is kept as `config.yaml.bak`).
@@ -141,6 +143,7 @@ MCP permissions have the form `mcp(google/tool)` and are granted per tool (only 
 
 ## When adding shared files
 
-Everything placed in `tools/` is synced wholesale by `install.py`. For anything you want to
-link into a project's `.agents/` and have `AGENTS.md` load, add it to `AGENTS_MD_INCLUDES` in
-`setup_agy_project.py` and to the linking logic.
+Everything placed in `tools/` is synced wholesale by `install.py`. To add a rule every project's agy should read,
+add it to `SHARED_RULES` in `agy_settings.py` (it needs frontmatter and a password line at the end for the check).
+Anything put in a project's `.agents/rules/` is copied, not linked: agy does not read, as a rule, a link that points
+outside the project.

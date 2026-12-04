@@ -57,7 +57,6 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # ルールファイルを、エラーも出さずに無視する(実機で確認済み)。
 RULES_DIR = Path(".agents") / "rules"
 SAFETY_RULES = "agent-safety-rules.md"
-TOOL_RULES = "tool-usage-rules.md"            # ツールの使い方(安全規則とは別。インストール先へのリンク)
 # 運用者がマシンごとに用意する任意のファイル(<設定ディレクトリ>/shared/ に置く)。
 # あれば .agents/rules/ にコピーする(リンクにしない理由は place_shared_copy)。frontmatter を付けておくこと。
 OPTIONAL_SHARED_FILES = ["local-tools.md"]
@@ -87,13 +86,12 @@ _LEGACY_ALLOW_MARKER = "tools/gdrive_cli.py --profile "
 
 
 def project_deny_rules(target_dir: Path) -> list[str]:
-    """プロジェクトごとの deny。安全規則のリンクと、エージェントの拡張設定(MCP サーバー・フック)を
-    守る(.agents/rules/ の他のルールや AGENTS.md は、エージェントが編集できるままにする)。
+    """プロジェクトごとの deny。エージェントの拡張設定(MCP サーバー・フック)を守る
+    (.agents/rules/ のルールや AGENTS.md は、エージェントが編集できるままにする)。
     mcp_config.json / hooks.json は、エージェントが書けると、次のセッションで承認なしに任意のコマンドが
     起動する(MCP サーバーの command)・安全フックが外れるため、まだ無くても禁じる。
-    インストール先・設定ディレクトリを守る machine-wide の deny は install.py が書く。"""
-    return [f"write_file({target_dir}/{RULES_DIR / SAFETY_RULES})",
-            f"write_file({target_dir}/.agents/mcp_config.json)",
+    インストール先・設定ディレクトリ・共通ルールを守る machine-wide の deny は install.py が書く。"""
+    return [f"write_file({target_dir}/.agents/mcp_config.json)",
             f"write_file({target_dir}/.agents/hooks.json)"]
 
 
@@ -118,33 +116,6 @@ def revert_note(path: Path) -> str:
 def confirm_replace(ask: "Confirm", path: Path, label: str, current: str, proposed: str) -> bool:
     """既にあるものを置き換えてよいか聞く(既定は No)。何から何に変わるかと、戻せるかを添える。"""
     return ask.yes_no(f"{label} は既に {current} です。{proposed} に置き換えますか?（{revert_note(path)}）", default=False)
-
-
-def absolute_symlink(ask: "Confirm", target_dir: Path, dest_rel_path: str, source: Path) -> None:
-    """target_dir/<dest_rel_path> を、source への絶対シンボリックリンクにする。
-    既に別のもの(別のリンク先、実体のファイル)があれば、置き換えてよいか聞く。ディレクトリは触らない。"""
-    dest = target_dir / dest_rel_path
-    if not source.exists():
-        report(f"  [スキップ] {dest_rel_path} の元になるファイル（{source}）が見つからないので、置きませんでした")
-        return
-    if dest.is_symlink():
-        if dest.resolve() == source.resolve():
-            report(f"  [OK] {dest_rel_path} は、すでに正しいリンクになっています")
-            return
-        if not confirm_replace(ask, dest, dest_rel_path, f"別のリンク先（{os.readlink(dest)}）を指して", f"{source} へのリンク"):
-            report(f"  [スキップ] {dest_rel_path} は変更しません")
-            return
-        dest.unlink()
-    elif dest.is_dir():
-        raise SetupError(f"エラー: {dest} は既にディレクトリです。置き換えないので、手動で確認してください。")
-    elif dest.exists():
-        if not confirm_replace(ask, dest, dest_rel_path, "実体のあるファイル", f"{source} へのリンク"):
-            report(f"  [スキップ] {dest_rel_path} は変更しません")
-            return
-        dest.unlink()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.symlink_to(source)
-    report(f"  [作成] {dest_rel_path} を作成しました（{source} へのリンク）")
 
 
 def place_shared_copy(ask: "Confirm", target_dir: Path, dest_rel_path: str, source: Path, owned: Path) -> None:
@@ -224,6 +195,29 @@ def remove_legacy_includes(target_dir: Path, prefix: Path, config_dir: Path) -> 
             report("  [更新] AGENTS.md から以前の読み込み行を外しました")
 
 
+def remove_project_rule_links(target_dir: Path, prefix: Path) -> None:
+    """以前のセットアップが .agents/rules/ に張った共通ルールへのリンクを外す(agy は読まない。いまは
+    全体の置き場にある)。全体の置き場に置かれていないものと、手で置いたファイルは、残す。"""
+    for name in agy_settings.SHARED_RULES:
+        rel = RULES_DIR / name
+        link = target_dir / rel
+        root = Path(os.path.realpath(target_dir))
+        # .agents/rules 自体がプロジェクトの外を指すときは、その先を消さない
+        if root not in Path(os.path.realpath(link.parent)).parents:
+            continue
+        if not link.is_symlink():
+            if link.is_file():
+                report(f"  [注意] {rel} は手で置かれたファイルなので残します（全体の共通ルールと、両方読まれます）")
+            continue
+        if Path(os.readlink(link)).parts[-2:] != ("tools", name) or root in Path(os.path.realpath(link)).parents:
+            continue
+        if agy_settings.global_rule_problem(prefix, name):
+            report(f"  [保留] 全体の置き場に共通ルールが無いので、以前のリンク {rel} は残します")
+            continue
+        link.unlink()
+        report(f"  [削除] 以前のリンク {rel} を削除しました（共通ルールは {agy_settings.GLOBAL_RULES_DIR} にあります）")
+
+
 def warn_if_no_frontmatter(path: Path) -> None:
     try:
         head = path.read_text(encoding="utf-8")[:4]
@@ -266,10 +260,12 @@ def finish_git(ask: "Confirm", target_dir: "Path | None", inited: bool) -> None:
     (既存の履歴には、断りなくコミットを足さない)。"""
     if target_dir is None or not (target_dir / ".git").exists():
         return
-    paths = [p for p in GENERATED_PATHS if (target_dir / p).exists() or (target_dir / p).is_symlink()]
-    status = subprocess.run(["git", "-C", str(target_dir), "status", "--porcelain", "--", *paths],
-                            capture_output=True, text=True)
-    if status.returncode != 0 or not status.stdout.strip():
+    def changed(path):      # 中身の無いディレクトリは、コミットの対象にできない
+        status = subprocess.run(["git", "-C", str(target_dir), "status", "--porcelain", "--", path],
+                                capture_output=True, text=True)
+        return status.returncode == 0 and bool(status.stdout.strip())
+    paths = [p for p in GENERATED_PATHS if changed(p)]
+    if not paths:
         return
     names = "、".join(paths)
     cmd = f"git -C {target_dir} add {' '.join(paths)} && git -C {target_dir} commit -m \"{COMMIT_MESSAGE}\""
@@ -295,19 +291,17 @@ def setup_problems(prefix: Path, config_dir: Path, folder: "Path | None") -> "li
     (ブリッジは、これらが無くても agy を実行する。境界は bwrap)。"""
     problems = []
     if folder is not None:
-        rules = folder / RULES_DIR / SAFETY_RULES
-        try:
-            head = rules.read_text(encoding="utf-8").split("\n---", 1)[0]
-        except OSError:
-            problems.append(f"安全規則がありません: {rules}")
-        else:
-            if not re.search(r"^trigger:\s*always_on\s*$", head, re.MULTILINE):
-                problems.append(f"安全規則の先頭に `trigger: always_on` がありません: {rules}")
+        rule = agy_settings.global_rule_problem(prefix, SAFETY_RULES)
+        if rule:
+            problems.append(f"安全規則が読まれません: {rule}（install.py を実行してください）")
     try:
         settings = load_json(agy_settings.GLOBAL_SETTINGS_PATH)
     except (OSError, ValueError):
         settings = {}
     deny = set((settings.get("permissions") or {}).get("deny") or [])
+    if folder is not None and not any(set(project_deny_rules(f)) <= deny
+                                      for f in (folder, Path(os.path.realpath(folder)))):
+        problems.append(f"このプロジェクトの deny が settings.json にありません: {folder}（セットアップを実行してください）")
     for path in (prefix, config_dir):
         if not any(f"write_file({f})" in deny for f in {str(path), os.path.realpath(path)}):
             problems.append(f"{path} への書き込みを禁じる deny が settings.json にありません（install.py を実行してください）")
@@ -835,8 +829,8 @@ def place_files(ask: "Confirm", project: Project, prefix: Path, config_dir: Path
         return
     report("-- 共有ファイル --")
     remove_legacy_includes(target_dir, prefix, config_dir)
-    absolute_symlink(ask, target_dir, f"{RULES_DIR / SAFETY_RULES}", prefix / "tools" / SAFETY_RULES)
-    absolute_symlink(ask, target_dir, f"{RULES_DIR / TOOL_RULES}", prefix / "tools" / TOOL_RULES)
+    agy_settings.place_global_rules(prefix)
+    remove_project_rule_links(target_dir, prefix)
     for name in OPTIONAL_SHARED_FILES:
         src = config_dir / "shared" / name
         if src.exists():

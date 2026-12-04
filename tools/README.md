@@ -12,7 +12,8 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | `report.py` | 設定の処理の結果の行の出し先(端末に表示するか、呼び出し側が集めるか) |
 | `agy_settings.py` | agy の machine-wide な `settings.json` の読み書き(deny / trustedWorkspaces のみ)。install と setup が共有 |
 | `bridge_config.py` | `config.yaml` / `env` を、コメントを残したまま書き換える部品 |
-| `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る) |
+| `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る)。`tool-usage-rules.md` とともに `~/.gemini/config/rules/` にリンクされる |
+| `check_rules.py` | 共通ルールが置かれているか、agy が読んでいるか(`--ask-agy`)を確かめる |
 | `agy_acp.py` | `agy acp`(Agent Client Protocol)のクライアントと、許可の要求・MCP の設定・モデル ID の変換(`bridge.py` が使う) |
 | `access.py` | 利用者の制限(owner だけがいる非公開チャンネルでだけ反応する)の判定 |
 | `run_log.py` | 実行中の操作の記録の表し方と、中断後に agy へ渡す定型の指示(`bridge.py` が使う) |
@@ -71,15 +72,15 @@ N なら後で実行するコマンドを表示)。`--no-setup` で確認を省�
 1. ディレクトリの用意(無ければ作成)。git 管理は必須なので、git リポジトリでなければ `git init` する。
 2. agy への登録(`agy --new-project -p hi` を、そのディレクトリで実行する。プロジェクト名は
    ディレクトリ名になる。モデルを 1 回呼ぶ)。
-3. `~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces` に対象を追加し、安全規則の
-   リンク(`.agents/rules/agent-safety-rules.md`)への書き込みの `deny` を足す
-   (`.agents/rules/` の他のルールや `AGENTS.md` は編集できるまま)。`allow` はここには書かない。(インストール先・設定ディレクトリを守る machine-wide の
-   `deny` は `install.py` が行う。)
+3. `~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces` に対象を追加し、
+   `.agents/mcp_config.json`・`.agents/hooks.json` への書き込みの `deny` を足す
+   (`.agents/rules/` のルールや `AGENTS.md` は編集できるまま)。`allow` はここには書かない。(インストール先・
+   設定ディレクトリを守る machine-wide の `deny` は `install.py` が行う。)
    以前のセットアップが置いたプロジェクトごとの `.agents/hooks.json` の script-integrity フックは外す。
-4. 対象の `.agents/rules/` に、安全規則へのシンボリックリンクを置く(`AGENTS.md` は触らない。
-   エージェントが自由に編集してよい)。以前のセットアップが作った `.agents/` 直下のリンクと
-   `AGENTS.md` の読み込み行は取り除く。`.gitignore` に `scratch/` を追記
-   (scratch について何も書かれていない場合のみ)。
+4. 共通ルールが `~/.gemini/config/rules/` に無ければリンクを置き、以前のセットアップがプロジェクトの
+   `.agents/rules/` に張ったリンクを外す(agy は、プロジェクトの外を指すリンクを読まない)。`AGENTS.md` は触らない。
+   以前のセットアップが作った `.agents/` 直下のリンクと `AGENTS.md` の読み込み行は取り除く。
+   `.gitignore` に `scratch/` を追記(scratch について何も書かれていない場合のみ)。
 5. Slack チャンネルの対応づけ(`config.yaml` の `channels`。必須はチャンネル ID だけで、その後に「任意の項目を設定するか」を聞く):
    表示名、アイコン、モデル(`agy models` の一覧から選ぶ。起動時に裏で取得し、`<設定ディレクトリ>/models-cache.json` にキャッシュ(1時間))、effort。
    書き換えは該当エントリだけで、他のコメントや項目は残る(元のファイルは `config.yaml.bak`)。
@@ -148,6 +149,7 @@ MCP の許可は `mcp(google/ツール名)` の形で、ツールごとに許可
 
 ## 共有ファイルを足したとき
 
-`tools/` に置いたものは、`install.py` が丸ごと同期します。プロジェクトの `.agents/` に
-リンクして `AGENTS.md` に読ませたいものは、`setup_agy_project.py` の
-`AGENTS_MD_INCLUDES` と、リンクする処理に追記してください。
+`tools/` に置いたものは、`install.py` が丸ごと同期します。全プロジェクトの agy に読ませるルールを足すときは、
+`agy_settings.py` の `SHARED_RULES` に追加してください(frontmatter と、末尾の確認用の合言葉の行が要ります)。
+プロジェクトの `.agents/rules/` に置くものは、リンクではなくコピーにします(agy は、プロジェクトの外を指す
+リンクをルールとして読みません)。

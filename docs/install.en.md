@@ -31,7 +31,7 @@ permission model relies on must live where the agent cannot write (see
 | `--gitleaks-version X.Y.Z` | install this version of gitleaks, used by the secret check on commits (replaces `~/.local/bin/gitleaks`) |
 | `--no-gitleaks` | neither check nor install gitleaks |
 | `--no-setup` | skip the final "run the project setup now?" prompt |
-| `--no-settings` | do not touch agy's `settings.json` / `hooks.json` |
+| `--no-settings` | do not touch agy's `settings.json` / `hooks.json` / shared rules (`~/.gemini/config/rules/`) |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
 | `--no-venv`, `--no-config` | do not create the venv / the config dir |
 
@@ -39,6 +39,7 @@ What it does:
 
 - Installs the code read-only (0444) and creates `<prefix>/.venv`.
 - Creates sample `config.yaml` and `env` in the config dir (0700). **Existing files are never overwritten.**
+- Links the shared rules (safety and tool usage) into `~/.gemini/config/rules/`. **Every agy on the machine reads them** ("Where the shared rules live" in [usage.en.md](usage.en.md)).
 - Adds `deny` rules to agy's `~/.gemini/antigravity-cli/settings.json` (no read or write of the
   install dir and config dir for the agent). The script-integrity hook that earlier versions registered in
   `~/.gemini/config/hooks.json` is retired and removed (other hooks stay). It never writes an `allow`.
@@ -82,7 +83,7 @@ in order without showing the menu.
 1. Picks the target (choose from the projects agy already knows, or enter a new directory path).
    A directory that is not a git repository gets `git init` (git is mandatory), and the files setup created (`.agents/`, `.gitignore`) are committed there. An existing repository is never committed to without asking: if files are uncommitted it asks whether to commit them (default Yes; only those files are committed; on No it prints the command to run later). If a `.gitignore` exists, `scratch/` and `inbox/` (where Slack attachments are saved) are added to it (left alone if already mentioned).
 2. Registers it with agy (`agy --new-project`, one model call) if needed.
-3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`) and trustedWorkspaces. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
+3. Sets up the shared rules and trustedWorkspaces. The shared rules are placed in `~/.gemini/config/rules/` if missing, and links an earlier setup put in the project's `.agents/rules/` (agy does not read them) are removed. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
    It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
 5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
@@ -165,7 +166,7 @@ To go back, install the previous version again and restart (it ignores `owner` a
 3. Delete the config dir (it holds the tokens and the state DB; keep it if you want them).
 4. Remove what the bridge added to agy's settings: the install-dir / config-dir `deny` entries and
    each project's `trustedWorkspaces` in `settings.json`.
-5. Each project's `.agents/rules/agent-safety-rules.md` and `.agents/rules/tool-usage-rules.md` links (the latter is a work rule, separate from the safety rules: use built-in tools first, check a command exists before calling it) and any bridge-created grants in its `permissionGrants`.
+5. The `agent-safety-rules.md` and `tool-usage-rules.md` links in `~/.gemini/config/rules/` (and, in projects not set up again since, links of the same names in `.agents/rules/`), and any bridge-created grants in each project's `permissionGrants`.
 
 ## Troubleshooting
 
@@ -181,7 +182,7 @@ To go back, install the previous version again and restart (it ignores `owner` a
 | agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
 | A commit is stopped with "検査ができません" (cannot check) | gitleaks is missing. Run `install.py --gitleaks-version X.Y.Z`, or put it at `~/.local/bin/gitleaks` by hand ("Secret check on commits" in [usage.en.md](usage.en.md)) |
 | A config change has no effect | Restart the bridge |
-| The safety rules do not seem to apply | Is the `.agents/rules/agent-safety-rules.md` link there (re-run `setup_agy_project.py`)? A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
+| The safety rules do not seem to apply | Run `<prefix>/tools/check_rules.py` (`--ask-agy` also checks that agy reads them). If they are not placed, run `install.py`. A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
 | The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; for problems with the MCP settings, see the reply ("MCP の設定の一部を使えません") and the journal |
 | `setup_agy_project.py` says it is not installed | Run `tools/install.py` first |
 | `setup_agy_project.py` says it is interactive | Run it from a terminal (TTY) |

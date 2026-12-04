@@ -30,7 +30,7 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--gitleaks-version X.Y.Z` | 機密情報のコミット検査に使う gitleaks を、この版にする（`~/.local/bin/gitleaks` を置き換える） |
 | `--no-gitleaks` | gitleaks を確認も導入もしない |
 | `--no-setup` | 最後の「続けてセットアップするか」の確認を出さない |
-| `--no-settings` | agy の `settings.json` と `hooks.json` を書き換えない |
+| `--no-settings` | agy の `settings.json`・`hooks.json`・共通ルール（`~/.gemini/config/rules/`）を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |
 | `--no-venv`, `--no-config` | venv / 設定ディレクトリを作らない |
 
@@ -38,6 +38,7 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 
 - インストール先にコードを 0444（読み取り専用）で置き、`<prefix>/.venv` を作る。
 - 設定ディレクトリ（0700）に `config.yaml` と `env` のひな形を作る。**既存のファイルは上書きしない。**
+- 共通ルール（安全規則とツールの使い方）を `~/.gemini/config/rules/` にリンクで置きます。**このマシンの agy 全体で読まれます**（[usage.md](usage.md) の「共通ルールの置き場」）。
 - agy の `~/.gemini/antigravity-cli/settings.json` に、インストール先と設定ディレクトリを
   エージェントに読み書きさせない `deny` を足す。以前の版が `~/.gemini/config/hooks.json` に登録した
   script-integrity フックは、廃止したので外す（他のフックは残す）。`allow` は書かない。
@@ -78,7 +79,7 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
 1. 対象の指定（agy に登録済みのプロジェクトから選ぶか、新しいディレクトリのパスを入力）。
    ディレクトリが git リポジトリでなければ `git init` します（git 管理は必須です）。`git init` したリポジトリには、セットアップが作ったファイル（`.agents/`、`.gitignore`）をコミットします。既存のリポジトリには勝手にコミットせず、コミットしていないファイルがあれば、コミットしてよいかを聞きます（既定は Yes。これらのファイルだけをコミットします。No なら、あとでコミットするコマンドを表示します）。`.gitignore` がある場合は、`scratch/` と `inbox/`（Slack の添付の保存先）の除外を足します（すでに記載があれば触りません）。
 2. 未登録なら `agy --new-project` で登録（モデルを 1 回呼びます）。
-3. 安全規則（`.agents/rules/agent-safety-rules.md`）と trustedWorkspaces。安全規則のリンクの場所に別のリンクや実体のファイルが既にあれば、置き換えてよいかを聞きます（既定は No。ディレクトリは置き換えません）。確認の文には、元に戻せるか（git でコミット済みなら戻せる。未コミット・追跡外・git の外は戻せない）が出ます。バックアップは作りません。あわせて、プロジェクトの `.agents/mcp_config.json` と `.agents/hooks.json`（MCP サーバーとフックの設定）への書き込みを禁じる deny を足します（ファイルがまだ無くても。エージェントが書けると、次のセッションで承認なしに任意のコマンドが起動するため）。既存のプロジェクトは、セットアップをもう一度実行すると反映されます。
+3. 共通ルールと trustedWorkspaces。共通ルールが `~/.gemini/config/rules/` に無ければ置き、以前のセットアップがプロジェクトの `.agents/rules/` に張ったリンク（agy は読みません）は外します。あわせて、プロジェクトの `.agents/mcp_config.json` と `.agents/hooks.json`（MCP サーバーとフックの設定）への書き込みを禁じる deny を足します（ファイルがまだ無くても。エージェントが書けると、次のセッションで承認なしに任意のコマンドが起動するため）。既存のプロジェクトは、セットアップをもう一度実行すると反映されます。
    機密情報のコミット検査の git フックも置きます（別のフックや `core.hooksPath` があるプロジェクトには置かず、警告します）。
 4. Slack チャンネルとの対応づけ（必須はチャンネル ID だけ。表示名・アイコン・モデルなどの任意項目は、続けるかを聞かれます）。
 5. インストール時に必須の設定（Slack のトークン、owner、プロジェクトの親ディレクトリ。`--all` のとき）。
@@ -161,7 +162,7 @@ systemctl --user restart agy-slack-bridge.service
 3. 設定ディレクトリの削除（トークンと状態 DB が含まれます。残したいなら残す）。
 4. agy の設定から、ブリッジが足したものを削除: `settings.json` の `deny`（インストール先・設定
    ディレクトリに関するもの）と各プロジェクトの `trustedWorkspaces`。
-5. 各プロジェクトの `.agents/rules/agent-safety-rules.md` と `.agents/rules/tool-usage-rules.md`（どちらもリンク。後者は、組み込みのツールを先に使う・コマンドは先に調べる、という作業の規則で、安全規則とは別）と、そのプロジェクトの
+5. `~/.gemini/config/rules/` の `agent-safety-rules.md` と `tool-usage-rules.md`（リンク。以前のセットアップのままのプロジェクトは、`.agents/rules/` の同じ名前のリンクも）と、各プロジェクトの
    `permissionGrants` にあるブリッジ由来の許可。
 
 ## トラブルシュート
@@ -178,7 +179,7 @@ systemctl --user restart agy-slack-bridge.service
 | agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
 | コミットが「検査ができません」で止まる | gitleaks が無い。`install.py --gitleaks-version X.Y.Z`、または手で `~/.local/bin/gitleaks` に入れる（[usage.md](usage.md) の「機密情報のコミット検査」） |
 | 設定を変えたのに反映されない | ブリッジを再起動する |
-| 安全規則が効いていない | `.agents/rules/agent-safety-rules.md` のリンクがあるか（`setup_agy_project.py` を再実行）。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
+| 安全規則が効いていない | `<prefix>/tools/check_rules.py`（`--ask-agy` で、agy が読んでいるかまで確かめる）。置かれていなければ `install.py` を実行する。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
 | Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。MCP の設定の問題は、返信の「MCP の設定の一部を使えません」とジャーナルを見る |
 | `setup_agy_project.py` が「インストールされていません」 | 先に `tools/install.py` を実行する |
 | `setup_agy_project.py` が「対話形式のコマンドです」 | 端末（TTY）から実行する |

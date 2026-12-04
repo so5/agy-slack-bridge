@@ -37,16 +37,16 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
   2. agy へのプロジェクト登録(未登録なら `agy --new-project -p hi` を対象ディレクトリで実行。
      プロジェクト名は、そのディレクトリ名になる)。
   3. ~/.gemini/antigravity-cli/settings.json の trustedWorkspaces に対象ディレクトリを追加し、
-     安全規則のリンク(.agents/rules/agent-safety-rules.md)と、.agents/mcp_config.json・.agents/hooks.json
-     (MCP サーバーとフックの設定)への書き込みを禁じる deny を足す。
+     .agents/mcp_config.json・.agents/hooks.json(MCP サーバーとフックの設定)への書き込みを禁じる
+     deny を足す。
      (許可(allow)は、ここには決して書かない。インストール先・設定ディレクトリを守る
      machine-wide の deny は、install.py が行う。)
      以前のセットアップが置いたプロジェクトごとの .agents/hooks.json の script-integrity フックは外す。
-  4. 対象の .agents/rules/ に、安全規則と、ツールの使い方の規則(tool-usage-rules.md。安全規則とは別。どちらも
-     インストール先のファイルへのシンボリックリンク。
-     frontmatter 付き)と、あれば <設定ディレクトリ>/shared/ の local-tools.md(コピー)
-     へのリンクを置く。AGENTS.md は触らない(エージェントが編集してよい)。以前のセットアップが
-     作った .agents/ 直下のリンクと AGENTS.md の読み込み行は取り除く。
+  4. 共通ルール(安全規則とツールの使い方)が ~/.gemini/config/rules/ に無ければ、インストール先への
+     リンクを置く(プロジェクトの外を指すリンクを .agents/rules/ に置いても、agy は読まない)。以前の
+     セットアップが .agents/rules/ に張ったリンクは外す。あれば <設定ディレクトリ>/shared/ の
+     local-tools.md を .agents/rules/ にコピーする。AGENTS.md は触らない(エージェントが編集してよい)。
+     以前のセットアップが作った .agents/ 直下のリンクと AGENTS.md の読み込み行は取り除く。
      .gitignore に scratch/ と inbox/(Slack の添付の保存先)の除外を追記(それぞれ、何も書かれていない場合のみ)。
      作ったファイル(.agents/、.gitignore)は、このスクリプトが git init したリポジトリならコミットし、
      既存のリポジトリなら、コミットしていないことを警告してコマンドを示す。

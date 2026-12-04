@@ -103,10 +103,11 @@ def channels(env):
 def test_fresh_setup_registers_links_and_denies(env):
     run(env)
     assert len(env.registered) == 1
-    agents = env.target / ".agents"
-    safety = agents / "rules/agent-safety-rules.md"
-    assert safety.is_symlink() and safety.resolve() == (env.prefix / "tools/agent-safety-rules.md").resolve()
-    assert safety.read_text().startswith("---\ntrigger: always_on\n---\n")  # agy needs the frontmatter
+    for name in agy_settings.SHARED_RULES:
+        rule = agy_settings.GLOBAL_RULES_DIR / name
+        assert rule.is_symlink() and rule.resolve() == (env.prefix / "tools" / name).resolve()
+        assert rule.read_text().startswith("---\ntrigger: always_on\n---\n")  # agy needs the frontmatter
+        assert not (env.target / ".agents/rules" / name).exists()   # agy does not read a link out of the project
     assert not (env.target / "AGENTS.md").exists()  # AGENTS.md stays the agent's to edit
     assert "scratch/" in (env.target / ".gitignore").read_text()
 
@@ -115,11 +116,10 @@ def test_fresh_setup_registers_links_and_denies(env):
     deny = s["permissions"]["deny"]
     # machine-wide denies (prefix, config dir) come from install.py; setup adds only its own
     assert f"read_file({env.prefix.resolve()})" in deny and f"write_file({env.cfg.resolve()})" in deny
-    # the safety-rules link and the agent extension configs (MCP servers, hooks) are write-protected
-    # (even when absent); other rules and AGENTS.md stay editable
+    # the agent extension configs (MCP servers, hooks) are write-protected (even when absent); the
+    # project's rules and AGENTS.md stay editable; the shared rules are protected machine-wide
     t = env.target.resolve()
     assert [d for d in deny if str(t) in d] == [
-        f"write_file({t}/.agents/rules/agent-safety-rules.md)",
         f"write_file({t}/.agents/mcp_config.json)", f"write_file({t}/.agents/hooks.json)"]
     assert "allow" not in s["permissions"]  # never writes machine-wide allow
 
@@ -143,28 +143,43 @@ def test_failed_registration_still_sets_up_files_but_nothing_project_specific(en
     assert channels(env) == {}
 
 
-def test_real_file_in_place_of_the_safety_rules_link_is_kept_unless_confirmed(env):
-    (env.target / ".agents/rules").mkdir(parents=True)
+def test_links_of_earlier_setups_are_removed_and_other_files_kept(env, capsys):
+    rules = env.target / ".agents/rules"
+    rules.mkdir(parents=True)
+    (rules / "agent-safety-rules.md").symlink_to(env.prefix / "tools/agent-safety-rules.md")
+    (rules / "tool-usage-rules.md").write_text("mine")
+    run(env)
+    assert not (rules / "agent-safety-rules.md").is_symlink()
+    assert (rules / "tool-usage-rules.md").read_text() == "mine" and "手で置かれた" in capsys.readouterr().out
+    assert (env.prefix / "tools/agent-safety-rules.md").is_file()
+
+
+def test_rule_links_stay_while_the_shared_place_holds_something_else(env, capsys):
+    other = agy_settings.GLOBAL_RULES_DIR / "agent-safety-rules.md"
+    other.unlink()
+    other.write_text("someone else's")
     link = env.target / ".agents/rules/agent-safety-rules.md"
-    link.write_text("mine")
-    run(env)                                              # Enter = No
-    assert not link.is_symlink() and link.read_text() == "mine"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(env.prefix / "tools/agent-safety-rules.md")
+    run(env)
+    out = capsys.readouterr().out
+    assert other.read_text() == "someone else's" and link.is_symlink()
+    assert "変更しません" in out and "[保留]" in out
 
 
-def test_real_file_in_place_of_the_safety_rules_link_is_replaced_on_yes(env):
-    (env.target / ".agents/rules").mkdir(parents=True)
-    link = env.target / ".agents/rules/agent-safety-rules.md"
-    link.write_text("mine")
-    ask = Scripted({"agent-safety-rules.md は既に": "y"})
-    run(env, ask)
-    assert link.is_symlink() and link.resolve() == (env.prefix / "tools/agent-safety-rules.md").resolve()
-    assert any("未コミット" in q or "追跡していない" in q for q in ask.asked)   # says it cannot be undone
+def test_a_rules_directory_pointing_outside_the_project_is_not_cleaned(env):
+    (env.target / ".agents").mkdir()
+    (env.target / ".agents/rules").symlink_to(agy_settings.GLOBAL_RULES_DIR)
+    run(env)
+    assert (agy_settings.GLOBAL_RULES_DIR / "agent-safety-rules.md").is_symlink()
 
 
-def test_a_directory_in_place_of_the_link_is_never_replaced(env):
-    (env.target / ".agents/rules/agent-safety-rules.md").mkdir(parents=True)
-    with pytest.raises(SystemExit):
-        run(env)
+def test_a_broken_shared_rule_link_is_replaced(env, tmp_path):
+    rule = agy_settings.GLOBAL_RULES_DIR / "agent-safety-rules.md"
+    rule.unlink()
+    rule.symlink_to(tmp_path / "gone/tools/agent-safety-rules.md")
+    run(env)
+    assert rule.resolve() == (env.prefix / "tools/agent-safety-rules.md").resolve()
 
 
 def test_set_tokens_are_kept_unless_confirmed(env):
@@ -223,7 +238,7 @@ def test_git_is_mandatory_and_initialized_without_asking(env, tmp_path, capsys):
 def test_missing_target_is_created_when_confirmed(env, tmp_path):
     new = tmp_path / "brand-new"
     run(env, Scripted(), target=new)
-    assert (new / ".git").is_dir() and (new / ".agents/rules/agent-safety-rules.md").is_symlink()
+    assert (new / ".git").is_dir() and str(new.resolve()) in settings(env)["trustedWorkspaces"]
 
 
 def test_refuses_without_a_terminal(env):
@@ -329,7 +344,6 @@ def test_existing_project_can_be_picked_from_the_list(env, tmp_path):
     run_menu(env, ask)
     assert env.registered == []  # not re-registered with agy
     assert channels(env)["C0TEST123"]["project"] == pid
-    assert (folder / ".agents/rules/agent-safety-rules.md").is_symlink()
     assert str(folder.resolve()) in settings(env)["trustedWorkspaces"]
 
 
@@ -386,7 +400,7 @@ def test_legacy_links_and_agents_md_lines_are_migrated_but_foreign_ones_kept(env
     assert (agents / "local-tools.md").is_symlink()
     assert (env.target / "AGENTS.md").read_text() == (
         "@[このマシンで使えるツール](.agents/local-tools.md)\n# my own notes\n")
-    assert (agents / "rules/agent-safety-rules.md").is_symlink()
+    assert not (agents / "rules/agent-safety-rules.md").exists()
 
 
 def menu_session(env, answers):
@@ -508,7 +522,7 @@ def test_optional_items_disappear_from_the_list_once_set(env, capsys):
 
 def test_broken_safety_mechanism_makes_a_configured_project_incomplete(env, capsys):
     run(env, Scripted({"チャンネル ID": "C0TEST123"}))
-    (env.target / ".agents/rules/agent-safety-rules.md").unlink()
+    (agy_settings.GLOBAL_RULES_DIR / "agent-safety-rules.md").unlink()
     out = _status(env, capsys)
     assert "[利用不可]" in out and "未設定（必須）: ルール" in out
 
@@ -696,8 +710,9 @@ def test_generated_files_are_committed_when_setup_ran_git_init(env, tmp_path, mo
     _git_identity(monkeypatch)
     other = tmp_path / "nogit"
     other.mkdir()
+    (other / ".gitignore").write_text("*.pyc\n")
     run(env, target=other)
-    assert _git(other, "status", "--porcelain", "--", ".agents").strip() == ""
+    assert _git(other, "status", "--porcelain", "--", ".gitignore").strip() == ""
     assert "set up agent rules" in _git(other, "log", "--oneline")
 
 
@@ -718,12 +733,16 @@ def test_existing_repo_commit_question_is_not_asked_when_nothing_is_uncommitted(
     assert not any("コミットしますか" in q for q in ask.asked)
 
 
-def test_tool_usage_rules_are_linked_next_to_the_safety_rules(env):
-    run(env)
-    link = env.target / ".agents/rules/tool-usage-rules.md"
-    assert link.is_symlink() and link.resolve() == (env.prefix / "tools/tool-usage-rules.md").resolve()
-    assert link.read_text().startswith("---\ntrigger: always_on\n---\n")
-    assert "write_file(" + str(link) not in json.dumps(settings(env))   # not a safety rule: the agent may replace the link
+def test_the_shared_rules_can_be_checked(env, capsys):
+    import check_rules
+    assert check_rules.main(["--prefix", str(env.prefix)]) == 0
+    marks = "AGY-RULES-SAFETY-LOADED AGY-RULES-TOOLS-LOADED"
+    said = lambda text: lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, text, "")
+    assert check_rules.check_loaded(env.prefix, run=said(marks))
+    assert not check_rules.check_loaded(env.prefix, run=said("AGY-RULES-TOOLS-LOADED"))
+    assert "読み込み NG  agent-safety-rules.md" in capsys.readouterr().out
+    (agy_settings.GLOBAL_RULES_DIR / "tool-usage-rules.md").unlink()
+    assert check_rules.main(["--prefix", str(env.prefix)]) == 1
 
 
 # --- credentials (tools/cred_run.py profiles) ---------------------------------------
@@ -1082,7 +1101,6 @@ def test_the_core_sets_a_project_up_without_asking_for_text_or_printing(env, cap
         project = setup_core.open_project(env.prefix, env.cfg, env.target.resolve())
         setup_core.place_files(Yes(), project, env.prefix, env.cfg)
     assert capsys.readouterr().out == "" and any("ルール" in l or "作成" in l for l in lines)
-    assert (env.target / ".agents/rules/agent-safety-rules.md").is_symlink()
     assert any("禁止する設定" in l for l in lines)                 # what the helper modules say too
     with pytest.raises(setup_core.SetupError):
         setup_core.open_project(env.prefix, env.cfg, env.prefix)

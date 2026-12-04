@@ -46,6 +46,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 import access  # noqa: E402
 import agy_acp  # noqa: E402
+import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
 import sandbox  # noqa: E402
 import run_log  # noqa: E402
@@ -2242,8 +2243,17 @@ def build_app() -> "tuple[App, Bridge]":
     for action_id, choice in BUTTON_ACTIONS.items():
         register(action_id, choice)
 
+    warn_about_global_rules(Path(__file__).resolve().parent)
     bridge.report_interrupted_runs()
     return app, bridge
+
+
+def warn_about_global_rules(prefix: Path) -> None:
+    """The shared rules are not a boundary, so the bridge runs without them, but says so."""
+    for name in agy_settings.SHARED_RULES:
+        problem = agy_settings.global_rule_problem(prefix, name)
+        if problem:
+            log.warning("the shared rule is not in place for this install: %s (run tools/install.py)", problem)
 
 
 def check_agy_available() -> None:

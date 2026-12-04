@@ -331,8 +331,33 @@ casual probing) fail clearly.
   directories is recommended too.
 - **Keep each project's allow list short.** Rules are prefix matches: `echo` also allows `echo x > file`, `cat` /
   `grep` / `tail` read anything, `agy` allows `agy --dangerously-skip-permissions ...`.
-- **The shared rules file** (`.agents/rules/agent-safety-rules.md`, linked by `tools/setup_agy_project.py`) tells the
-  agent, as "get permission before doing X", about what the sandbox cannot protect.
+- **The shared rules** (the safety rules `agent-safety-rules.md` and the tool-usage rules `tool-usage-rules.md`) tell
+  the agent, as "get permission before doing X", about what the sandbox cannot protect. See the next section.
+
+### Where the shared rules live
+
+`tools/install.py` places links to the files in the install location's `tools/` under `~/.gemini/config/rules/`
+(upgrading the install updates them). **agy does not read, as a rule, a symlink in a project's `.agents/rules/` that
+points outside the project** (confirmed with agy 1.5.23-1.5.24; regular files are read).
+
+- **agy run without the bridge (from a terminal, the web UI) reads them too.** The text is written to apply there as
+  well (items that concern only Slack say so). On a machine where you do not want that, delete the two links (the
+  bridge says so in its log at startup and runs without the rules).
+- If something else already has the name (a link to another install, a file put there by hand), it is left as it is
+  with a warning. Delete it and run `install.py` again to replace it. A link whose target is gone is replaced.
+- With a second install (for trials, say) only one of them can be linked. A bridge's sandbox shows only its own
+  install, so assume its agy cannot read a link pointing into the other one.
+- Links an earlier setup put in a project's `.agents/rules/` are removed when that project's setup is run again
+  (left in place, they are merely not read).
+
+To check:
+
+```sh
+<prefix>/.venv/bin/python <prefix>/tools/check_rules.py             # placement only (agy is not called)
+<prefix>/.venv/bin/python <prefix>/tools/check_rules.py --ask-agy   # asks agy for the passwords (uses the model once)
+```
+
+Correct placement does not guarantee agy still reads them after an update. **Run `--ask-agy` after updating agy.**
 
 ### Mermaid diagrams
 
