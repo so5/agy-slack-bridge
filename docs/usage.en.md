@@ -126,8 +126,11 @@ questions to Slack, and keeps the mapping from threads to conversation IDs.
 - **Follow-ups:** a reply in a thread that is running goes into the same conversation. A reply sent while a
   permission question is open is held by the bridge and passed on after the answer.
 - **No time limit.** After 10 minutes (`AGY_RUNNING_NOTICE_SEC`) the thread is told it is still running, with a stop
-  button. "実行を停止" (stop) tells agy to cancel, which also stops its background work; if agy has not stopped within
+  button. A permission question takes that button off the notice (the question has its own), and the time is counted
+  again from the answer. "実行を停止" (stop) tells agy to cancel, which also stops its background work; if agy has not stopped within
   30 s (`AGY_CANCEL_GRACE_SEC`) its processes are killed.
+  Once stopped, the "stop asked for" post is rewritten to "stopped" (a new post if something came in between).
+  Operations cut off by the stop are not reported as failures.
 - **Restarts:** stopping the bridge stops running agy processes. At the next start those threads are told.
 - The automatic re-sending after an empty reply, and the `AGY_TIMEOUT_SEC` cut-off, are gone.
 

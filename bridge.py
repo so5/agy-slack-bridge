@@ -178,6 +178,9 @@ _STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s)]+)\)")
 _HEADER_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _FILE_LINK_RE = re.compile(r"file://(/[^\s)>\]]+)")
+# A code span (kept as it is) or a markdown link to a local file, whose label may itself be code.
+_CODE_OR_FILE_LINK_RE = re.compile(r"(```.*?```|`[^`\n]*`)|!?\[((?:`[^`\n]*`|[^\]`\n])+)\]\(file://[^\s)]+\)", re.DOTALL)
+_CODE_PLACEHOLDER_RE = re.compile(r"\x00CODE(\d+)\x00")
 
 # Lets a *new* top-level Slack message graft onto an agy conversation that
 # already exists elsewhere (e.g. started in the Antigravity web UI), instead
@@ -262,6 +265,27 @@ def _normalize_fences(text: str) -> str:
     return _FENCE_RE.sub(repl, text)
 
 
+def _drop_file_links(text: str) -> str:
+    """Slack cannot open file:// links and shows their markup as it is: keep the label only."""
+    return _CODE_OR_FILE_LINK_RE.sub(lambda m: m.group(1) or m.group(2), text)
+
+
+def _restore_code(text: str, code_spans: "list[str]") -> str:
+    """Puts the code back. Slack leaves the backticks visible when inline code touches Japanese text,
+    so a space goes between them."""
+    def japanese(ch: str) -> bool:
+        return bool(ch) and not ch.isascii() and not ch.isspace()
+
+    def repl(m: "re.Match") -> str:
+        code = code_spans[int(m.group(1))]
+        if code.startswith("```"):
+            return code
+        before, after = text[max(m.start() - 1, 0):m.start()], text[m.end():m.end() + 1]
+        return (" " if japanese(before) else "") + code + (" " if japanese(after) else "")
+
+    return _CODE_PLACEHOLDER_RE.sub(repl, text)
+
+
 def markdown_to_mrkdwn(text: str) -> str:
     """Best-effort conversion of the GitHub-flavored Markdown agy returns
     into Slack's "mrkdwn" dialect, so bold/links/tables actually render
@@ -269,7 +293,7 @@ def markdown_to_mrkdwn(text: str) -> str:
     if not text:
         return text
 
-    text = _normalize_fences(text)
+    text = _drop_file_links(_normalize_fences(text))
     text = _convert_markdown_tables(text)
 
     # Protect code spans/blocks so the substitutions below don't mangle
@@ -300,10 +324,7 @@ def markdown_to_mrkdwn(text: str) -> str:
     for idx, content in enumerate(bolds):
         text = text.replace(f"\x00BOLD{idx}\x00", f"*{content}*")
 
-    for idx, code in enumerate(code_spans):
-        text = text.replace(f"\x00CODE{idx}\x00", code)
-
-    return text
+    return _restore_code(text, code_spans)
 
 
 # Slack "markdown" blocks render GFM as it is (tables, links, bold, lists) and are copy-pasteable;
@@ -1038,7 +1059,9 @@ class ThreadRun:
         self.held_until = 0.0
         self.pending: dict = {}         # request id -> permission question waiting for the owner
         self.stop_deadline: Optional[float] = None
-        self.stopped = False
+        self.stopped = False            # stop was asked for, and nothing has been sent to agy since
+        self.stop_post: "tuple[str, int] | None" = None     # (ts, post count) of "stop asked for"
+        self.post_count = 0
         self.first_handled = False
         self.buffer = ""
         self.paragraph_break = False
@@ -1085,19 +1108,22 @@ class ThreadRun:
                 response = self.client.chat_postMessage(channel=self.channel_id, thread_ts=self.thread_key,
                                                         text=text, blocks=attempt, **self.persona)
                 self.posted_since_notice = True
+                self.post_count += 1
                 self.next_status = 0.0          # Slack clears the status on a post
                 return (response or {}).get("ts") or "?"
             except Exception:
                 log.exception("failed to post to slack%s", " (with blocks)" if attempt else "")
         return None
 
-    def _update(self, ts: Optional[str], text: str, blocks: "list[dict] | None" = None) -> None:
+    def _update(self, ts: Optional[str], text: str, blocks: "list[dict] | None" = None) -> bool:
         if not ts or ts == "?":
-            return
+            return False
         try:
             self.client.chat_update(channel=self.channel_id, ts=ts, text=text, blocks=blocks or [])
         except Exception:
             log.exception("failed to update a slack message")
+            return False
+        return True
 
     def _mask(self, text: str) -> str:
         # Credential values the agent may have come across never go to Slack (tools/cred_profiles.py).
@@ -1127,7 +1153,7 @@ class ThreadRun:
             shown = raw
         text = self._mask(markdown_to_mrkdwn(shown))
         md_groups = None
-        normalized = _normalize_fences(shown)
+        normalized = _drop_file_links(_normalize_fences(shown))
         if _has_gfm_table(normalized):
             md_groups = _split_gfm(self._mask(normalized)) or None
         if text.strip():
@@ -1262,6 +1288,8 @@ class ThreadRun:
             if status == "failed" and call_id not in self.denied_calls:
                 output = update.get("rawOutput")
                 reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""
+                if self.stopped and "deny rule" not in reason.lower():
+                    return      # cut off by the stop: not something that went wrong
                 self.failures[call_id] = (update, reason.split("\nDo not attempt to circumvent")[0].strip()[:500])
             elif status == "completed":
                 command = (update.get("rawInput") or {}).get("CommandLine")
@@ -1324,6 +1352,7 @@ class ThreadRun:
             return
         self.pending[request_id] = {"rpc": rpc_id, "allow": allow, "reject": reject, "entry": entry,
                                     "shown": shown, "text": text, "ts": ts, "call": call_id}
+        self._retire_notice()       # the question has its own stop button
 
     def _on_decision(self, request_id: str, choice: str) -> None:
         question = self.pending.pop(request_id, None)
@@ -1347,6 +1376,7 @@ class ThreadRun:
         self._update(question["ts"], f"{outcome}: {shown}")
         self.next_status = 0.0
         self.last_post = time.monotonic()
+        self.next_notice = self.last_post + RUNNING_NOTICE_SEC      # the wait for the answer does not count
 
     def _expire_questions(self, label: str) -> None:
         for question in self.pending.values():
@@ -1366,9 +1396,21 @@ class ThreadRun:
             self.held = []
             self._post(":information_source: 渡す前だったメッセージは、agy に渡していません。必要なら送り直してください。")
         self.stop_deadline = time.monotonic() + CANCEL_GRACE_SEC
-        self.agy.notify("session/cancel", {"sessionId": self.session_id})
-        self._post(":octagonal_sign: 停止を指示しました。")
         self.stopped = True
+        self.agy.notify("session/cancel", {"sessionId": self.session_id})
+        self._flush()               # what the agent had said so far goes above the post about the stop
+        ts = self._post(":octagonal_sign: 停止を指示しました。")
+        self.stop_post = (ts, self.post_count) if ts else None
+
+    def _conclude_stop(self) -> None:
+        """The cancel is through. "stop asked for" becomes "stopped", unless something was posted
+        after it: then "stopped" is a post of its own, so the order stays readable."""
+        self._flush()
+        self._report_failures()     # what had failed before the stop
+        done = ":octagonal_sign: 停止しました。"
+        asked, self.stop_post = self.stop_post, None
+        if not (asked and asked[1] == self.post_count and self._update(asked[0], done)):
+            self._post(done)
 
     # --- the loop ---
     def _handle(self, event: tuple) -> None:
@@ -1399,6 +1441,7 @@ class ThreadRun:
         if self.stop_deadline is not None:
             if not self.outstanding:
                 self.stop_deadline = None       # cancelled; later messages go on as usual
+                self._conclude_stop()
             elif now >= self.stop_deadline:
                 log.error("agy did not answer session/cancel within %ss: killing it", CANCEL_GRACE_SEC)
                 self._flush()
@@ -1418,6 +1461,12 @@ class ThreadRun:
                 if not self.pending:        # a question has its own buttons, and is what is waited for
                     self._notice(now)
 
+    def _retire_notice(self) -> None:
+        """Takes the stop button off the "still running" notice; a later notice is a new post."""
+        if self.notice_ts:
+            self._update(self.notice_ts, ":hourglass_flowing_sand: （経過の通知）")
+            self.notice_ts = None
+
     def _notice(self, now: float) -> None:
         text = f":hourglass_flowing_sand: まだ実行中です（開始から {int((now - self.started) // 60)} 分）。"
         blocks = _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"run_{self.id}",
@@ -1425,7 +1474,7 @@ class ThreadRun:
         if self.notice_ts and not self.posted_since_notice:
             self._update(self.notice_ts, text, blocks)
             return
-        self._update(self.notice_ts, ":hourglass_flowing_sand: （経過の通知）")
+        self._retire_notice()
         self.notice_ts = self._post(text, blocks)
         self.posted_since_notice = False
 
@@ -1441,6 +1490,14 @@ class ThreadRun:
     def _finish_report(self) -> None:
         """What the person needs to know once the agent has nothing left to do."""
         self._flush()
+        self._report_failures()
+        if self.denied_note:
+            self._post(f":no_entry_sign: 操作を拒否したため、agy はここで止まりました: {self.denied_note}\n"
+                       "続ける場合は、このスレッドに返信して指示してください。")
+        elif not self.posted and not self.reported and not self.stopped:
+            self._post("(empty response)")
+
+    def _report_failures(self) -> None:
         if self.failures:
             lines, blocked = [], []
             for tool_call, reason in self.failures.values():
@@ -1452,14 +1509,8 @@ class ThreadRun:
                                       "実行できません:\n" + "\n".join(dict.fromkeys(blocked))))
             if lines:
                 self._post(self._mask(":x: 一部のツール実行が失敗しました:\n" + "\n".join(list(dict.fromkeys(lines))[:10])))
+            self.failures = {}
             self.reported = True
-        if self.denied_note:
-            self._post(f":no_entry_sign: 操作を拒否したため、agy はここで止まりました: {self.denied_note}\n"
-                       "続ける場合は、このスレッドに返信して指示してください。")
-        elif self.stopped:
-            self._post(":octagonal_sign: 停止しました。")
-        elif not self.posted and not self.reported:
-            self._post("(empty response)")
 
     def _run(self) -> None:
         try:

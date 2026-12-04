@@ -63,6 +63,9 @@ class Slack:
     def text(self):
         return "\n".join(p["text"] for p in self.posts)
 
+    def everything(self):
+        return "\n".join([self.text(), *(u["text"] for u in self.updates)])
+
     def buttons(self, action_id, n=0):
         found = [(p, e) for p in self.posts for b in p.get("blocks") or [] if b["type"] == "actions"
                  for e in b["elements"] if e["action_id"] == action_id]
@@ -342,7 +345,7 @@ def test_long_runs_are_announced_and_the_stop_button_cancels(world, monkeypatch)
     wait(lambda: "まだ実行中" in world.slack.text())
     world.click("run_stop")
     world.finished(thread)
-    assert world.received("session/cancel") and "停止しました" in world.slack.text()
+    assert world.received("session/cancel") and "停止しました" in world.slack.everything()
     assert "強制終了" not in world.slack.text()
     assert "この実行は終わりました" in world.slack.updates[-1]["text"]
 
@@ -351,7 +354,7 @@ def test_stop_cancels_a_waiting_question(world):
     thread = world.start("ask ls")
     world.click("run_stop")
     world.finished(thread)
-    assert world.answers() == ["cancelled"] and "停止しました" in world.slack.text()
+    assert world.answers() == ["cancelled"] and "停止しました" in world.slack.everything()
 
 
 def test_an_agent_that_ignores_cancel_is_killed(world, monkeypatch):
@@ -360,6 +363,58 @@ def test_an_agent_that_ignores_cancel_is_killed(world, monkeypatch):
     world.click("run_stop")
     world.finished(thread)
     assert "強制終了" in world.slack.text()
+
+
+def press_stop(world, thread):
+    world.run(thread).stop()
+
+
+def test_a_question_takes_over_the_notices_stop_button_and_restarts_its_clock(world, monkeypatch):
+    monkeypatch.setattr(bridge, "RUNNING_NOTICE_SEC", 1.0)
+    thread = world.start("later")
+    notice, _ = wait(lambda: world.slack.buttons("run_stop"))
+    world.message("終わった？", thread=thread)
+    wait(lambda: world.slack.buttons("perm_once"))
+    retired = wait(lambda: [u for u in world.slack.updates if u["ts"] == notice["ts"]])
+    assert retired[-1]["blocks"] == []
+    time.sleep(1.5)                                     # the notice's time passes while waiting
+    count = world.slack.text().count("まだ実行中")
+    clicked = time.monotonic()
+    world.click("perm_once")
+    wait(lambda: world.slack.text().count("まだ実行中") > count)
+    assert time.monotonic() - clicked >= 0.9
+
+
+def test_what_the_stop_cut_off_is_not_a_failure_and_the_stop_post_is_rewritten(world):
+    thread = world.start("running")
+    wait(lambda: world.received("session/prompt"))
+    press_stop(world, thread)
+    world.finished(thread)
+    assert "失敗しました" not in world.slack.text() and "停止しました" not in world.slack.text()
+    asked = [p for p in world.slack.posts if "停止を指示しました" in p["text"]]
+    assert [u["text"] for u in world.slack.updates if u["ts"] == asked[0]["ts"]] == [":octagonal_sign: 停止しました。"]
+
+
+def test_an_earlier_failure_is_still_listed_and_stopped_follows_it(world):
+    thread = world.start("failing")
+    wait(lambda: world.received("session/prompt"))
+    time.sleep(0.2)
+    press_stop(world, thread)
+    world.finished(thread)
+    texts = [p["text"] for p in world.slack.posts]
+    assert "early" in texts[-2] and "long" not in texts[-2] and "停止しました" in texts[-1]
+    assert world.slack.text().count("失敗しました") == 1
+
+
+def test_stopped_is_posted_when_the_stop_post_cannot_be_rewritten(world, monkeypatch):
+    def broken(**kw):
+        raise RuntimeError("cant_update_message")
+    monkeypatch.setattr(world.slack, "chat_update", broken)
+    thread = world.start("running")
+    wait(lambda: world.received("session/prompt"))
+    press_stop(world, thread)
+    world.finished(thread)
+    assert "停止しました" in world.slack.posts[-1]["text"]
 
 
 # --- what ends a run -----------------------------------------------------------------------

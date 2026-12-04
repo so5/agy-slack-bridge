@@ -59,6 +59,10 @@ class Session:
         if self.waiting:          # a follow-up supersedes the open turn, which carries on in this one
             _, earlier, kind = self.waiting
             self.end(earlier)
+            if kind == "later":         # the follow-up leads to a question, and the turn goes on after it
+                self.ask(prompt_id, {"toolCallId": "call_later", "name": "run_command", "kind": "execute",
+                                     "title": "stay", "rawInput": {"CommandLine": "cat out"}})
+                return
             self.say(f"追加を受けた: {text}")
             if kind == "background":
                 self.say(" 裏の処理も完了")
@@ -77,7 +81,13 @@ class Session:
         elif word == "write":
             self.ask(prompt_id, {**call, "name": "write_file", "kind": "edit", "title": rest,
                                  "rawInput": {"Path": rest, "Content": "hello"}})
-        elif word in ("background", "slow", "stuck"):
+        elif word in ("running", "failing"):      # a command that is running when the stop arrives
+            if word == "failing":
+                self.update(sessionUpdate="tool_call_update", status="failed", name="run_command",
+                            toolCallId="call_early", kind="execute", rawInput={"CommandLine": "early"},
+                            rawOutput="exit status 1")
+            self.waiting = ("open", prompt_id, "command")
+        elif word in ("background", "slow", "stuck", "later"):
             if word == "background":
                 self.say("開始した")
             self.waiting = ("open", prompt_id, word)
@@ -110,6 +120,9 @@ class Session:
             self.end(prompt_id, "cancelled")
         elif outcome["optionId"] == "allow":
             self.update(sessionUpdate="tool_call_update", status="completed", **tool)
+            if tool.get("title") == "stay":
+                self.waiting = ("open", prompt_id, "slow")
+                return
             self.say("実行した")
             self.end(prompt_id)
         else:
@@ -136,6 +149,10 @@ class Session:
         elif method == "session/cancel":
             if self.waiting and self.waiting[0] == "open" and self.waiting[2] != "stuck":
                 prompt_id = self.waiting[1]
+                if self.waiting[2] == "command":
+                    self.update(sessionUpdate="tool_call_update", status="failed", name="run_command",
+                                toolCallId="call_cut", kind="execute", rawInput={"CommandLine": "long"},
+                                rawOutput="Command was terminated by signal or canceled")
                 self.waiting = None
                 self.end(prompt_id, "cancelled")
         elif method is None and self.waiting and "result" in message:

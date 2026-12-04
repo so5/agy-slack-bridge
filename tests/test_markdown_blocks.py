@@ -1,3 +1,5 @@
+import pytest
+
 import bridge
 
 TABLE = "| 名前 | 値 |\n|---|---|\n| あ | **1** |\n| い | [x](http://e) |"
@@ -61,3 +63,15 @@ def test_several_posts_keep_buttons_on_the_last():
     posts = bridge._reply_posts("fb", buttons, ["A", "B"], "")
     assert posts[0][1] == [{"type": "markdown", "text": "A"}]
     assert posts[1][1] == buttons and posts[1][0]
+
+
+@pytest.mark.parametrize("raw,shown", [
+    ("[long.py](file:///p/long.py)を実行", "long.pyを実行"),
+    ("[`long.py`](file:///p/long.py)を実行", "`long.py` を実行"),
+    ("結果は`out.txt`に出ます", "結果は `out.txt` に出ます"),
+    ("run `a b` now", "run `a b` now"),
+    ("`[x](file:///p)`", "`[x](file:///p)`"),
+    ("[doc](https://example.com/d)", "<https://example.com/d|doc>"),
+])
+def test_file_links_and_code_next_to_japanese(raw, shown):
+    assert bridge.markdown_to_mrkdwn(raw) == shown
