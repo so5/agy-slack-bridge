@@ -142,7 +142,8 @@ questions to Slack, and keeps the mapping from threads to conversation IDs.
 While a run is going, the bridge records what agy does (commands, file edits, MCP calls) in its state database. When
 stopping or restarting the bridge cuts a run off, the next start does this in the thread:
 
-1. **Posts the list of operations** (without calling agy): ✅ done / ❌ failed / ⏳ completion not confirmed /
+1. **Posts the list of operations** (without calling agy): ✅ done / ⚠️ exit code other than 0 (shown with the code; not
+   necessarily a failure, as with `grep` finding nothing) / ❌ failed / ⏳ completion not confirmed /
    ✋ waiting for permission (not run) / 🚫 refused. Progress inside one script, and the output of a running command,
    are not known. An operation that ends at once may, rarely, be missing.
 2. **agy checks the state.** Once per interruption, one thread at a time. In this check:

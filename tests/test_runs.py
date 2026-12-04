@@ -508,6 +508,7 @@ def test_a_run_cut_off_by_a_restart_says_what_was_done_once(world, monkeypatch):
     world.bridge.report_interrupted_runs()
     (notice,) = after_restart(world)
     assert "✅ `step-a`" in notice and "❌ `step-b`" in notice and "⏳ `step-c`" in notice
+    assert "⚠️ `step-x` (終了コード 3)" in notice
     assert world.slack.posts[-1]["thread_ts"] == thread
 
 

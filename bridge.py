@@ -1410,7 +1410,8 @@ class ThreadRun:
         elif kind in ("tool_call", "tool_call_update"):
             self.paragraph_break = True
             call_id, status = update.get("toolCallId"), update.get("status")
-            self._record(call_id, update, {"completed": run_log.DONE, "failed": run_log.FAILED}.get(status, run_log.STARTED))
+            self._record(call_id, update, run_log.completed_status(update.get("rawOutput")) if status == "completed"
+                         else run_log.FAILED if status == "failed" else run_log.STARTED)
             if status == "failed" and call_id not in self.denied_calls:
                 output = update.get("rawOutput")
                 reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""

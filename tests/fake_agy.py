@@ -76,13 +76,15 @@ class Session:
             if word == "ask":
                 self.say("分かっていること。")
         call = {"toolCallId": f"call_{uuid.uuid4().hex[:8]}"}
-        if word == "steps":         # one operation done, one failed, one still running
-            for command, status in (("step-a", "completed"), ("step-b", "failed"), ("step-c", None)):
+        if word == "steps":         # done, exited non-zero (completed, as agy reports it), failed, still running
+            for command, status, code in (("step-a", "completed", 0), ("step-x", "completed", 3),
+                                          ("step-b", "failed", None), ("step-c", None, None)):
                 op = {"toolCallId": command, "name": "run_command", "kind": "execute",
                       "rawInput": {"CommandLine": command}}
                 self.update(sessionUpdate="tool_call", status="in_progress", **op)
                 if status:
-                    self.update(sessionUpdate="tool_call_update", status=status, **op)
+                    output = {} if code is None else {"rawOutput": {"output": "", "exit_code": code}}
+                    self.update(sessionUpdate="tool_call_update", status=status, **op, **output)
             self.say("実行中")
             self.waiting = ("open", prompt_id, "slow")
         elif word == "ask":

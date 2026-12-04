@@ -6,15 +6,24 @@
 
 STARTED, WAITING, DONE, FAILED, DENIED = "started", "waiting", "done", "failed", "denied"
 _MARKS = {DONE: "✅", FAILED: "❌", STARTED: "⏳", WAITING: "✋", DENIED: "🚫"}
-_LEGEND = "✅ 完了 / ❌ 失敗 / ⏳ 完了を確認できていない / ✋ 許可待ち（未実行） / 🚫 拒否"
+_EXIT = "exit:"      # done, with an exit code other than 0 (`exit:3`). Not a failure as such: grep, diff
+_LEGEND = ("✅ 完了 / ⚠️ 終了コードが 0 以外（失敗とは限らない） / ❌ 失敗 / ⏳ 完了を確認できていない / "
+           "✋ 許可待ち（未実行） / 🚫 拒否")
 MAX_LISTED = 30
 MAX_LINE = 150
+
+
+def completed_status(raw_output) -> str:
+    """The status of an operation agy reports as completed: a command that exited non-zero is
+    reported as completed too, with the code in its output."""
+    code = raw_output.get("exit_code") if isinstance(raw_output, dict) else None
+    return f"{_EXIT}{code}" if isinstance(code, int) and code != 0 else DONE
 
 
 def merged_status(old: "str | None", new: str) -> str:
     """通知で届いた状態 `new` を、記録済みの `old` に重ねる。後から届く途中の通知で、結果や、
     ブリッジだけが知っていること(許可待ち・拒否)を消さない。"""
-    if old is None or new == DONE:
+    if old is None or new == DONE or new.startswith(_EXIT):
         return new
     if new == STARTED:
         return old
@@ -32,7 +41,10 @@ def lines(ops: "list[tuple[str, str]]") -> "list[str]":
         text = " ".join(describe.split()).replace("`", "'")
         if len(text) > MAX_LINE:
             text = text[:MAX_LINE] + "…"
-        out.append(f"{_MARKS.get(status, '⏳')} `{text}`")
+        if status.startswith(_EXIT):
+            out.append(f"⚠️ `{text}` (終了コード {status[len(_EXIT):]})")
+        else:
+            out.append(f"{_MARKS.get(status, '⏳')} `{text}`")
     return out
 
 
