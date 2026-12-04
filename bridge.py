@@ -21,6 +21,7 @@ event subscriptions) and docs/install.md (install, systemd unit) for setup.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -36,7 +37,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 from slack_bolt import App
@@ -551,6 +552,11 @@ class ThreadStore:
                 message_ts TEXT,
                 UNIQUE (channel_id, thread_ts)
             )""",
+            """CREATE TABLE IF NOT EXISTS received_files (
+                project_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                PRIMARY KEY (project_id, sha256)
+            )""",
             """CREATE TABLE IF NOT EXISTS temp_grants (
                 conversation_id TEXT NOT NULL,
                 entry TEXT NOT NULL,
@@ -592,6 +598,13 @@ class ThreadStore:
     def has_grant(self, conversation_id: str, entry: str) -> bool:
         return bool(self._read("SELECT 1 FROM conversation_grants WHERE conversation_id=? AND entry=?",
                                (conversation_id, entry)))
+
+    # What came in as attachments, by content: it is not sent back unless it has changed.
+    def add_received(self, project_id: str, sha256: str) -> None:
+        self._write("INSERT OR IGNORE INTO received_files (project_id, sha256) VALUES (?, ?)", (project_id, sha256))
+
+    def was_received(self, project_id: str, sha256: str) -> bool:
+        return bool(self._read("SELECT 1 FROM received_files WHERE project_id=? AND sha256=?", (project_id, sha256)))
 
     def begin_run(self, channel_id: str, thread_ts: str) -> None:
         self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
@@ -847,7 +860,8 @@ def _stays_inside(path: Path, root: Path) -> bool:
     return base in real.parents
 
 
-def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tuple[Optional[str], Optional[str]]:
+def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
+                            received: "Optional[Callable[[str], None]]" = None) -> tuple[Optional[str], Optional[str]]:
     """Downloads a message's Slack attachments into this project's
     `inbox/<thread>/` directory so agy can read them as ordinary workspace
     files. Returns (note for agy's prompt, notice for the Slack thread); the
@@ -892,6 +906,8 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tu
             fd = os.open(dest_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
+            if received:
+                received(hashlib.sha256(data).hexdigest())
             saved.append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
         except Exception:
             log.exception("failed to download Slack attachment %s", name)
@@ -915,7 +931,16 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str) -> tu
     return agent_note, notice
 
 
-def _extract_uploadable_files(response_text: str, project_id: str, conversation_id: str) -> list[Path]:
+# Files that steer the agent: editing one is no reason to send it to the thread.
+AGENT_CONFIG_NAMES = ("AGENTS.md", "GEMINI.md")
+
+
+def _is_agent_config(path: Path) -> bool:
+    return path.name in AGENT_CONFIG_NAMES or ".agents" in path.parts
+
+
+def _extract_uploadable_files(response_text: str, project_id: str, conversation_id: str,
+                              was_received: "Optional[Callable[[str], bool]]" = None) -> list[Path]:
     """Finds file:// links in agy's response (e.g. "generated this chart:
     file:///.../chart.png") that point at real, safely-scoped local files,
     so the bridge can upload them to Slack directly instead of leaving a
@@ -926,7 +951,9 @@ def _extract_uploadable_files(response_text: str, project_id: str, conversation_
       conversation's own brain/artifact directory - never an arbitrary
       absolute path, which could otherwise leak something sensitive
       elsewhere on the box if a response ever named one;
-    - must actually exist, be a plain file, and be under the size cap.
+    - must actually exist, be a plain file, and be under the size cap;
+    - not a file that steers the agent (AGENTS.md, GEMINI.md, .agents/), and not something
+      that came in as an attachment and still has the same content (`was_received`).
     """
     roots = []
     proj_root = _project_root(project_id)
@@ -953,8 +980,14 @@ def _extract_uploadable_files(response_text: str, project_id: str, conversation_
             continue
         if not any(p == root or root in p.parents for root in roots):
             continue
+        if _is_agent_config(Path(os.path.normpath(raw))) or _is_agent_config(p):
+            log.info("not uploading a file that steers the agent: %s", p)
+            continue
         try:
             if not p.is_file() or p.stat().st_size > UPLOAD_MAX_BYTES:
+                continue
+            if was_received and was_received(hashlib.sha256(p.read_bytes()).hexdigest()):
+                log.info("not sending back an attachment as it came in: %s", p)
                 continue
         except OSError:
             continue
@@ -1276,8 +1309,9 @@ class ThreadRun:
                 self._post(post_text, blocks)
         self.posted = True
         self.last_post = time.monotonic()
-        uploads = [(p, p.name) for p in _extract_uploadable_files(raw, self.project_id, self.conversation_id)
-                   if p not in self.uploaded]
+        found = _extract_uploadable_files(raw, self.project_id, self.conversation_id,
+                                          lambda digest: self.store.was_received(self.project_id, digest))
+        uploads = [(p, p.name) for p in found if p not in self.uploaded]
         for path, title in uploads + [(p, "diagram") for p in images]:
             self.uploaded.add(path)
             try:
@@ -2008,7 +2042,8 @@ class Bridge:
 
         log.info("incoming text=%r channel=%s thread_key=%s%s", text, channel_id, thread_key,
                  f" (resume {conversation_id})" if conversation_id else "")
-        attachment_note, attachment_notice = _save_slack_attachments(event, project_id, thread_key)
+        attachment_note, attachment_notice = _save_slack_attachments(
+            event, project_id, thread_key, lambda digest: self.store.add_received(project_id, digest))
         if attachment_note:
             text = f"{text}\n\n{attachment_note}".strip()
         if attachment_notice:

@@ -95,7 +95,10 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   `~/.gemini/antigravity-cli/brain/<id>/` artifact directory - deliberately
   not "any absolute path agy happens to mention," to avoid ever turning a
   response into a way to exfiltrate an arbitrary file elsewhere on the box.
-  Capped at 20MB and 5 files per reply.
+  Capped at 20MB and 5 files per reply. These are not uploaded even when a reply links them:
+  - the files that steer the agent (`AGENTS.md`, `GEMINI.md`, anything under `.agents/`);
+  - a file received as an attachment whose content is still what came in (copies elsewhere included;
+    once changed, it is uploaded).
 - A fenced block agy tagged with a non-code language (` ```markdown `,
   ` ```text `, or no tag at all) isn't really code - Slack's mrkdwn code
   blocks don't support a language tag anyway, so it used to show up as a

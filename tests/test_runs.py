@@ -1,5 +1,6 @@
 """Runs over `agy acp` (against tests/fake_agy.py): permissions, streaming, follow-ups, stop,
 conversations, and who the bridge reacts to."""
+import io
 import json
 import sys
 import threading
@@ -711,6 +712,35 @@ def test_an_investigation_cut_off_by_a_restart_only_brings_the_buttons_back(worl
     world.bridge.follow_up_interruptions()
     assert len(world.calls()) == calls and "調査が途中で止まりました" in world.slack.posts[-1]["text"]
     assert world.store.interruptions()[0]["ops"] == record["ops"]
+
+
+def test_attachments_as_received_and_agent_files_are_not_sent_back(world, monkeypatch):
+    class Response(io.BytesIO):
+        pass
+
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "x")
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", lambda req, timeout: Response(b"received"))
+    note, _ = bridge._save_slack_attachments(
+        {"files": [{"name": "in.txt", "url_private": "https://files.slack.com/in.txt"}]}, "p1", "1.0",
+        lambda digest: world.store.add_received("p1", digest))
+    assert "inbox/1.0/in.txt" in note
+    root = world.root
+    files = {"copy.txt": "received", "edited.txt": "received and changed", "AGENTS.md": "a", "sub/GEMINI.md": "g",
+             ".agents/rules/r.md": "r", "summary.txt": "s"}
+    for name, content in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content)
+    (root / "alias.md").symlink_to(root / "AGENTS.md")
+
+    def found(*names):
+        text = " ".join(f"[x](file://{root}/{n})" for n in names)
+        return [p.name for p in bridge._extract_uploadable_files(
+            text, "p1", "c", lambda digest: world.store.was_received("p1", digest))]
+
+    assert found("inbox/1.0/in.txt", "copy.txt", "AGENTS.md", "sub/GEMINI.md", ".agents/rules/r.md") == []
+    assert found("alias.md", "edited.txt", "summary.txt") == ["edited.txt", "summary.txt"]
+    (root / "inbox/1.0/in.txt").write_text("fixed in place")
+    assert found("inbox/1.0/in.txt") == ["in.txt"]
 
 
 def test_no_restart_notice_into_a_channel_with_others(world):
