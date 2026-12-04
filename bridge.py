@@ -47,6 +47,7 @@ import access  # noqa: E402
 import agy_acp  # noqa: E402
 import cred_profiles  # noqa: E402
 import sandbox  # noqa: E402
+import run_log  # noqa: E402
 from agy_acp import kill_process_tree as _kill_process_tree  # noqa: E402
 
 logging.basicConfig(
@@ -532,6 +533,24 @@ class ThreadStore:
                 started_at TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (channel_id, thread_ts)
             )""",
+            """CREATE TABLE IF NOT EXISTS run_ops (
+                channel_id TEXT NOT NULL,
+                thread_ts TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                describe TEXT NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (channel_id, thread_ts, call_id)
+            )""",
+            """CREATE TABLE IF NOT EXISTS interruptions (
+                token TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                thread_ts TEXT NOT NULL,
+                ops TEXT NOT NULL,
+                state TEXT NOT NULL,
+                message_ts TEXT,
+                UNIQUE (channel_id, thread_ts)
+            )""",
             """CREATE TABLE IF NOT EXISTS temp_grants (
                 conversation_id TEXT NOT NULL,
                 entry TEXT NOT NULL,
@@ -575,19 +594,92 @@ class ThreadStore:
                                (conversation_id, entry)))
 
     def begin_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("INSERT OR REPLACE INTO active_runs (channel_id, thread_ts) VALUES (?, ?)",
                     (channel_id, thread_ts))
 
     def end_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("DELETE FROM active_runs WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
 
-    def take_interrupted_runs(self) -> "list[tuple[str, str]]":
-        """Runs that never ended (the bridge stopped under them). Returned once."""
+    def active_runs(self) -> "list[tuple[str, str]]":
+        return [(r[0], r[1]) for r in self._read("SELECT channel_id, thread_ts FROM active_runs")]
+
+    def record_op(self, channel_id: str, thread_ts: str, call_id: str, describe: str, status: str,
+                  force: bool = False) -> None:
+        """One operation of the running agent. `force`: the bridge's own knowledge (a question
+        answered), which replaces what is there."""
         with self._lock:
-            rows = self._conn.execute("SELECT channel_id, thread_ts FROM active_runs").fetchall()
-            self._conn.execute("DELETE FROM active_runs")
+            row = self._conn.execute(
+                "SELECT seq, describe, status FROM run_ops WHERE channel_id=? AND thread_ts=? AND call_id=?",
+                (channel_id, thread_ts, call_id)).fetchone()
+            if row:
+                seq, describe = row[0], describe or row[1]
+                status = status if force else run_log.merged_status(row[2], status)
+            else:
+                seq = self._conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM run_ops WHERE channel_id=? "
+                                         "AND thread_ts=?", (channel_id, thread_ts)).fetchone()[0]
+            self._conn.execute("INSERT OR REPLACE INTO run_ops VALUES (?, ?, ?, ?, ?, ?)",
+                               (channel_id, thread_ts, call_id, seq, describe, status))
             self._conn.commit()
-        return [(r[0], r[1]) for r in rows]
+
+    # An interruption: a run that never ended. state: new (not announced) -> listed (announced,
+    # not checked) -> checking -> offered (buttons). Each step is taken once, whatever restarts.
+    def interrupt_active_runs(self) -> None:
+        """Turns the runs the bridge stopped under into interruptions, with what they had done."""
+        with self._lock:
+            for channel_id, thread_ts in self._conn.execute(
+                    "SELECT channel_id, thread_ts FROM active_runs").fetchall():
+                ops = self._conn.execute(
+                    "SELECT describe, status FROM run_ops WHERE channel_id=? AND thread_ts=? ORDER BY seq",
+                    (channel_id, thread_ts)).fetchall()
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO interruptions (token, channel_id, thread_ts, ops, state) "
+                    "VALUES (?, ?, ?, ?, 'new')",
+                    (uuid.uuid4().hex[:16], channel_id, thread_ts, json.dumps(ops, ensure_ascii=False)))
+            self._conn.execute("DELETE FROM active_runs")
+            self._conn.execute("DELETE FROM run_ops")
+            self._conn.commit()
+
+    _INTERRUPTION = "SELECT token, channel_id, thread_ts, ops, state, message_ts FROM interruptions"
+
+    @staticmethod
+    def _interruption(row) -> dict:
+        return {"token": row[0], "channel": row[1], "thread": row[2],
+                "ops": [tuple(o) for o in json.loads(row[3])], "state": row[4], "message_ts": row[5]}
+
+    def interruptions(self) -> "list[dict]":
+        return [self._interruption(r) for r in self._read(self._INTERRUPTION + " ORDER BY rowid")]
+
+    def advance_interruption(self, token: str, before: str, after: str) -> bool:
+        """False when it is no longer in `before` (dropped by a reply, or already taken)."""
+        with self._lock:
+            done = self._conn.execute("UPDATE interruptions SET state=? WHERE token=? AND state=?",
+                                      (after, token, before)).rowcount
+            self._conn.commit()
+        return bool(done)
+
+    def set_interruption_message(self, token: str, message_ts: str) -> bool:
+        with self._lock:
+            done = self._conn.execute("UPDATE interruptions SET message_ts=? WHERE token=?",
+                                      (message_ts, token)).rowcount
+            self._conn.commit()
+        return bool(done)
+
+    def _take(self, where: str, args: tuple) -> "dict | None":
+        with self._lock:
+            row = self._conn.execute(f"{self._INTERRUPTION} WHERE {where}", args).fetchone()
+            if row:
+                self._conn.execute("DELETE FROM interruptions WHERE token=?", (row[0],))
+                self._conn.commit()
+        return self._interruption(row) if row else None
+
+    def drop_interruption(self, channel_id: str, thread_ts: str) -> "dict | None":
+        return self._take("channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+
+    def take_offer(self, token: str, channel_id: str) -> "dict | None":
+        """The interruption a button is about. Returned once: a second press gets None."""
+        return self._take("token=? AND channel_id=? AND state='offered'", (token, channel_id))
 
     def take_temp_grants(self) -> "list[tuple[str, str]]":
         """(project_id, entry) of one-time grants an earlier version wrote into project permission
@@ -867,11 +959,12 @@ def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
     return tail[-max_chars:]
 
 
-def _sandboxed(cmd: list, root: Optional[Path], sandbox_cfg: Optional[dict]) -> list:
+def _sandboxed(cmd: list, root: Optional[Path], sandbox_cfg: Optional[dict], read_only: bool = False) -> list:
     """agy's command wrapped in bwrap (tools/sandbox.py). Raises sandbox.SandboxError: agy is
     never run without it."""
     return sandbox.wrap(cmd, root, sandbox_cfg, prefix=Path(__file__).resolve().parent,
-                        config_dir=CONFIG_PATH.resolve().parent, state_db=STATE_PATH.resolve())
+                        config_dir=CONFIG_PATH.resolve().parent, state_db=STATE_PATH.resolve(),
+                        read_only=read_only)
 
 
 SANDBOX_FAILED_PREFIX = "隔離(bwrap)を用意できないため agy を実行しません"
@@ -929,6 +1022,12 @@ def _button(label: str, action_id: str, value: dict, style: Optional[str] = None
     if style:
         button["style"] = style
     return button
+
+
+def _resume_blocks(text: str, token: str) -> list[dict]:
+    value = {"req": token}
+    return _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"resume_{token}", "elements": [
+        _button("再実行する", "resume_rerun", value, "primary"), _button("終了する", "resume_end", value)]}]
 
 
 def _permission_blocks(text: str, run_id: str, request_id: str, entry: Optional[str]) -> list[dict]:
@@ -1076,6 +1175,7 @@ class ThreadRun:
         self.started = self.last_post = time.monotonic()
         self.next_notice = self.started + RUNNING_NOTICE_SEC
         self.notice_ts: Optional[str] = None
+        self.notice_text = ""
         self.posted_since_notice = False
         self.next_status = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -1193,12 +1293,12 @@ class ThreadRun:
 
         # relaxed: agy asks nothing. The boundary is the sandbox, which both modes run in.
         cmd = [AGY_BIN, "acp"] + (["--dangerously-skip-permissions"] if self.relaxed else [])
-        servers, problems = agy_acp.load_mcp_servers(root)
+        servers, problems = self._mcp_servers(root)
         if problems:
             self._post(":warning: MCP の設定の一部を使えません:\n" + "\n".join(f"- {p}" for p in problems))
         self.mcp_names = [s["name"] for s in servers]
         log.info("starting agy acp for project=%s conversation=%s", self.project_id, conversation_id)
-        self.agy = agy_acp.AcpClient(_sandboxed(cmd, root, self.cfg.get("sandbox")), cwd=str(root))
+        self.agy = agy_acp.AcpClient(self._wrap(cmd, root), cwd=str(root))
         self.agy.call("initialize", {"protocolVersion": agy_acp.PROTOCOL_VERSION, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         # Loading replays the conversation's history as updates, all before the response: nothing
@@ -1208,16 +1308,41 @@ class ThreadRun:
                                                  "mcpServers": servers}, on_result=listen)
         self.session_id = conversation_id
         self.store.put(self.channel_id, self.thread_key, conversation_id, self.project_id)
-        if not self.relaxed:
-            try:
-                self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "accept-edits"})
-            except agy_acp.AcpError as exc:     # stays in the mode that asks more
-                log.warning("session/set_mode accept-edits failed: %s", exc)
+        self._set_mode()
         model_id, problem = agy_acp.resolve_model(session, self.model, self.effort)
         if problem:
             raise ModelUnavailable(problem)
         if model_id:
             self.agy.call("session/set_model", {"sessionId": self.session_id, "modelId": model_id})
+
+    # what a check after a restart (CheckRun) does differently
+    def _mcp_servers(self, root: Path) -> "tuple[list, list[str]]":
+        return agy_acp.load_mcp_servers(root)
+
+    def _wrap(self, cmd: list, root: Path) -> list:
+        return _sandboxed(cmd, root, self.cfg.get("sandbox"))
+
+    def _set_mode(self) -> None:
+        if not self.relaxed:
+            try:
+                self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "accept-edits"})
+            except agy_acp.AcpError as exc:     # stays in the mode that asks more
+                log.warning("session/set_mode accept-edits failed: %s", exc)
+
+    def _mark_begin(self) -> None:
+        self.store.begin_run(self.channel_id, self.thread_key)
+
+    def _mark_end(self) -> None:
+        self.store.end_run(self.channel_id, self.thread_key)
+
+    def _record(self, call_id: Optional[str], tool_call: dict, status: str, force: bool = False) -> None:
+        """Keeps what the agent does, to tell it after a restart without asking the agent."""
+        if not call_id or SHUTTING_DOWN.is_set():
+            return      # what agy says while being stopped is not how the operation ended
+        describe = ""
+        if tool_call.get("name"):
+            describe = self._mask(agy_acp.describe_permission(tool_call, self.mcp_names)[1])
+        self.store.record_op(self.channel_id, self.thread_key, call_id, describe, status, force)
 
     def _send_prompt(self, text: str) -> None:
         token = uuid.uuid4().hex
@@ -1285,6 +1410,7 @@ class ThreadRun:
         elif kind in ("tool_call", "tool_call_update"):
             self.paragraph_break = True
             call_id, status = update.get("toolCallId"), update.get("status")
+            self._record(call_id, update, {"completed": run_log.DONE, "failed": run_log.FAILED}.get(status, run_log.STARTED))
             if status == "failed" and call_id not in self.denied_calls:
                 output = update.get("rawOutput")
                 reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""
@@ -1329,6 +1455,7 @@ class ThreadRun:
             asked = _REFUSAL_ASKED.setdefault(self.conversation_id, set())
             if entry in asked:
                 self.denied_calls.add(call_id)
+                self._record(call_id, tool_call, run_log.DENIED, force=True)
                 self._answer(rpc_id, reject)
                 self._flush()
                 self.denied_note = shown
@@ -1347,11 +1474,13 @@ class ThreadRun:
         if ts is None:              # nobody can answer it: refuse
             self.denied_calls.add(call_id)
             self.denied_note = shown
+            self._record(call_id, tool_call, run_log.DENIED, force=True)
             self._answer(rpc_id, reject)
             self._post(f":x: 許可の確認を Slack に出せなかったため、拒否しました: {shown[:500]}")
             return
         self.pending[request_id] = {"rpc": rpc_id, "allow": allow, "reject": reject, "entry": entry,
                                     "shown": shown, "text": text, "ts": ts, "call": call_id}
+        self._record(call_id, tool_call, run_log.WAITING, force=True)
         self._retire_notice()       # the question has its own stop button
 
     def _on_decision(self, request_id: str, choice: str) -> None:
@@ -1363,12 +1492,14 @@ class ThreadRun:
             _remember_user_denial(self.conversation_id, [entry])
             self.denied_calls.add(question["call"])
             self.denied_note = shown
+            self._record(question["call"], {}, run_log.DENIED, force=True)
             self._answer(question["rpc"], question["reject"])
             outcome = ":no_entry_sign: 拒否しました"
         else:
             _forget_user_denial(self.conversation_id, [entry])
             if choice == "conversation" and entry:
                 self.store.add_grant(self.conversation_id, entry)
+            self._record(question["call"], {}, run_log.STARTED, force=True)
             self._answer(question["rpc"], question["allow"])
             outcome = ":white_check_mark: " + ("この会話では許可しました" if choice == "conversation" and entry
                                                else "今回だけ許可しました")
@@ -1399,7 +1530,12 @@ class ThreadRun:
         self.stopped = True
         self.agy.notify("session/cancel", {"sessionId": self.session_id})
         self._flush()               # what the agent had said so far goes above the post about the stop
-        ts = self._post(":octagonal_sign: 停止を指示しました。")
+        asked = ":octagonal_sign: 停止を指示しました。"
+        if self.notice_ts and not self.posted_since_notice and self._update(self.notice_ts, asked):
+            ts, self.notice_ts = self.notice_ts, None       # the notice is the last post: it becomes this one
+        else:
+            self._retire_notice()
+            ts = self._post(asked)
         self.stop_post = (ts, self.post_count) if ts else None
 
     def _conclude_stop(self) -> None:
@@ -1407,10 +1543,11 @@ class ThreadRun:
         after it: then "stopped" is a post of its own, so the order stays readable."""
         self._flush()
         self._report_failures()     # what had failed before the stop
-        done = ":octagonal_sign: 停止しました。"
+        done = f":octagonal_sign: 停止しました（{int((time.monotonic() - self.started) // 60)} 分）。"
         asked, self.stop_post = self.stop_post, None
         if not (asked and asked[1] == self.post_count and self._update(asked[0], done)):
             self._post(done)
+        self.next_notice = time.monotonic() + RUNNING_NOTICE_SEC
 
     # --- the loop ---
     def _handle(self, event: tuple) -> None:
@@ -1458,13 +1595,14 @@ class ThreadRun:
             self._status(now)
             if now >= self.next_notice:
                 self.next_notice = now + RUNNING_NOTICE_SEC
-                if not self.pending:        # a question has its own buttons, and is what is waited for
+                if not self.pending and self.stop_deadline is None:     # a question has its own buttons
                     self._notice(now)
 
     def _retire_notice(self) -> None:
-        """Takes the stop button off the "still running" notice; a later notice is a new post."""
+        """Takes the stop button off the "still running" notice, whose text (how long it had been)
+        stays; a later notice is a new post."""
         if self.notice_ts:
-            self._update(self.notice_ts, ":hourglass_flowing_sand: （経過の通知）")
+            self._update(self.notice_ts, self.notice_text)
             self.notice_ts = None
 
     def _notice(self, now: float) -> None:
@@ -1472,9 +1610,11 @@ class ThreadRun:
         blocks = _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"run_{self.id}",
                                                    "elements": [_button("実行を停止", "run_stop", {"run": self.id}, "danger")]}]
         if self.notice_ts and not self.posted_since_notice:
+            self.notice_text = text
             self._update(self.notice_ts, text, blocks)
             return
         self._retire_notice()
+        self.notice_text = text
         self.notice_ts = self._post(text, blocks)
         self.posted_since_notice = False
 
@@ -1516,7 +1656,7 @@ class ThreadRun:
         try:
             if self.after:
                 self.after.done.wait()
-            self.store.begin_run(self.channel_id, self.thread_key)
+            self._mark_begin()
             self.started = self.last_post = time.monotonic()
             self.next_notice = self.started + RUNNING_NOTICE_SEC
             self._status(self.started)
@@ -1579,9 +1719,67 @@ class ThreadRun:
                                                         status="")
             except Exception:
                 log.debug("failed to clear assistant status", exc_info=True)
-            self.store.end_run(self.channel_id, self.thread_key)
+            self._mark_end()
         self.registry.remove(self)
         self.done.set()
+
+
+class CheckRun(ThreadRun):
+    """The look at what an interrupted run had done, started by the bridge with nobody asking: in
+    both permission modes agy asks, the project is read-only, there are no MCP servers, and whatever
+    was not allowed before is refused. It takes no messages: a reply gets a run of its own."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.relaxed = False
+        self.refused: Optional[str] = None
+        self.ok = False             # it said something and was not cut short
+
+    def offer(self, text: str) -> bool:
+        return False
+
+    def give(self, prompt: str) -> None:
+        ThreadRun.offer(self, prompt)
+
+    def _mcp_servers(self, root: Path) -> "tuple[list, list[str]]":
+        return [], []
+
+    def _wrap(self, cmd: list, root: Path) -> list:
+        return _sandboxed(cmd, root, self.cfg.get("sandbox"), read_only=True)
+
+    def _set_mode(self) -> None:
+        # a conversation may carry the mode its last run set; without "default" there is no check
+        self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "default"})
+
+    def _mark_begin(self) -> None:
+        pass                        # not a run to resume: the interruption record covers a restart
+
+    def _mark_end(self) -> None:
+        pass
+
+    def _record(self, call_id, tool_call, status, force=False) -> None:
+        pass
+
+    def _on_request(self, rpc_id, method: str, params: dict) -> None:
+        if (method == "session/request_permission" and params.get("sessionId") == self.session_id
+                and self.stop_deadline is None):
+            tool_call = params.get("toolCall") or {}
+            reject = agy_acp.option_id(params.get("options") or [], "reject_once")
+            entry, describe, _ = agy_acp.describe_permission(tool_call, self.mcp_names)
+            if reject and not (entry and self.store.has_grant(self.conversation_id, entry)):
+                log.info("refused during a check after a restart: %r", entry or describe)
+                self.denied_calls.add(tool_call.get("toolCallId"))
+                self.refused = _slack_escape(self._mask(describe))[:500]
+                self._answer(rpc_id, reject)
+                return
+        super()._on_request(rpc_id, method, params)
+
+    def _finish_report(self) -> None:
+        self._flush()
+        self._report_failures()
+        if self.refused:
+            self._post(f":no_entry_sign: 確認の中で、許可していない操作が必要になったため、そこで打ち切りました: `{self.refused}`")
+        self.ok = self.posted and not self.refused and not self.stopped
 
 
 class ModelUnavailable(RuntimeError):
@@ -1611,6 +1809,24 @@ class Runs:
             run = ThreadRun(self, self.client, self.store, channel_id, thread_key, channel_cfg,
                             conversation_id=conversation_id, after=current)
             run.offer(text)
+            self._by_thread[(channel_id, thread_key)] = run
+            self._by_id[run.id] = run
+        run.start()
+        return run
+
+    def checking(self, channel_id: str, thread_key: str) -> bool:
+        with self._lock:
+            return isinstance(self._by_thread.get((channel_id, thread_key)), CheckRun)
+
+    def submit_check(self, channel_id: str, thread_key: str, channel_cfg: dict, prompt: str,
+                     conversation_id: str) -> "Optional[CheckRun]":
+        """None when the thread already has a run: someone has taken over."""
+        with self._lock:
+            if (channel_id, thread_key) in self._by_thread:
+                return None
+            run = CheckRun(self, self.client, self.store, channel_id, thread_key, channel_cfg,
+                           conversation_id=conversation_id)
+            run.give(prompt)
             self._by_thread[(channel_id, thread_key)] = run
             self._by_id[run.id] = run
         run.start()
@@ -1714,10 +1930,26 @@ class Bridge:
             say(attachment_notice)
         if not text:
             return
+        self._taken_over(channel_id, thread_key)
+        if self.runs.checking(channel_id, thread_key):
+            say(":hourglass: 中断後の状況の確認が終わってから、このメッセージを agy に渡します。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
 
+    def _taken_over(self, channel_id: str, thread_key: str) -> None:
+        """The owner instructs the thread: what was about to be offered for an interruption is off."""
+        record = self.store.drop_interruption(channel_id, thread_key)
+        if record and record["message_ts"]:
+            self._rewrite(channel_id, record["message_ts"], ":information_source: 返信があったため、このボタンは無効にしました。")
+
+    def _rewrite(self, channel_id: str, ts: str, text: str) -> None:
+        try:
+            self.client.chat_update(channel=channel_id, ts=ts, text=text, blocks=[])
+        except Exception:
+            log.exception("failed to update a slack message")
+
     def handle_button(self, body: dict, choice: str) -> None:
-        """`choice`: once / conversation / deny / stop, or expired (a button of an earlier version)."""
+        """`choice`: once / conversation / deny / stop, rerun / end (after a restart), or expired (a
+        button of an earlier version)."""
         channel_id = (body.get("channel") or {}).get("id")
         if channel_id not in self.channel_map:
             return
@@ -1729,7 +1961,9 @@ class Bridge:
             run = self.runs.get(value.get("run"))
         except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
             value, run = {}, None
-        if run and run.channel_id == channel_id and choice == "stop":
+        if choice in ("rerun", "end"):
+            self._resume(channel_id, (body.get("message") or {}).get("ts"), value.get("req"), choice)
+        elif run and run.channel_id == channel_id and choice == "stop":
             run.stop()
         elif run and run.channel_id == channel_id and choice != "expired":
             run.decide(value.get("req"), choice)
@@ -1738,22 +1972,93 @@ class Bridge:
             if ts:
                 self.client.chat_update(channel=channel_id, ts=ts, text=_EXPIRED_BUTTON_TEXT, blocks=[])
 
+    def _resume(self, channel_id: str, message_ts: Optional[str], token, choice: str) -> None:
+        record = self.store.take_offer(str(token), channel_id)
+        if not record:
+            if message_ts:
+                self._rewrite(channel_id, message_ts, _EXPIRED_BUTTON_TEXT)
+            return
+        ts = message_ts or record["message_ts"]
+        if choice == "end":
+            self._rewrite(channel_id, ts, ":checkered_flag: 中断した作業は、ここで終了しました。")
+            return
+        self._rewrite(channel_id, ts, ":arrows_counterclockwise: 再実行を指示しました。")
+        self.runs.submit(channel_id, record["thread"], self.channel_map[channel_id],
+                         run_log.rerun_prompt(record["ops"]))
+
+    # --- after a restart ---
+    def _post_into(self, record: dict, text: str, blocks: "list[dict] | None" = None) -> Optional[str]:
+        try:
+            response = self.client.chat_postMessage(
+                channel=record["channel"], thread_ts=record["thread"], text=text, blocks=blocks,
+                **_persona_kwargs(self.channel_map[record["channel"]]))
+            return (response or {}).get("ts")
+        except Exception:
+            log.exception("could not post about an interrupted run in %s", record["channel"])
+            return None
+
+    def _may_announce(self, record: dict) -> bool:
+        """Checked before everything the bridge does here: nobody asked for it."""
+        if record["channel"] in self.channel_map and self.allowed(
+                record["channel"], None, "a restart notice", require_actor=False):
+            return True
+        self.store.drop_interruption(record["channel"], record["thread"])
+        return False
+
     def report_interrupted_runs(self) -> None:
-        for channel_id, thread_ts in self.store.take_interrupted_runs():
-            channel_cfg = self.channel_map.get(channel_id)
-            if not channel_cfg or not self.allowed(channel_id, None, "a restart notice", require_actor=False):
+        """Says in each thread whose run the bridge stopped under what had been done."""
+        self.store.interrupt_active_runs()
+        for record in self.store.interruptions():
+            if record["state"] != "new" or not self._may_announce(record):
                 continue
+            if self.store.get(record["channel"], record["thread"]) is None:     # nothing to look into
+                self.store.drop_interruption(record["channel"], record["thread"])
+                self._post_into(record, ":warning: ブリッジが停止・再起動したため、このスレッドの実行は中断しました。"
+                                        "続ける場合は、このスレッドに返信してください。")
+                continue
+            self._post_into(record, run_log.notice(record["ops"], _slack_escape))
+            self.store.advance_interruption(record["token"], "new", "listed")
+
+    def follow_up_interruptions(self) -> None:
+        """Checks the announced interruptions, one thread at a time, then offers the buttons. A check
+        that a restart cut off is not repeated."""
+        for record in self.store.interruptions():
             try:
-                self.client.chat_postMessage(
-                    channel=channel_id, thread_ts=thread_ts, **_persona_kwargs(channel_cfg),
-                    text=":warning: ブリッジが停止・再起動したため、このスレッドの実行は中断しました。"
-                         "続ける場合は、このスレッドに返信してください。")
+                if record["state"] == "checking":
+                    self._offer(record, "状況の確認中にブリッジが停止したため、確認はやり直しません。")
+                elif record["state"] == "listed":
+                    self._check(record)
             except Exception:
-                log.exception("could not report an interrupted run in %s", channel_id)
+                log.exception("could not follow up an interrupted run in %s", record["channel"])
+            if SHUTTING_DOWN.is_set():
+                return
+
+    def _check(self, record: dict) -> None:
+        if not self._may_announce(record) or not self.store.advance_interruption(record["token"], "listed", "checking"):
+            return
+        channel_id, thread = record["channel"], record["thread"]
+        run = self.runs.submit_check(channel_id, thread, self.channel_map[channel_id],
+                                     run_log.check_prompt(record["ops"]), self.store.get(channel_id, thread))
+        if run is None:
+            self.store.drop_interruption(channel_id, thread)
+            return
+        run.done.wait()
+        if not SHUTTING_DOWN.is_set():
+            self._offer(record, "状況の確認が終わりました。" if run.ok else "状況は確認しきれませんでした。")
+
+    def _offer(self, record: dict, lead: str) -> None:
+        if not self._may_announce(record):
+            return
+        if not self.store.advance_interruption(record["token"], "checking", "offered"):
+            return                                  # a reply took over meanwhile
+        text = f":grey_question: {lead}中断した作業をどうしますか？（返信で指示することもできます）"
+        ts = self._post_into(record, text, _resume_blocks(text, record["token"]))
+        if ts and not self.store.set_interruption_message(record["token"], ts):
+            self._rewrite(record["channel"], ts, ":information_source: 返信があったため、このボタンは無効にしました。")
 
 
 BUTTON_ACTIONS = {"perm_once": "once", "perm_conversation": "conversation", "perm_deny": "deny",
-                  "run_stop": "stop",
+                  "run_stop": "stop", "resume_rerun": "rerun", "resume_end": "end",
                   # buttons posted by earlier versions
                   "grant_once": "expired", "grant_permanent": "expired", "deny_grant": "expired"}
 
@@ -1764,7 +2069,7 @@ def release_old_temp_grants(store: "ThreadStore", permissions: "ProjectPermissio
         permissions.remove_entry(project_id, entry)
 
 
-def build_app() -> App:
+def build_app() -> "tuple[App, Bridge]":
     cfg = load_config()
     channel_map = load_channel_map(cfg)
     store = ThreadStore(STATE_PATH)
@@ -1790,7 +2095,7 @@ def build_app() -> App:
         register(action_id, choice)
 
     bridge.report_interrupted_runs()
-    return app
+    return app, bridge
 
 
 def check_agy_available() -> None:
@@ -1810,7 +2115,8 @@ def _on_sigterm(signum, frame) -> None:
 def main() -> None:
     check_agy_available()
     signal.signal(signal.SIGTERM, _on_sigterm)
-    app = build_app()
+    app, bridge = build_app()
+    threading.Thread(target=bridge.follow_up_interruptions, daemon=True).start()
     handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
     handler.start()
 

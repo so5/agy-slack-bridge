@@ -13,6 +13,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る) |
 | `agy_acp.py` | `agy acp`(Agent Client Protocol)のクライアントと、許可の要求・MCP の設定・モデル ID の変換(`bridge.py` が使う) |
 | `access.py` | 利用者の制限(owner だけがいる非公開チャンネルでだけ反応する)の判定 |
+| `run_log.py` | 実行中の操作の記録の表し方と、中断後に agy へ渡す定型の指示(`bridge.py` が使う) |
 | `check_channels.py` | 設定したチャンネルが、その条件を満たすかを表示する(何も投稿しない) |
 | `sandbox.py` | agy を bubblewrap の中で動かすための起動引数(`bridge.py` が使う)。内容は docs/usage.md の「隔離(bwrap)と permission_mode」 |
 | `commit_check.py` | 機密情報のコミット検査。gitleaks の導入(`install.py`)と、git フック(`git-hooks/`)の配置(`setup_agy_project.py`)。版とチェックサムは `gitleaks_release.json`。内容は docs/usage.md の「機密情報のコミット検査」 |

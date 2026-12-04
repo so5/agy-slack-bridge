@@ -71,8 +71,21 @@ class Session:
             else:
                 self.waiting = ("open", prompt_id, kind)
             return
+        if text.startswith("ブリッジの停止・再起動で、直前の実行が中断しました"):     # the bridge's own check
+            word, _, rest = os.environ.get("FAKE_AGY_CHECK", "text 確認した").partition(" ")
+            if word == "ask":
+                self.say("分かっていること。")
         call = {"toolCallId": f"call_{uuid.uuid4().hex[:8]}"}
-        if word == "ask":
+        if word == "steps":         # one operation done, one failed, one still running
+            for command, status in (("step-a", "completed"), ("step-b", "failed"), ("step-c", None)):
+                op = {"toolCallId": command, "name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": command}}
+                self.update(sessionUpdate="tool_call", status="in_progress", **op)
+                if status:
+                    self.update(sessionUpdate="tool_call_update", status=status, **op)
+            self.say("実行中")
+            self.waiting = ("open", prompt_id, "slow")
+        elif word == "ask":
             self.ask(prompt_id, {**call, "name": "run_command", "kind": "execute", "title": rest,
                                  "rawInput": {"CommandLine": rest, "toolSummary": "x"}})
         elif word == "mcp":

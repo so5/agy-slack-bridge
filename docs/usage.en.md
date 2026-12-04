@@ -126,13 +126,36 @@ questions to Slack, and keeps the mapping from threads to conversation IDs.
 - **Follow-ups:** a reply in a thread that is running goes into the same conversation. A reply sent while a
   permission question is open is held by the bridge and passed on after the answer.
 - **No time limit.** After 10 minutes (`AGY_RUNNING_NOTICE_SEC`) the thread is told it is still running, with a stop
-  button. A permission question takes that button off the notice (the question has its own), and the time is counted
+  button. A permission question takes that button off the notice (its text stays; the question has its own button), and the time is counted
   again from the answer. "実行を停止" (stop) tells agy to cancel, which also stops its background work; if agy has not stopped within
   30 s (`AGY_CANCEL_GRACE_SEC`) its processes are killed.
-  Once stopped, the "stop asked for" post is rewritten to "stopped" (a new post if something came in between).
-  Operations cut off by the stop are not reported as failures.
-- **Restarts:** stopping the bridge stops running agy processes. At the next start those threads are told.
+  When the notice is the last post, it becomes "stop asked for" and then "stopped (N minutes)". When something was
+  posted after it, the notice keeps its text and loses its button, and "stop asked for" is posted and rewritten to
+  "stopped (N minutes)" (a new post if something came in between). Operations cut off by the stop are not reported as
+  failures.
+- **Restarts:** stopping the bridge stops running agy processes. See [Interrupted runs](#interrupted-runs) for what
+  happens at the next start.
 - The automatic re-sending after an empty reply, and the `AGY_TIMEOUT_SEC` cut-off, are gone.
+
+### Interrupted runs
+
+While a run is going, the bridge records what agy does (commands, file edits, MCP calls) in its state database. When
+stopping or restarting the bridge cuts a run off, the next start does this in the thread:
+
+1. **Posts the list of operations** (without calling agy): ✅ done / ❌ failed / ⏳ completion not confirmed /
+   ✋ waiting for permission (not run) / 🚫 refused. Progress inside one script, and the output of a running command,
+   are not known. An operation that ends at once may, rarely, be missing.
+2. **agy checks the state.** Once per interruption, one thread at a time. In this check:
+   - permissions are asked even in a `permission_mode: relaxed` channel, and file edits are not passed automatically;
+   - the project and the `sandbox.rw` places are read-only, and no MCP servers are used;
+   - "allow in this conversation" and the project's permanent grants apply; any other request is refused automatically
+     (which ends the check there). **What an allowed operation writes elsewhere over the network cannot be stopped.**
+3. **Buttons.** "再実行する" (run again) asks, in the normal mode, to redo the interrupted work after making sure
+   finished writes are not repeated. "終了する" (finish) does not call agy. One of them, once.
+
+Replying in the thread with an instruction cancels the check and the buttons still to come (a reply sent while the
+check is running is passed on after it). If the bridge is cut off again during the check, the check is not repeated;
+only the buttons are offered.
 
 ## Who may use it
 
@@ -260,6 +283,7 @@ turns the question into Slack buttons and answers it **inside the same turn**. a
 | この会話では許可 (allow in this conversation) | the same command (the same path for a file edit, the same tool for MCP) runs without asking for the rest of the conversation |
 | 拒否 (refuse) | not run. **agy's turn ends there.** Reply in the thread to continue |
 | 実行を停止 (stop) | cancels the whole run |
+| 再実行する / 終了する (run again / finish) | offered after an [interrupted run](#interrupted-runs) |
 
 - "Allow in this conversation" is remembered by the bridge, which answers agy "once" each time. The project's allow
   list is not changed, so it does not apply to other conversations. Commands match exactly. Where the form cannot be
@@ -268,7 +292,7 @@ turns the question into Slack buttons and answers it **inside the same turn**. a
   earlier, allow it?"), then it is refused automatically (until the bridge restarts).
 - There is no button for permanent grants. The operator adds them to the project's
   `~/.gemini/config/projects/<project-id>.json` (`permissionGrants.allow`); they apply from the next turn.
-- Buttons pressed after the run ended, or after a restart, are expired.
+- Permission and stop buttons pressed after the run ended, or after a restart, are expired.
 
 ### How the allow lists match
 

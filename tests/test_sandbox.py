@@ -172,6 +172,18 @@ def test_real_protection(world):
 
 
 @real
+def test_real_read_only_project(world):
+    w = world
+    (w.home / "extra").mkdir()
+    argv = sandbox.wrap(["bash", "-c", "cat tool.py && ! touch scratch/n && ! touch .agents/rules/n && "
+                         f"! touch docs/n && ! touch {w.home}/extra/n && touch {w.cli}/n /tmp/n"], w.proj,
+                        {"rw": [str(w.proj / "scratch"), str(w.home / "extra")]}, prefix=w.prefix,
+                        config_dir=w.config, state_db=w.config / "state.sqlite3", home=w.home, read_only=True)
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+
+
+@real
 def test_real_git_commit_uses_the_users_git_settings(world):
     w = world
     shutil.rmtree(w.proj / ".git")

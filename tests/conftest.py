@@ -48,6 +48,6 @@ def _no_downloads(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _agy_command_unwrapped(monkeypatch):
-    """Tests of run_agy itself don't build a sandbox (tools/sandbox.py has its own tests)."""
+    """Tests of runs don't build a sandbox (tools/sandbox.py has its own tests)."""
     import bridge
-    monkeypatch.setattr(bridge, "_sandboxed", lambda cmd, root, cfg: cmd)
+    monkeypatch.setattr(bridge, "_sandboxed", lambda cmd, root, cfg, read_only=False: cmd)

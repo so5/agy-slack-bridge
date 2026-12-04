@@ -154,7 +154,7 @@ def test_a_new_thread_gets_a_project_conversation_and_acp_loads_it_without_repla
     conversation = world.store.get("C1", thread)
     assert world.received("session/load")[0]["params"]["sessionId"] == conversation
     assert world.received("session/set_mode")[0]["params"]["modeId"] == "accept-edits"
-    assert world.store.take_interrupted_runs() == []
+    assert world.store.active_runs() == []
 
     world.message("again", thread=thread)                               # no mention needed
     world.finished(thread)
@@ -347,7 +347,10 @@ def test_long_runs_are_announced_and_the_stop_button_cancels(world, monkeypatch)
     world.finished(thread)
     assert world.received("session/cancel") and "停止しました" in world.slack.everything()
     assert "強制終了" not in world.slack.text()
-    assert "この実行は終わりました" in world.slack.updates[-1]["text"]
+    notice, _ = world.slack.buttons("run_stop")             # the notice itself became "stopped"
+    assert "停止を指示しました" not in world.slack.text() and "停止しました" not in world.slack.text()
+    assert [u["text"] for u in world.slack.updates if u["ts"] == notice["ts"]][-1].startswith(":octagonal_sign: 停止しました（")
+    assert "この実行は終わりました" not in world.slack.everything()
 
 
 def test_stop_cancels_a_waiting_question(world):
@@ -392,7 +395,7 @@ def test_what_the_stop_cut_off_is_not_a_failure_and_the_stop_post_is_rewritten(w
     world.finished(thread)
     assert "失敗しました" not in world.slack.text() and "停止しました" not in world.slack.text()
     asked = [p for p in world.slack.posts if "停止を指示しました" in p["text"]]
-    assert [u["text"] for u in world.slack.updates if u["ts"] == asked[0]["ts"]] == [":octagonal_sign: 停止しました。"]
+    assert [u["text"] for u in world.slack.updates if u["ts"] == asked[0]["ts"]] == [":octagonal_sign: 停止しました（0 分）。"]
 
 
 def test_an_earlier_failure_is_still_listed_and_stopped_follows_it(world):
@@ -425,7 +428,7 @@ def test_endings_are_reported(world, prompt, expected):
     thread = world.start(prompt)
     world.finished(thread)
     assert expected in world.slack.posts[-1]["text"]
-    assert world.store.take_interrupted_runs() == []
+    assert world.store.active_runs() == []
 
 
 def test_a_deny_rule_failure_is_listed(world):
@@ -460,26 +463,161 @@ def test_both_modes_and_the_creating_turn_are_sandboxed_with_the_channel_setting
     assert seen == [("-p", {"ro": ["/x"]}), ("acp", {"ro": ["/x"]})]
 
 
-def test_a_run_cut_off_by_a_restart_is_reported_once(world, monkeypatch):
+def test_a_notice_followed_by_other_posts_keeps_its_text_when_stopped(world, monkeypatch):
+    monkeypatch.setattr(bridge, "RUNNING_NOTICE_SEC", 0.3)
     thread = world.start("slow")
-    wait(lambda: world.received("session/prompt"))
+    notice, _ = wait(lambda: world.slack.buttons("run_stop"))
+    monkeypatch.setattr(bridge, "RUNNING_NOTICE_SEC", 600)
+    run = world.run(thread)
+    run.next_notice = time.monotonic() + 600
+    time.sleep(0.1)
+    run.posted_since_notice = True                      # something came after the notice
+    press_stop(world, thread)
+    world.finished(thread)
+    after = [u for u in world.slack.updates if u["ts"] == notice["ts"]][-1]
+    assert "まだ実行中" in after["text"] and after["blocks"] == []
+    asked = [p for p in world.slack.posts if "停止を指示しました" in p["text"]][0]
+    assert [u["text"] for u in world.slack.updates if u["ts"] == asked["ts"]][-1].startswith(":octagonal_sign: 停止しました（")
+    assert "この実行は終わりました" not in world.slack.everything()
+
+
+# --- after a restart -----------------------------------------------------------------------
+
+def cut_off(world, monkeypatch, prompt="steps", until="実行中"):
+    """A run the bridge stops under."""
+    thread = world.start(prompt)
+    wait(lambda: until in world.slack.text() or world.slack.buttons("perm_once"))
     run = world.run(thread)
     monkeypatch.setattr(bridge, "SHUTTING_DOWN", threading.Event())
     bridge.SHUTTING_DOWN.set()
     run.agy.kill()
     run.done.wait(10)
-    assert world.slack.posts == []                       # nothing is said while stopping
+    monkeypatch.setattr(bridge, "SHUTTING_DOWN", threading.Event())
+    world.before = len(world.slack.posts)
+    return thread
+
+
+def after_restart(world):
+    return [p["text"] for p in world.slack.posts[world.before:]]
+
+
+def test_a_run_cut_off_by_a_restart_says_what_was_done_once(world, monkeypatch):
+    thread = cut_off(world, monkeypatch)
+    assert after_restart(world) == []                    # nothing is said while stopping
     world.bridge.report_interrupted_runs()
     world.bridge.report_interrupted_runs()
-    assert len(world.slack.posts) == 1 and "中断しました" in world.slack.posts[0]["text"]
-    assert world.slack.posts[0]["thread_ts"] == thread
+    (notice,) = after_restart(world)
+    assert "✅ `step-a`" in notice and "❌ `step-b`" in notice and "⏳ `step-c`" in notice
+    assert world.slack.posts[-1]["thread_ts"] == thread
+
+
+def test_an_operation_waiting_for_permission_is_told_apart(world, monkeypatch):
+    cut_off(world, monkeypatch, "ask rm x")
+    world.bridge.report_interrupted_runs()
+    assert "✋ `rm x`" in after_restart(world)[0]
+
+
+def test_the_check_runs_read_only_without_mcp_and_asks_even_in_relaxed(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, permission_mode="relaxed")
+    (world.root / ".agents" / "mcp_config.json").write_text('{"mcpServers": {"google": {"command": "g"}}}')
+    cut_off(world, monkeypatch)
+    seen = []
+    monkeypatch.setattr(bridge, "_sandboxed",
+                        lambda cmd, root, cfg, read_only=False: (seen.append((cmd[1:], read_only)), cmd)[1])
+    start = len(world.received())
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    sent = {m["method"]: m["params"] for m in world.received()[start:] if "method" in m}
+    assert seen == [(["acp"], True)]
+    assert sent["session/load"]["mcpServers"] == [] and sent["session/set_mode"]["modeId"] == "default"
+    assert "step-c" in sent["session/prompt"]["prompt"][0]["text"]
+    assert "確認が終わりました" in after_restart(world)[-1] and world.slack.buttons("resume_rerun")
+
+
+def test_the_check_refuses_what_was_never_allowed(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CHECK", "ask cat out")
+    cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    said = "\n".join(after_restart(world))
+    assert world.answers()[-1] == "deny" and world.slack.buttons("perm_once") is None
+    assert "分かっていること" in said and "打ち切りました" in said and "確認しきれませんでした" in said
+
+
+def test_the_check_may_use_what_the_conversation_allows(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CHECK", "ask cat out")
+    thread = cut_off(world, monkeypatch)
+    world.store.add_grant(world.store.get("C1", thread), "command(cat out)")
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    assert world.answers()[-1] == "allow" and "確認が終わりました" in after_restart(world)[-1]
+
+
+def test_buttons_are_offered_even_when_the_check_fails(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CHECK", "quota")
+    cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    assert "利用枠" in "\n".join(after_restart(world)) and world.slack.buttons("resume_end")
+
+
+def test_a_check_cut_off_by_a_restart_is_not_repeated(world, monkeypatch):
+    cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    (record,) = world.store.interruptions()
+    world.store.advance_interruption(record["token"], "listed", "checking")
+    calls = len(world.calls())
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    world.bridge.follow_up_interruptions()
+    assert len(world.calls()) == calls and "確認はやり直しません" in after_restart(world)[-1]
+    assert len(after_restart(world)) == 2
+
+
+@pytest.mark.parametrize("button,prompts", [("resume_rerun", 1), ("resume_end", 0)])
+def test_a_resume_button_works_once_and_only_for_the_owner(world, monkeypatch, button, prompts):
+    thread = cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    sent = len(world.received("session/prompt"))
+    world.click(button, user=OTHER)
+    time.sleep(0.2)
+    assert len(world.received("session/prompt")) == sent
+    world.click(button)
+    world.click("resume_rerun")                          # a second press of either
+    world.finished(thread)
+    new = world.received("session/prompt")[sent:]
+    assert len(new) == prompts and "期限切れ" in world.slack.updates[-1]["text"] + world.slack.everything()
+    if prompts:
+        assert "やり直してください" in new[0]["params"]["prompt"][0]["text"]
+
+
+@pytest.mark.parametrize("when", ["before the check", "after the buttons"])
+def test_a_reply_takes_over(world, monkeypatch, when):
+    thread = cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    if when == "after the buttons":
+        world.bridge.follow_up_interruptions()
+    world.message("text 自分で指示する", thread=thread)
+    world.finished(thread)
+    sent = len(world.received("session/prompt"))
+    world.bridge.follow_up_interruptions()
+    assert len(world.received("session/prompt")) == sent and world.store.interruptions() == []
+    if when == "after the buttons":
+        assert any("ボタンは無効" in u["text"] for u in world.slack.updates)
+        world.click("resume_rerun")
+        time.sleep(0.2)
+        assert len(world.received("session/prompt")) == sent
+    else:
+        assert world.slack.buttons("resume_rerun") is None
 
 
 def test_no_restart_notice_into_a_channel_with_others(world):
     world.store.begin_run("C1", "1.0")
     world.slack.members["C1"].append(OTHER)
     world.bridge.report_interrupted_runs()
-    assert world.slack.posts == []
+    world.bridge.follow_up_interruptions()
+    assert world.slack.posts == [] and world.store.interruptions() == []
 
 
 # --- who the bridge reacts to --------------------------------------------------------------

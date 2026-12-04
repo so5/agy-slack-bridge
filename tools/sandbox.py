@@ -125,8 +125,10 @@ def _prepare_project(root: Path) -> None:
 
 
 def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, prefix: Path,
-          config_dir: Path, state_db: Path, agy_bin: "str | None", bwrap: str) -> "list[str]":
-    """`<戻り値> + ["--", agy, ...]` で実行する、bwrap の引数(プログラム名を含む)。"""
+          config_dir: Path, state_db: Path, agy_bin: "str | None", bwrap: str,
+          read_only: bool = False) -> "list[str]":
+    """`<戻り値> + ["--", agy, ...]` で実行する、bwrap の引数(プログラム名を含む)。
+    `read_only`: プロジェクトも、`sandbox.rw` で足した場所も書き込めない(中断後の状況確認)。"""
     cfg = cfg or {}
     problem = config_problem(cfg)
     if problem:
@@ -177,7 +179,7 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
                     raise SandboxError(f"sandbox.rw の {value} は、ブリッジや agy の設定を書き換えられるため使えません")
                 if not ro and any(_overlaps(form, tool) for tool in tools):
                     raise SandboxError(f"sandbox.rw の {value} は、~/.local/bin の実行ファイルを書き換えられるため使えません")
-            mounts.add(path, ro)
+            mounts.add(path, ro or read_only)
 
     chdir = Path("/tmp")
     if root is not None:
@@ -189,13 +191,13 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
             raise SandboxError(f"プロジェクトのディレクトリ {root} がホーム全体を含むため実行しません")
         _prepare_project(root)
         chdir = root
-        mounts.add(root, False)
+        mounts.add(root, read_only)
         agents = root / ".agents"
         mounts.add(agents, True)
         for name in AGENTS_RW:
             path = agents / name
             if path.exists() and not path.is_symlink():
-                mounts.add(path, False)
+                mounts.add(path, read_only)
         protected = _protected_paths(root, (*PROJECT_RO, *(cfg.get("project_ro") or [])))
         for path in protected:
             mounts.add(path, True)
@@ -204,6 +206,10 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
         for path in sorted(ancestors, key=lambda p: len(p.parts)):
             if path not in mounts.items:
                 mounts.add(path, mounts.mode_above(path))
+        if read_only:                            # sandbox.rw の指定が、プロジェクトの中を指していても
+            for dest, (_, optional) in list(mounts.items.items()):
+                if _within(dest, root):
+                    mounts.items[dest] = (True, optional)
 
     # 読み取り専用の実行ファイルより上(ホームより下)のディレクトリは、それ自体をマウントポイントにする。
     # そうしないと、隔離の中で親を rename して、同じ名前で作り直せる。
@@ -236,13 +242,13 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
 
 
 def wrap(cmd: "list[str]", root: "Path | None", cfg: "dict | None", *, prefix: Path, config_dir: Path,
-         state_db: Path, home: "Path | None" = None) -> "list[str]":
+         state_db: Path, home: "Path | None" = None, read_only: bool = False) -> "list[str]":
     """`cmd` を bwrap で包んだ引数。先に同じ隔離で `true` を実行して、起動できることを確かめる。"""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise SandboxError("bwrap が見つかりません（bubblewrap をインストールしてください）")
     argv = build(root, cfg, home=home or Path.home(), uid=os.getuid(), prefix=prefix, config_dir=config_dir,
-                 state_db=state_db, agy_bin=shutil.which(cmd[0]), bwrap=bwrap)
+                 state_db=state_db, agy_bin=shutil.which(cmd[0]), bwrap=bwrap, read_only=read_only)
     try:
         probe = subprocess.run([*argv, "--", "true"], capture_output=True, text=True,
                                timeout=PREFLIGHT_TIMEOUT_SEC)
