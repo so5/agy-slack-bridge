@@ -46,6 +46,11 @@ What it does:
 - When gitleaks is missing, asks on a terminal, then downloads the pinned version into `~/.local/bin/gitleaks` (checksum verified; without a terminal it installs nothing and warns). An existing gitleaks is left alone whatever its version ("Secret check on commits" in [usage.en.md](usage.en.md)).
 - Generates the systemd unit (`<prefix>/systemd/agy-slack-bridge.service`) with the absolute
   path of `agy` as `AGY_BIN` (a warning if it cannot find it).
+- On a terminal, asks for whatever is still missing of the **settings installing needs**: the two Slack tokens, the owner
+  (the Slack user ID of the person who may instruct the bridge) and the projects directory (new projects started from
+  Slack are created under it only; default `~/agy-projects`; a directory containing the whole home, one under a hidden
+  directory of the home, or one overlapping the install or config directory is refused). Ask again later with
+  `setup_agy_project.py --initial`; change them with `t` in the menu.
 - Finally asks whether to run the project setup (next section) right away (Y runs it; N prints
   the command to run later).
 
@@ -71,7 +76,7 @@ Interactive; a human runs it from a terminal (the agent must not run it). Answer
 `install.py` to start it directly. It:
 
 A project-list menu opens: choose the project to set up, or create a new one. Choosing "Set up everything" in the
-project menu asks 1–5 below in order (the Slack tokens are `t` in the list menu). With `--all` it runs everything
+project menu asks the following in order (the settings installing needs are `t` in the list menu). With `--all` it runs everything
 in order without showing the menu.
 
 1. Picks the target (choose from the projects agy already knows, or enter a new directory path).
@@ -80,7 +85,7 @@ in order without showing the menu.
 3. Sets up the safety rules (`.agents/rules/agent-safety-rules.md`) and trustedWorkspaces. If another link or a regular file is already where the safety-rules link goes, it asks whether to replace it (default No; a directory is never replaced). The question says whether it can be undone (committed in git: yes; uncommitted, untracked or outside git: no). No backup is made. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
    It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
-5. Asks for the Slack tokens if they are not set yet.
+5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
 6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
    server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
 

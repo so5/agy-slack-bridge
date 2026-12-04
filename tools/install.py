@@ -41,7 +41,8 @@ settings.json には、インストール先と設定ディレクトリを agy �
 (root で実行したときは、root のホームの settings.json を書いてしまうので行いません。
 通常ユーザーでの --config-only で行います)。
 
-最後に、続けて setup_agy_project.py を実行するか確認します(端末のときだけ)。
+端末のときは、インストールに必須の設定(Slack のトークン、owner、Slack から作るプロジェクトの親ディレクトリ)の
+まだのものを聞き(`setup_agy_project.py --initial`)、最後に、続けて setup_agy_project.py を実行するか確認します。
 
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
@@ -256,6 +257,23 @@ def setup_command(prefix: Path, config_dir: Path) -> list[str]:
             "--prefix", str(prefix), "--bridge-config-dir", str(config_dir)]
 
 
+def _run_setup(cmd: list[str], runner) -> None:
+    # Ctrl-C は端末が前面のプロセス全員に送る。親がここで落ちると、実行中のセットアップも
+    # 道連れに止まり、終了の確認ダイアログも出せない。親は受けて何もしない(子は exec で
+    # 既定の動作に戻る。SIG_IGN だと子にも引き継がれてしまうので、関数を指定する)。
+    old = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        runner(cmd)
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def run_initial_setup(prefix: Path, config_dir: Path, runner=subprocess.run) -> None:
+    """インストールに必須の設定(Slack のトークン・owner・プロジェクトの親ディレクトリ)の、まだのものを聞く。"""
+    print("\n=== インストール時に必要な設定 ===")
+    _run_setup([*setup_command(prefix, config_dir), "--initial"], runner)
+
+
 def offer_setup(prefix: Path, config_dir: Path, input_fn=input, runner=subprocess.run) -> None:
     cmd = setup_command(prefix, config_dir)
     print("\n続けて agy プロジェクトを設定します(チャンネルとの対応づけ、権限など)。")
@@ -266,14 +284,7 @@ def offer_setup(prefix: Path, config_dir: Path, input_fn=input, runner=subproces
             print("\n中断しました。後で設定する場合は、端末で次のコマンドを実行してください:\n  " + " ".join(cmd))
             return
         if raw in ("", "y", "yes"):
-            # Ctrl-C は端末が前面のプロセス全員に送る。親がここで落ちると、実行中のセットアップも
-            # 道連れに止まり、終了の確認ダイアログも出せない。親は受けて何もしない(子は exec で
-            # 既定の動作に戻る。SIG_IGN だと子にも引き継がれてしまうので、関数を指定する)。
-            old = signal.signal(signal.SIGINT, lambda *_: None)
-            try:
-                runner(cmd)
-            finally:
-                signal.signal(signal.SIGINT, old)
+            _run_setup(cmd, runner)
             return
         if raw in ("n", "no"):
             print("後で設定する場合は、端末で次のコマンドを実行してください:\n  " + " ".join(cmd))
@@ -342,6 +353,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         print(f"\n完了。次は、次のコマンドでプロジェクトを設定してください:\n  "
               + " ".join(setup_command(prefix, config_dir)))
     else:
+        if not skip_config:
+            run_initial_setup(prefix, config_dir, runner)
         offer_setup(prefix, config_dir, input_fn, runner)
 
 

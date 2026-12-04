@@ -1,8 +1,10 @@
 import json
 import os
+import re
 import stat
 import subprocess
 import uuid
+from pathlib import Path
 
 import pytest
 import yaml
@@ -10,7 +12,9 @@ import yaml
 import agy_models
 import agy_settings
 import install
+import report
 import setup_agy_project as setup
+import setup_core
 
 
 class Scripted(setup.Prompter):
@@ -44,7 +48,7 @@ def env(tmp_path, monkeypatch):
     and a fake `agy --new-project` that registers the cwd the way the real one does."""
     gemini = tmp_path / "gemini"
     monkeypatch.setattr(agy_settings, "GLOBAL_SETTINGS_PATH", gemini / "settings.json")
-    monkeypatch.setattr(setup, "AGY_PROJECTS_DIR", gemini / "projects")
+    monkeypatch.setattr(setup_core, "AGY_PROJECTS_DIR", gemini / "projects")
     (gemini / "projects").mkdir(parents=True)
 
     prefix, cfg = tmp_path / "prefix", tmp_path / "cfg"
@@ -64,7 +68,7 @@ def env(tmp_path, monkeypatch):
             "id": pid, "name": target_dir.name,
             "projectResources": {"resources": [{"folderUri": f"file://{target_dir}"}]}}))
 
-    monkeypatch.setattr(setup, "register_agy_project", fake_register)
+    monkeypatch.setattr(setup_core, "register_agy_project", fake_register)
     monkeypatch.setattr(setup, "fetch_agy_models", lambda *_: [("m1", "Model 1"), ("gemini-x", "Gemini X")])
     return type("Env", (), dict(tmp=tmp_path, gemini=gemini, prefix=prefix, cfg=cfg,
                                 target=target, registered=registered))
@@ -73,9 +77,9 @@ def env(tmp_path, monkeypatch):
 def pname(env, target=None):
     """The default profile name of a project: its agy project id."""
     t = (target or env.target).resolve()
-    if setup.find_agy_project_json(t) is None:
-        setup.register_agy_project(t)          # the id exists only once agy knows the project
-    return setup.find_agy_project_json(t).stem
+    if setup_core.find_agy_project_json(t) is None:
+        setup_core.register_agy_project(t)          # the id exists only once agy knows the project
+    return setup_core.find_agy_project_json(t).stem
 
 
 def run(env, ask=None, target=None, *extra):
@@ -131,7 +135,7 @@ def test_idempotent(env):
 
 
 def test_failed_registration_still_sets_up_files_but_nothing_project_specific(env, monkeypatch):
-    monkeypatch.setattr(setup, "register_agy_project", lambda d: None)
+    monkeypatch.setattr(setup_core, "register_agy_project", lambda d: None)
     ask = Scripted({"Drive CLI": "y"})
     run(env, ask)
     assert env.registered == []
@@ -218,7 +222,7 @@ def test_git_is_mandatory_and_initialized_without_asking(env, tmp_path, capsys):
 
 def test_missing_target_is_created_when_confirmed(env, tmp_path):
     new = tmp_path / "brand-new"
-    run(env, Scripted({"ディレクトリ": "y"}), target=new)
+    run(env, Scripted(), target=new)
     assert (new / ".git").is_dir() and (new / ".agents/rules/agent-safety-rules.md").is_symlink()
 
 
@@ -355,7 +359,7 @@ def test_optional_shared_files_become_rules_and_warn_without_frontmatter(env, ca
     shared.mkdir()
     (shared / "local-tools.md").write_text("---\ntrigger: always_on\n---\ntools\n")
     (shared / "other.md").write_text("no frontmatter here\n")
-    monkeypatch.setattr(setup, "OPTIONAL_SHARED_FILES", ["local-tools.md", "other.md"])
+    monkeypatch.setattr(setup_core, "OPTIONAL_SHARED_FILES", ["local-tools.md", "other.md"])
     run(env)
     rules = env.target / ".agents/rules"
     assert not (rules / "local-tools.md").is_symlink()         # a copy: the agent cannot read into the config dir
@@ -457,7 +461,7 @@ def _status(env, capsys):
 
 
 def test_list_shows_unset_for_a_registered_but_unconfigured_project(env, capsys):
-    setup.register_agy_project(env.target.resolve())
+    setup_core.register_agy_project(env.target.resolve())
     out = _status(env, capsys)
     assert "[未設定]" in out and "未設定（必須）: ルール, Slack チャンネル" in out
     assert "未設定（任意）" not in out
@@ -522,6 +526,8 @@ def test_main_menu_shows_whether_the_tokens_are_set(env, capsys):
     assert "未設定（必須）: owner" in _status(env, capsys)
     config = env.cfg / "config.yaml"
     config.write_text("owner: U0OWNER\n" + config.read_text())
+    assert "未設定（必須）: projects_root" in _status(env, capsys)
+    config.write_text(f"projects_root: {env.tmp / 'agy-projects'}\n" + config.read_text())
     assert "[設定済み]" in _status(env, capsys)
 
 
@@ -763,7 +769,7 @@ def test_credentials_detach_removes_only_the_rules_file(env):
 
 def _google_project(env, **extra):
     run(env, Scripted(_google_answers(env, **extra)))
-    return setup.find_agy_project_json(env.target.resolve())
+    return setup_core.find_agy_project_json(env.target.resolve())
 
 
 def _allow(env):
@@ -976,7 +982,7 @@ def test_legacy_drive_cli_is_replaced_and_the_service_account_key_is_carried_ove
     (gd / f"{old}.sa.json").write_text(json.dumps(sa_key("old@proj.iam.gserviceaccount.com")))
     skill = env.target / ".agents/skills/gdrive-cli/SKILL.md"
     skill.parent.mkdir(parents=True)
-    skill.write_text(setup.SKILL_MARK + "\nold skill\n")
+    skill.write_text(setup_core.SKILL_MARK + "\nold skill\n")
     ask = Scripted({"（google-mcp）を使いますか": "y"})
     run(env, ask)
     name = google_mcp_setup.current_profile(env.target)
@@ -1029,3 +1035,59 @@ def test_google_mcp_setup_helpers(tmp_path):
 def test_read_and_write_tool_lists_do_not_overlap_and_match_the_server_tools():
     assert not set(google_mcp_setup.READ_TOOLS) & set(google_mcp_setup.WRITE_TOOLS)
     assert len(google_mcp_setup.READ_TOOLS) + len(google_mcp_setup.WRITE_TOOLS) == 30
+
+
+# --- install-time settings, and the core used without a terminal -----------------------------
+
+def config_value(env, key):
+    return (yaml.safe_load((env.cfg / "config.yaml").read_text()) or {}).get(key)
+
+
+def initial(env, ask):
+    setup.main(["--initial", "--prefix", str(env.prefix), "--bridge-config-dir", str(env.cfg)], ask=ask)
+
+
+def test_initial_asks_only_what_is_missing(env):
+    root = env.tmp / "agy-projects"
+    ask = Scripted({"owner の": "U0OWNER", "親ディレクトリ": str(root)},
+                   secrets={"SLACK_BOT_TOKEN": "xoxb-real", "SLACK_APP_TOKEN": "xapp-real"})
+    initial(env, ask)
+    assert root.is_dir() and config_value(env, "projects_root") == str(root) and config_value(env, "owner") == "U0OWNER"
+    assert env.registered == []                              # no project is touched
+    again = Scripted()
+    initial(env, again)
+    assert again.asked == []
+
+
+def test_the_projects_root_has_a_default_and_refuses_places_that_would_open_too_much(env):
+    initial(env, Scripted())
+    assert config_value(env, "projects_root") == os.path.expanduser("~/agy-projects")
+    home = os.path.expanduser("~")
+    for bad in ("relative/dir", home, "/", f"{home}/.ssh", f"{home}/.config/x", str(env.prefix),
+                str(env.prefix / "tools"), str(env.cfg), str(env.tmp)):
+        assert setup_core.projects_root_problem(bad, env.prefix, env.cfg), bad
+    assert setup_core.projects_root_problem(f"{home}/work/agents", env.prefix, env.cfg) is None
+    ask = Scripted({"親ディレクトリ": [home, str(env.tmp / "other")]})        # asked again after a bad one
+    run(env, ask)
+    assert config_value(env, "projects_root") == str(env.tmp / "other")
+
+
+def test_the_core_sets_a_project_up_without_asking_for_text_or_printing(env, capsys):
+    class Yes(setup_core.Confirm):
+        def yes_no(self, label, default=True):
+            return default
+
+    capsys.readouterr()
+    with report.capture() as lines:
+        project = setup_core.open_project(env.prefix, env.cfg, env.target.resolve())
+        setup_core.place_files(Yes(), project, env.prefix, env.cfg)
+    assert capsys.readouterr().out == "" and any("ルール" in l or "作成" in l for l in lines)
+    assert (env.target / ".agents/rules/agent-safety-rules.md").is_symlink()
+    assert any("禁止する設定" in l for l in lines)                 # what the helper modules say too
+    with pytest.raises(setup_core.SetupError):
+        setup_core.open_project(env.prefix, env.cfg, env.prefix)
+
+
+def test_the_core_never_reads_from_the_terminal():
+    source = Path(setup_core.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"\binput\(|getpass|sys\.exit|(?<![\w.])print\(", source)

@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 
+from report import report
+
 GLOBAL_SETTINGS_PATH = Path("~/.gemini/antigravity-cli/settings.json").expanduser()
 # 全プロジェクトに効く agy の hooks.json。以前の版は、ここに script-integrity フックを登録した。
 # フックは廃止したので、install.py が外す(スクリプトが無いのに登録が残ると、agy のコマンドが失敗する)。
@@ -74,7 +76,7 @@ def remove_global_hook(path: "Path | None" = None) -> bool:
         return False
     data.pop(HOOK_NAME)
     save_json(path, data)
-    print(f"  [削除] 廃止したスクリプト検査フック（{HOOK_NAME}）の登録を外しました（{path.name}）")
+    report(f"  [削除] 廃止したスクリプト検査フック（{HOOK_NAME}）の登録を外しました（{path.name}）")
     return True
 
 
@@ -99,9 +101,9 @@ def update_settings(deny_rules: list[str], trusted_workspaces: "list[str] | None
     if added_deny or added_ws:
         save_json(path, data)
     for e in added_deny:
-        print(f"  [追加] {describe_deny(e)}をエージェントに禁止する設定を作成しました")
+        report(f"  [追加] {describe_deny(e)}をエージェントに禁止する設定を作成しました")
     for e in added_ws:
-        print(f"  [追加] {e} を agy が信頼する作業ディレクトリとして登録しました")
+        report(f"  [追加] {e} を agy が信頼する作業ディレクトリとして登録しました")
     if not added_deny and not added_ws:
-        print("  [OK] agy の設定（settings.json）は、すでに最新です")
+        report("  [OK] agy の設定（settings.json）は、すでに最新です")
     return added_deny + added_ws

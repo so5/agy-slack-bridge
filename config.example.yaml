@@ -35,6 +35,10 @@
 # IDs, optional). Anywhere else, and when the members cannot be checked, it stays silent and
 # only logs why. Needs the bot scopes channels:read and groups:read.
 #owner: U0123ABCD
+
+# projects_root: new projects started from Slack are created under this directory only (projects
+# set up from a terminal can be anywhere). Asked by install.py.
+#projects_root: /home/you/agy-projects
 #allowed_bots: [U0456EFGH]
 #
 # `channels:` is empty until tools/setup_agy_project.py (or you) add entries;

@@ -8,7 +8,9 @@ there** (reasons below).
 | File | Contents |
 |---|---|
 | `install.py` | Installs the bridge itself, `tools/`, and a venv into the install location. Also creates a template for the config directory |
-| `setup_agy_project.py` | Configures an agy project (interactive, idempotent). Run it from the install location |
+| `setup_agy_project.py` | Configures an agy project (interactive, idempotent). Run it from the install location. It does the questions and menus (and takes the secrets) |
+| `setup_core.py` | The setup operations themselves. They neither ask for text nor print, so something other than a terminal (setup from Slack) can call them |
+| `report.py` | Where the setup operations' result lines go (printed, or collected by the caller) |
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
@@ -53,7 +55,8 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
     [--prefix <install location>] [--bridge-config-dir <config directory>]
 ```
 
-At the end, `install.py` asks whether to run `setup_agy_project.py` next (Y runs it
+On a terminal, `install.py` asks for the missing settings installing needs (Slack tokens, owner, projects directory), and
+at the end, `install.py` asks whether to run `setup_agy_project.py` next (Y runs it
 immediately; N prints the command to run later). `--no-setup` skips the prompt.
 Re-running `install.py` replaces the code (an upgrade). Files you placed in the install
 location yourself are deleted. Existing files in the config directory are not overwritten.

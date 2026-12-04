@@ -109,13 +109,15 @@ def test_setup_offer_yes_runs_setup_no_prints_command(dirs, capsys, monkeypatch)
         ran.clear()
         install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
                      input_fn=lambda _p, a=answer: a, runner=lambda cmd: ran.append(cmd))
-        assert bool(ran) == expect_run
+        assert ran[0][-1] == "--initial"                 # what installing needs is asked whatever the answer
+        assert (len(ran) == 2) == expect_run
     out = capsys.readouterr().out
     assert "後で設定する場合は" in out and f"{prefix.resolve()}/tools/setup_agy_project.py" in out
-    assert ran == []
+    assert len(ran) == 1
+    ran.clear()
     install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
                  input_fn=lambda _p: "y", runner=lambda cmd: ran.append(cmd))
-    assert ran[0][1:] == [f"{prefix.resolve()}/tools/setup_agy_project.py", "--prefix", str(prefix.resolve()),
+    assert ran[1][1:] == [f"{prefix.resolve()}/tools/setup_agy_project.py", "--prefix", str(prefix.resolve()),
                           "--bridge-config-dir", str(cfg.resolve())]
 
 

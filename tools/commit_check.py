@@ -15,6 +15,8 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
+from report import report
+
 HERE = Path(__file__).resolve().parent
 RELEASE_FILE = HERE / "gitleaks_release.json"
 HOOK_SOURCE = HERE / "git-hooks" / "secret_check.py"
@@ -106,20 +108,20 @@ def ensure_gitleaks(version: "str | None" = None, ask=None, get=fetch, home: "Pa
     found = find(home)
     if version is None:
         if found:
-            print(f"  [OK] gitleaks {version_of(found)}（{found}。変更しません）")
+            report(f"  [OK] gitleaks {version_of(found)}（{found}。変更しません）")
             return True
         version = pinned()["version"]
         if ask is None or ask(f"gitleaks {version} をダウンロードして {binary_path(home)} に入れますか? [Y/n]: "
                               ).strip().lower() not in ("", "y", "yes"):
-            print(f"  [警告] gitleaks がありません。コミット検査のあるプロジェクトでは、コミットがすべて止まります。"
+            report(f"  [警告] gitleaks がありません。コミット検査のあるプロジェクトでは、コミットがすべて止まります。"
                   f"導入するには `install.py --gitleaks-version {version}`、または手で入れてください。")
             return False
     try:
         download(version, binary_path(home), get)
     except (GitleaksError, OSError, tarfile.TarError) as exc:
-        print(f"  [警告] gitleaks を導入できませんでした: {exc}")
+        report(f"  [警告] gitleaks を導入できませんでした: {exc}")
         return False
-    print(f"  [導入] gitleaks {version}（{binary_path(home)}）")
+    report(f"  [導入] gitleaks {version}（{binary_path(home)}）")
     return True
 
 
@@ -174,32 +176,32 @@ def place_hooks(target_dir: Path, home: "Path | None" = None) -> bool:
     """コミット検査のフックを置く(自分のものは最新にする)。gitleaks.toml と secret-allow は、あれば触らない。"""
     reason = blocker(target_dir)
     if reason:
-        print(f"  [警告] コミット検査のフックを置きません: {reason}。このプロジェクトでは、機密情報のコミットは検査されません。")
+        report(f"  [警告] コミット検査のフックを置きません: {reason}。このプロジェクトでは、機密情報のコミットは検査されません。")
         return False
     hooks = target_dir / ".git" / "hooks"
     hooks.mkdir(exist_ok=True)
     pre, reftx, config = hooks / "pre-commit", hooks / "reference-transaction", hooks / "gitleaks.toml"
     text = hook_text(home)
     if pre.is_file() and pre.read_text(encoding="utf-8") == text and os.access(pre, os.X_OK):
-        print("  [OK] コミット検査のフックは、すでに最新です")
+        report("  [OK] コミット検査のフックは、すでに最新です")
     else:
         tmp = hooks / "pre-commit.tmp"
         tmp.write_text(text, encoding="utf-8")
         tmp.chmod(0o755)
         tmp.replace(pre)
-        print("  [配置] コミット検査のフック（.git/hooks/pre-commit）を置きました")
+        report("  [配置] コミット検査のフック（.git/hooks/pre-commit）を置きました")
     if not config.exists():
         shutil.copyfile(CONFIG_SOURCE, config)
         config.chmod(0o644)
-        print("  [配置] .git/hooks/gitleaks.toml（誤検知の例外は、人がここに書き足す）")
+        report("  [配置] .git/hooks/gitleaks.toml（誤検知の例外は、人がここに書き足す）")
     if _git_version() < MIN_GIT:
-        print(f"  [警告] git が {MIN_GIT[0]}.{MIN_GIT[1]} より古いので、reference-transaction フックは置きません"
+        report(f"  [警告] git が {MIN_GIT[0]}.{MIN_GIT[1]} より古いので、reference-transaction フックは置きません"
               "（`rebase --continue` や `--no-verify` のコミットは検査されません）。")
         if reftx.is_symlink():
             reftx.unlink()
     elif not reftx.is_symlink():
         reftx.symlink_to("pre-commit")
-        print("  [配置] .git/hooks/reference-transaction（pre-commit が動かない経路の検査）")
+        report("  [配置] .git/hooks/reference-transaction（pre-commit が動かない経路の検査）")
     if find(home) is None:
-        print("  [警告] gitleaks がありません。入れるまで、このプロジェクトのコミットはすべて止まります（install.py を実行してください）。")
+        report("  [警告] gitleaks がありません。入れるまで、このプロジェクトのコミットはすべて止まります（install.py を実行してください）。")
     return True

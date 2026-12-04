@@ -7,7 +7,9 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | ファイル | 内容 |
 |---|---|
 | `install.py` | ブリッジ本体・`tools/`・venv をインストール先に入れる。設定ディレクトリのひな形も作る |
-| `setup_agy_project.py` | agy プロジェクトの設定(対話式、冪等)。インストール先から実行する |
+| `setup_agy_project.py` | agy プロジェクトの設定(対話式、冪等)。インストール先から実行する。端末の質問とメニュー(と秘密の値の入力)を受け持つ |
+| `setup_core.py` | 設定の処理の本体。質問や表示をしないので、端末以外(Slack からの設定)からも呼べる |
+| `report.py` | 設定の処理の結果の行の出し先(端末に表示するか、呼び出し側が集めるか) |
 | `agy_settings.py` | agy の machine-wide な `settings.json` の読み書き(deny / trustedWorkspaces のみ)。install と setup が共有 |
 | `bridge_config.py` | `config.yaml` / `env` を、コメントを残したまま書き換える部品 |
 | `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る) |
@@ -51,7 +53,8 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
     [--prefix <インストール先>] [--bridge-config-dir <設定ディレクトリ>]
 ```
 
-`install.py` は最後に、続けて `setup_agy_project.py` を実行するか確認します(Y でそのまま実行、
+`install.py` は、端末ではインストール時に必須の設定(Slack のトークン、owner、プロジェクトの親ディレクトリ)のまだのものを聞き、
+最後に、続けて `setup_agy_project.py` を実行するか確認します(Y でそのまま実行、
 N なら後で実行するコマンドを表示)。`--no-setup` で確認を省略できます。
 `install.py` を再実行するとコードが入れ替わります(アップグレード)。インストール先に
 自分で置いたファイルは消えます。設定ディレクトリの既存ファイルは上書きしません。
