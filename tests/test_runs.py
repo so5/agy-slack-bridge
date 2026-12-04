@@ -501,21 +501,32 @@ def after_restart(world):
     return [p["text"] for p in world.slack.posts[world.before:]]
 
 
-def test_a_run_cut_off_by_a_restart_says_what_was_done_once(world, monkeypatch):
+def test_a_run_cut_off_by_a_restart_is_announced_once_in_plain_words(world, monkeypatch, caplog):
     thread = cut_off(world, monkeypatch)
     assert after_restart(world) == []                    # nothing is said while stopping
+    caplog.set_level("INFO")
     world.bridge.report_interrupted_runs()
     world.bridge.report_interrupted_runs()
     (notice,) = after_restart(world)
-    assert "✅ `step-a`" in notice and "❌ `step-b`" in notice and "⏳ `step-c`" in notice
-    assert "⚠️ `step-x` (終了コード 3)" in notice
+    assert "途中で止まりました" in notice and "step-" not in notice        # no commands for the reader
     assert world.slack.posts[-1]["thread_ts"] == thread
+    assert all(x in caplog.text for x in ("✅ `step-a`", "⚠️ `step-x` (終了コード 3)", "❌ `step-b`", "⏳ `step-c`"))
 
 
-def test_an_operation_waiting_for_permission_is_told_apart(world, monkeypatch):
+def test_the_record_tells_an_operation_waiting_for_permission_apart(world, monkeypatch):
     cut_off(world, monkeypatch, "ask rm x")
     world.bridge.report_interrupted_runs()
-    assert "✋ `rm x`" in after_restart(world)[0]
+    assert world.store.interruptions()[0]["ops"] == [("rm x", "waiting")]
+
+
+def test_the_check_posts_only_the_report_in_one_piece(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CHECK", "text 確認します。\n**終わったこと:** 取り込み\n**終わっていないこと:** 集計")
+    cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    notice, report, question = after_restart(world)
+    assert report.startswith("*終わったこと") and "確認します" not in report and "集計" in report
+    assert "確認できません" not in question and "どうしますか" in question
 
 
 def test_the_check_runs_read_only_without_mcp_and_asks_even_in_relaxed(tmp_path, monkeypatch):
@@ -532,7 +543,7 @@ def test_the_check_runs_read_only_without_mcp_and_asks_even_in_relaxed(tmp_path,
     assert seen == [(["acp"], True)]
     assert sent["session/load"]["mcpServers"] == [] and sent["session/set_mode"]["modeId"] == "default"
     assert "step-c" in sent["session/prompt"]["prompt"][0]["text"]
-    assert "確認が終わりました" in after_restart(world)[-1] and world.slack.buttons("resume_rerun")
+    assert "確認できません" not in after_restart(world)[-1] and world.slack.buttons("resume_rerun")
 
 
 def test_the_check_refuses_what_was_never_allowed(world, monkeypatch):
@@ -540,9 +551,20 @@ def test_the_check_refuses_what_was_never_allowed(world, monkeypatch):
     cut_off(world, monkeypatch)
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
-    said = "\n".join(after_restart(world))
+    said = after_restart(world)
     assert world.answers()[-1] == "deny" and world.slack.buttons("perm_once") is None
-    assert "分かっていること" in said and "打ち切りました" in said and "確認しきれませんでした" in said
+    assert len(said) == 2 and "確認できませんでした" in said[1]            # neither the command nor the preface
+    assert "cat out" not in "".join(said) and "ログを見ます" not in "".join(said)
+
+
+def test_a_report_written_before_the_refusal_is_still_shown(world, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_CHECK", "ask cat out")
+    monkeypatch.setenv("FAKE_AGY_CHECK_SAYS", "**終わったこと:** 取り込み")
+    cut_off(world, monkeypatch)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    _, report, question = after_restart(world)
+    assert "取り込み" in report and "確認できませんでした" in question
 
 
 def test_the_check_may_use_what_the_conversation_allows(world, monkeypatch):
@@ -551,7 +573,7 @@ def test_the_check_may_use_what_the_conversation_allows(world, monkeypatch):
     world.store.add_grant(world.store.get("C1", thread), "command(cat out)")
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
-    assert world.answers()[-1] == "allow" and "確認が終わりました" in after_restart(world)[-1]
+    assert world.answers()[-1] == "allow" and "確認できません" not in after_restart(world)[-1]
 
 
 def test_buttons_are_offered_even_when_the_check_fails(world, monkeypatch):
@@ -559,7 +581,9 @@ def test_buttons_are_offered_even_when_the_check_fails(world, monkeypatch):
     cut_off(world, monkeypatch)
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
-    assert "利用枠" in "\n".join(after_restart(world)) and world.slack.buttons("resume_end")
+    said = after_restart(world)
+    assert len(said) == 2 and "利用上限のため確認できませんでした（約1時間2分後に回復）" in said[1]
+    assert "quota" not in "".join(said) and world.slack.buttons("resume_end")
 
 
 def test_a_check_cut_off_by_a_restart_is_not_repeated(world, monkeypatch):
@@ -571,7 +595,7 @@ def test_a_check_cut_off_by_a_restart_is_not_repeated(world, monkeypatch):
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
     world.bridge.follow_up_interruptions()
-    assert len(world.calls()) == calls and "確認はやり直しません" in after_restart(world)[-1]
+    assert len(world.calls()) == calls and "確認できませんでした" in after_restart(world)[-1]
     assert len(after_restart(world)) == 2
 
 
@@ -591,6 +615,7 @@ def test_a_resume_button_works_once_and_only_for_the_owner(world, monkeypatch, b
     assert len(new) == prompts and "期限切れ" in world.slack.updates[-1]["text"] + world.slack.everything()
     if prompts:
         assert "やり直してください" in new[0]["params"]["prompt"][0]["text"]
+        assert "step-c" in new[0]["params"]["prompt"][0]["text"]
 
 
 @pytest.mark.parametrize("when", ["before the check", "after the buttons"])

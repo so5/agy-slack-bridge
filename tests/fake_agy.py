@@ -74,7 +74,7 @@ class Session:
         if text.startswith("ブリッジの停止・再起動で、直前の実行が中断しました"):     # the bridge's own check
             word, _, rest = os.environ.get("FAKE_AGY_CHECK", "text 確認した").partition(" ")
             if word == "ask":
-                self.say("分かっていること。")
+                self.say(os.environ.get("FAKE_AGY_CHECK_SAYS", "ログを見ます。"))
         call = {"toolCallId": f"call_{uuid.uuid4().hex[:8]}"}
         if word == "steps":         # done, exited non-zero (completed, as agy reports it), failed, still running
             for command, status, code in (("step-a", "completed", 0), ("step-x", "completed", 3),

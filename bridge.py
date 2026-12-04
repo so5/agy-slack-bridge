@@ -1027,7 +1027,7 @@ def _button(label: str, action_id: str, value: dict, style: Optional[str] = None
 def _resume_blocks(text: str, token: str) -> list[dict]:
     value = {"req": token}
     return _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"resume_{token}", "elements": [
-        _button("再実行する", "resume_rerun", value, "primary"), _button("終了する", "resume_end", value)]}]
+        _button("続きをやる", "resume_rerun", value, "primary"), _button("ここで終わる", "resume_end", value)]}]
 
 
 def _permission_blocks(text: str, run_id: str, request_id: str, entry: Optional[str]) -> list[dict]:
@@ -1382,8 +1382,7 @@ class ThreadRun:
                 return
             log.error("session/prompt failed: %s", message)
             self._flush()
-            self._post(_agy_failure_text(message, self.model, self.conversation_id))
-            self.reported = True
+            self._report_problem(_agy_failure_text(message, self.model, self.conversation_id), message)
             return
         reason = (result or {}).get("stopReason")
         log.info("prompt ended: stopReason=%s still running=%d", reason, len(self.outstanding))
@@ -1391,7 +1390,8 @@ class ThreadRun:
             return      # superseded by a follow-up message, which carries the work on
         if reason not in ("end_turn", "cancelled", None):
             self._flush()
-            self._post(f":warning: agy のターンが途中で終わりました（{reason}）。「続けて」と返信すると続けられます。")
+            self._report_problem(f":warning: agy のターンが途中で終わりました（{reason}）。「続けて」と返信すると続けられます。",
+                                 str(reason))
 
     def _on_update(self, session_id: str, update: dict) -> None:
         if session_id != self.session_id:
@@ -1680,6 +1680,10 @@ class ThreadRun:
         finally:
             self._cleanup()
 
+    def _report_problem(self, text: str, error: str) -> None:
+        self._post(text)
+        self.reported = True
+
     def _fail(self, exc: Exception) -> None:
         if SHUTTING_DOWN.wait(SHUTDOWN_SETTLE_SEC if isinstance(exc, agy_acp.AcpError) else 0):
             return
@@ -1689,14 +1693,13 @@ class ThreadRun:
             log.exception("could not post the rest of the reply")
         if isinstance(exc, sandbox.SandboxError):
             log.error("sandbox unavailable: %s", exc)
-            self._post(_agy_failure_text(f"{SANDBOX_FAILED_PREFIX}: {exc}"))
+            self._report_problem(_agy_failure_text(f"{SANDBOX_FAILED_PREFIX}: {exc}"), str(exc))
         elif isinstance(exc, ModelUnavailable):
             log.error("%s", exc)
-            self._post(f":x: {exc}")
+            self._report_problem(f":x: {exc}", str(exc))
         else:
             log.error("agy run failed", exc_info=exc)
-            self._post(_agy_failure_text(str(exc), self.model, self.conversation_id))
-        self.reported = True
+            self._report_problem(_agy_failure_text(str(exc), self.model, self.conversation_id), str(exc))
         with self._guard:
             dropped = self._offered + len(self.held) - (0 if self.first_handled else 1)
         if dropped > 0:
@@ -1728,13 +1731,17 @@ class ThreadRun:
 class CheckRun(ThreadRun):
     """The look at what an interrupted run had done, started by the bridge with nobody asking: in
     both permission modes agy asks, the project is read-only, there are no MCP servers, and whatever
-    was not allowed before is refused. It takes no messages: a reply gets a run of its own."""
+    was not allowed before is refused. It takes no messages: a reply gets a run of its own.
+
+    What it posts is for someone who is not an engineer: the report, once, at the end. What was
+    refused or went wrong goes to the log only."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.relaxed = False
-        self.refused: Optional[str] = None
-        self.ok = False             # it said something and was not cut short
+        self.refused = False
+        self.quota_note: Optional[str] = None
+        self.ok = False             # the report was posted and nothing cut it short
 
     def offer(self, text: str) -> bool:
         return False
@@ -1768,19 +1775,37 @@ class CheckRun(ThreadRun):
             reject = agy_acp.option_id(params.get("options") or [], "reject_once")
             entry, describe, _ = agy_acp.describe_permission(tool_call, self.mcp_names)
             if reject and not (entry and self.store.has_grant(self.conversation_id, entry)):
-                log.info("refused during a check after a restart: %r", entry or describe)
+                log.info("refused during a check after a restart: %r", self._mask(entry or describe))
                 self.denied_calls.add(tool_call.get("toolCallId"))
-                self.refused = _slack_escape(self._mask(describe))[:500]
+                self.refused = True
                 self._answer(rpc_id, reject)
                 return
         super()._on_request(rpc_id, method, params)
 
+    def _flush(self, final: bool = True) -> None:
+        """Nothing is posted along the way: _finish_report posts the report."""
+
+    def _report_failures(self) -> None:
+        for tool_call, reason in self.failures.values():
+            log.info("failed during a check after a restart: %s", self._mask(f"{tool_call.get('rawInput')} {reason}"))
+        self.failures = {}
+
+    def _report_problem(self, text: str, error: str) -> None:
+        self.quota_note = run_log.quota_note(error)
+        self.refused = True         # whatever it was, the check did not get through
+
     def _finish_report(self) -> None:
-        self._flush()
         self._report_failures()
-        if self.refused:
-            self._post(f":no_entry_sign: 確認の中で、許可していない操作が必要になったため、そこで打ち切りました: `{self.refused}`")
-        self.ok = self.posted and not self.refused and not self.stopped
+        text, self.buffer = self.buffer, ""
+        report = run_log.report_part(text)
+        if report is None and not self.refused and not self.stopped:
+            report = text.strip() or None       # not in the asked form, but it did get through
+        if report is None:
+            if text.strip():
+                log.info("not posting the unfinished reply of a check: %r", self._mask(text))
+            return
+        self._post_agent_text(report)
+        self.ok = not self.refused and not self.stopped
 
 
 class ModelUnavailable(RuntimeError):
@@ -1933,7 +1958,7 @@ class Bridge:
             return
         self._taken_over(channel_id, thread_key)
         if self.runs.checking(channel_id, thread_key):
-            say(":hourglass: 中断後の状況の確認が終わってから、このメッセージを agy に渡します。")
+            say(":hourglass: 状況の確認が終わってから、このメッセージに取りかかります。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
 
     def _taken_over(self, channel_id: str, thread_key: str) -> None:
@@ -1981,9 +2006,9 @@ class Bridge:
             return
         ts = message_ts or record["message_ts"]
         if choice == "end":
-            self._rewrite(channel_id, ts, ":checkered_flag: 中断した作業は、ここで終了しました。")
+            self._rewrite(channel_id, ts, ":checkered_flag: 中断した作業は、ここで終わりにしました。")
             return
-        self._rewrite(channel_id, ts, ":arrows_counterclockwise: 再実行を指示しました。")
+        self._rewrite(channel_id, ts, ":arrows_counterclockwise: 中断した作業の続きに取りかかります。")
         self.runs.submit(channel_id, record["thread"], self.channel_map[channel_id],
                          run_log.rerun_prompt(record["ops"]))
 
@@ -2014,10 +2039,10 @@ class Bridge:
                 continue
             if self.store.get(record["channel"], record["thread"]) is None:     # nothing to look into
                 self.store.drop_interruption(record["channel"], record["thread"])
-                self._post_into(record, ":warning: ブリッジが停止・再起動したため、このスレッドの実行は中断しました。"
-                                        "続ける場合は、このスレッドに返信してください。")
+                self._post_into(record, run_log.STOPPED_NOTICE + "続ける場合は、このスレッドに返信してください。")
                 continue
-            self._post_into(record, run_log.notice(record["ops"], _slack_escape))
+            log.info("interrupted run in %s: %s", record["channel"], " / ".join(run_log.lines(record["ops"])))
+            self._post_into(record, run_log.CHECKING_NOTICE)
             self.store.advance_interruption(record["token"], "new", "listed")
 
     def follow_up_interruptions(self) -> None:
@@ -2026,7 +2051,7 @@ class Bridge:
         for record in self.store.interruptions():
             try:
                 if record["state"] == "checking":
-                    self._offer(record, "状況の確認中にブリッジが停止したため、確認はやり直しません。")
+                    self._offer(record, run_log.NOT_CHECKED)
                 elif record["state"] == "listed":
                     self._check(record)
             except Exception:
@@ -2045,14 +2070,17 @@ class Bridge:
             return
         run.done.wait()
         if not SHUTTING_DOWN.is_set():
-            self._offer(record, "状況の確認が終わりました。" if run.ok else "状況は確認しきれませんでした。")
+            failed = run_log.NOT_CHECKED
+            if run.quota_note:
+                failed = run.quota_note + failed.split("。", 1)[1]
+            self._offer(record, None if run.ok else failed)
 
-    def _offer(self, record: dict, lead: str) -> None:
+    def _offer(self, record: dict, problem: Optional[str]) -> None:
         if not self._may_announce(record):
             return
         if not self.store.advance_interruption(record["token"], "checking", "offered"):
             return                                  # a reply took over meanwhile
-        text = f":grey_question: {lead}中断した作業をどうしますか？（返信で指示することもできます）"
+        text = ":grey_question: " + (f"{problem}\n" if problem else "") + run_log.QUESTION
         ts = self._post_into(record, text, _resume_blocks(text, record["token"]))
         if ts and not self.store.set_interruption_message(record["token"], ts):
             self._rewrite(record["channel"], ts, ":information_source: 返信があったため、このボタンは無効にしました。")
