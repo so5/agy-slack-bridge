@@ -146,20 +146,30 @@ written for a reader who is not an engineer:
 1. **Says the work stopped part way** (without calling agy). The list of operations is not posted; it goes to the
    bridge's log (✅ done / ⚠️ exit code other than 0 / ❌ failed / ⏳ completion not confirmed / ✋ waiting for
    permission / 🚫 refused).
-2. **agy checks the state and reports briefly what is finished and what is not** (and anything that needs your
-   attention). The record is attached to its instruction. Once per interruption, one thread at a time. In this check:
+2. **agy checks the state and reports in two lines**: what it stopped in the middle of (⏳), and how the work up to
+   there went (✅ all fine / ⚠️ some result cannot be confirmed). For an operation that exited with a code other than
+   0, agy judges from the request (reading files if needed) whether that was intended; ⚠️ is only for a problem or
+   for what it cannot judge (the judgement is agy's and can be wrong; the record of each operation stays in the log).
+   The record is attached to its instruction. Once per interruption, one thread at a time. In this check:
    - permissions are asked even in a `permission_mode: relaxed` channel, and file edits are not passed automatically;
    - the project and the `sandbox.rw` places are read-only, and no MCP servers are used;
    - "allow in this conversation" and the project's permanent grants apply; any other request is refused automatically
      (which ends the check there). **What an allowed operation writes elsewhere over the network cannot be stopped.**
    - progress, refused operations and errors are not posted; they go to the log. If the check did not get through, only
      that is said (with the expected recovery time when the quota is the reason).
-3. **Buttons.** "続きをやる" (carry on) asks, in the normal mode, to redo the interrupted work after making sure
-   finished writes are not repeated. "ここで終わる" (leave it) does not call agy. One of them, once.
+3. **Buttons.**
+   - "続きをやる" (carry on) asks, in the normal mode, to redo the interrupted work after making sure finished writes
+     are not repeated.
+   - "やめる" (leave it) ends it without calling agy.
+   - "調査する" (look into it) asks agy to examine the unconfirmed results and the operation it stopped in, and report
+     (it is told not to redo or continue the work). As in a normal run, MCP servers are available and the project is
+     writable, but permissions are asked even in a `relaxed` channel, and for file edits too. Operations allowed "in
+     this conversation" or by the project's permanent grants run unasked. Afterwards "続きをやる" and "やめる" are
+     offered (and "調査する" again if the investigation did not get through).
 
-Replying in the thread with an instruction cancels the check and the buttons still to come (a reply sent while the
-check is running is passed on after it). If the bridge is cut off again during the check, the check is not repeated;
-only the buttons are offered.
+Replying in the thread with an instruction cancels the check and the buttons still to come (a reply sent while a
+check or an investigation is running is passed on after it). If the bridge is cut off during either, it is not
+repeated; only the buttons are offered.
 
 ## Who may use it
 
@@ -287,7 +297,7 @@ turns the question into Slack buttons and answers it **inside the same turn**. a
 | この会話では許可 (allow in this conversation) | the same command (the same path for a file edit, the same tool for MCP) runs without asking for the rest of the conversation |
 | 拒否 (refuse) | not run. **agy's turn ends there.** Reply in the thread to continue |
 | 実行を停止 (stop) | cancels the whole run |
-| 続きをやる / ここで終わる (carry on / leave it) | offered after an [interrupted run](#interrupted-runs) |
+| 続きをやる / やめる / 調査する (carry on / leave it / look into it) | offered after an [interrupted run](#interrupted-runs) |
 
 - "Allow in this conversation" is remembered by the bridge, which answers agy "once" each time. The project's allow
   list is not changed, so it does not apply to other conversations. Commands match exactly. Where the form cannot be

@@ -624,7 +624,8 @@ class ThreadStore:
             self._conn.commit()
 
     # An interruption: a run that never ended. state: new (not announced) -> listed (announced,
-    # not checked) -> checking -> offered (buttons). Each step is taken once, whatever restarts.
+    # not checked) -> checking -> offered (buttons) <-> investigating (the owner asked for a closer
+    # look). Each step is taken once, whatever restarts.
     def interrupt_active_runs(self) -> None:
         """Turns the runs the bridge stopped under into interruptions, with what they had done."""
         with self._lock:
@@ -676,6 +677,18 @@ class ThreadStore:
 
     def drop_interruption(self, channel_id: str, thread_ts: str) -> "dict | None":
         return self._take("channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+
+    def start_investigation(self, token: str, channel_id: str) -> "dict | None":
+        """offered -> investigating, for the button. The record stays: buttons follow the
+        investigation, also after a restart. Its message is no longer one to invalidate."""
+        with self._lock:
+            row = self._conn.execute(f"{self._INTERRUPTION} WHERE token=? AND channel_id=? AND state='offered'",
+                                     (token, channel_id)).fetchone()
+            if row:
+                self._conn.execute("UPDATE interruptions SET state='investigating', message_ts=NULL WHERE token=?",
+                                   (token,))
+                self._conn.commit()
+        return self._interruption(row) if row else None
 
     def take_offer(self, token: str, channel_id: str) -> "dict | None":
         """The interruption a button is about. Returned once: a second press gets None."""
@@ -1024,10 +1037,12 @@ def _button(label: str, action_id: str, value: dict, style: Optional[str] = None
     return button
 
 
-def _resume_blocks(text: str, token: str) -> list[dict]:
+def _resume_blocks(text: str, token: str, investigate: bool = True) -> list[dict]:
     value = {"req": token}
-    return _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"resume_{token}", "elements": [
-        _button("続きをやる", "resume_rerun", value, "primary"), _button("ここで終わる", "resume_end", value)]}]
+    elements = [_button("続きをやる", "resume_rerun", value, "primary"), _button("やめる", "resume_end", value)]
+    if investigate:
+        elements.append(_button("調査する", "resume_investigate", value))
+    return _text_to_section_blocks(text) + [{"type": "actions", "block_id": f"resume_{token}", "elements": elements}]
 
 
 def _permission_blocks(text: str, run_id: str, request_id: str, entry: Optional[str]) -> list[dict]:
@@ -1808,6 +1823,50 @@ class CheckRun(ThreadRun):
         self.ok = not self.refused and not self.stopped
 
 
+class InvestigateRun(ThreadRun):
+    """The closer look the owner asks for after a restart. A turn like any other (MCP, writable
+    project, permission questions), except that it asks in relaxed channels and for file edits too.
+    It takes no messages: a reply gets a run of its own, with the channel's usual mode."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.relaxed = False
+        self.problem = False
+        self.ok = False             # it got through to the end
+
+    def offer(self, text: str) -> bool:
+        return False
+
+    def give(self, prompt: str) -> None:
+        ThreadRun.offer(self, prompt)
+
+    def _set_mode(self) -> None:
+        # without "default" file edits could pass unasked: no investigation then
+        self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "default"})
+
+    def _mark_begin(self) -> None:
+        pass                        # the interruption record covers a restart
+
+    def _mark_end(self) -> None:
+        pass
+
+    def _record(self, call_id, tool_call, status, force=False) -> None:
+        pass                        # the record stays that of the interrupted run
+
+    def _report_failures(self) -> None:
+        for tool_call, reason in self.failures.values():
+            log.info("failed during an investigation: %s", self._mask(f"{tool_call.get('rawInput')} {reason}"))
+        self.failures = {}
+
+    def _report_problem(self, text: str, error: str) -> None:
+        self.problem = True
+        super()._report_problem(text, error)
+
+    def _finish_report(self) -> None:
+        super()._finish_report()
+        self.ok = not (self.problem or self.stopped or self.denied_note)
+
+
 class ModelUnavailable(RuntimeError):
     """The channel's model / effort cannot be set: do not silently use another one."""
 
@@ -1840,18 +1899,18 @@ class Runs:
         run.start()
         return run
 
-    def checking(self, channel_id: str, thread_key: str) -> bool:
+    def current(self, channel_id: str, thread_key: str) -> "Optional[ThreadRun]":
         with self._lock:
-            return isinstance(self._by_thread.get((channel_id, thread_key)), CheckRun)
+            return self._by_thread.get((channel_id, thread_key))
 
-    def submit_check(self, channel_id: str, thread_key: str, channel_cfg: dict, prompt: str,
-                     conversation_id: str) -> "Optional[CheckRun]":
-        """None when the thread already has a run: someone has taken over."""
+    def submit_after_restart(self, kind: "type[CheckRun] | type[InvestigateRun]", channel_id: str,
+                             thread_key: str, channel_cfg: dict, prompt: str, conversation_id: str):
+        """A check or an investigation. None when the thread already has a run: someone has taken over."""
         with self._lock:
             if (channel_id, thread_key) in self._by_thread:
                 return None
-            run = CheckRun(self, self.client, self.store, channel_id, thread_key, channel_cfg,
-                           conversation_id=conversation_id)
+            run = kind(self, self.client, self.store, channel_id, thread_key, channel_cfg,
+                       conversation_id=conversation_id)
             run.give(prompt)
             self._by_thread[(channel_id, thread_key)] = run
             self._by_id[run.id] = run
@@ -1957,8 +2016,10 @@ class Bridge:
         if not text:
             return
         self._taken_over(channel_id, thread_key)
-        if self.runs.checking(channel_id, thread_key):
-            say(":hourglass: 状況の確認が終わってから、このメッセージに取りかかります。")
+        current = self.runs.current(channel_id, thread_key)
+        if isinstance(current, (CheckRun, InvestigateRun)):
+            what = "状況の確認" if isinstance(current, CheckRun) else "調査"
+            say(f":hourglass: {what}が終わってから、このメッセージに取りかかります。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
 
     def _taken_over(self, channel_id: str, thread_key: str) -> None:
@@ -1974,8 +2035,8 @@ class Bridge:
             log.exception("failed to update a slack message")
 
     def handle_button(self, body: dict, choice: str) -> None:
-        """`choice`: once / conversation / deny / stop, rerun / end (after a restart), or expired (a
-        button of an earlier version)."""
+        """`choice`: once / conversation / deny / stop, rerun / end / investigate (after a restart),
+        or expired (a button of an earlier version)."""
         channel_id = (body.get("channel") or {}).get("id")
         if channel_id not in self.channel_map:
             return
@@ -1987,7 +2048,7 @@ class Bridge:
             run = self.runs.get(value.get("run"))
         except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
             value, run = {}, None
-        if choice in ("rerun", "end"):
+        if choice in ("rerun", "end", "investigate"):
             self._resume(channel_id, (body.get("message") or {}).get("ts"), value.get("req"), choice)
         elif run and run.channel_id == channel_id and choice == "stop":
             run.stop()
@@ -1999,7 +2060,8 @@ class Bridge:
                 self.client.chat_update(channel=channel_id, ts=ts, text=_EXPIRED_BUTTON_TEXT, blocks=[])
 
     def _resume(self, channel_id: str, message_ts: Optional[str], token, choice: str) -> None:
-        record = self.store.take_offer(str(token), channel_id)
+        claim = self.store.start_investigation if choice == "investigate" else self.store.take_offer
+        record = claim(str(token), channel_id)
         if not record:
             if message_ts:
                 self._rewrite(channel_id, message_ts, _EXPIRED_BUTTON_TEXT)
@@ -2007,6 +2069,10 @@ class Bridge:
         ts = message_ts or record["message_ts"]
         if choice == "end":
             self._rewrite(channel_id, ts, ":checkered_flag: 中断した作業は、ここで終わりにしました。")
+            return
+        if choice == "investigate":
+            self._rewrite(channel_id, ts, ":mag: 中断した作業を調査します。")
+            threading.Thread(target=self._investigate, args=(record,), daemon=True).start()
             return
         self._rewrite(channel_id, ts, ":arrows_counterclockwise: 中断した作業の続きに取りかかります。")
         self.runs.submit(channel_id, record["thread"], self.channel_map[channel_id],
@@ -2052,6 +2118,8 @@ class Bridge:
             try:
                 if record["state"] == "checking":
                     self._offer(record, run_log.NOT_CHECKED)
+                elif record["state"] == "investigating":
+                    self._offer(record, "調査が途中で止まりました。", before="investigating")
                 elif record["state"] == "listed":
                     self._check(record)
             except Exception:
@@ -2063,8 +2131,8 @@ class Bridge:
         if not self._may_announce(record) or not self.store.advance_interruption(record["token"], "listed", "checking"):
             return
         channel_id, thread = record["channel"], record["thread"]
-        run = self.runs.submit_check(channel_id, thread, self.channel_map[channel_id],
-                                     run_log.check_prompt(record["ops"]), self.store.get(channel_id, thread))
+        run = self.runs.submit_after_restart(CheckRun, channel_id, thread, self.channel_map[channel_id],
+                                             run_log.check_prompt(record["ops"]), self.store.get(channel_id, thread))
         if run is None:
             self.store.drop_interruption(channel_id, thread)
             return
@@ -2075,19 +2143,35 @@ class Bridge:
                 failed = run.quota_note + failed.split("。", 1)[1]
             self._offer(record, None if run.ok else failed)
 
-    def _offer(self, record: dict, problem: Optional[str]) -> None:
+    def _investigate(self, record: dict) -> None:
+        """Runs the investigation, then offers the buttons again: without "investigate" once it
+        got through."""
+        channel_id, thread = record["channel"], record["thread"]
+        run = self.runs.submit_after_restart(InvestigateRun, channel_id, thread, self.channel_map[channel_id],
+                                             run_log.investigate_prompt(record["ops"]),
+                                             self.store.get(channel_id, thread))
+        if run is None:
+            self.store.drop_interruption(channel_id, thread)
+            return
+        run.done.wait()
+        if not SHUTTING_DOWN.is_set():
+            self._offer(record, None, before="investigating", investigate=not run.ok)
+
+    def _offer(self, record: dict, problem: Optional[str], before: str = "checking",
+               investigate: bool = True) -> None:
         if not self._may_announce(record):
             return
-        if not self.store.advance_interruption(record["token"], "checking", "offered"):
+        if not self.store.advance_interruption(record["token"], before, "offered"):
             return                                  # a reply took over meanwhile
         text = ":grey_question: " + (f"{problem}\n" if problem else "") + run_log.QUESTION
-        ts = self._post_into(record, text, _resume_blocks(text, record["token"]))
+        ts = self._post_into(record, text, _resume_blocks(text, record["token"], investigate))
         if ts and not self.store.set_interruption_message(record["token"], ts):
             self._rewrite(record["channel"], ts, ":information_source: 返信があったため、このボタンは無効にしました。")
 
 
 BUTTON_ACTIONS = {"perm_once": "once", "perm_conversation": "conversation", "perm_deny": "deny",
                   "run_stop": "stop", "resume_rerun": "rerun", "resume_end": "end",
+                  "resume_investigate": "investigate",
                   # buttons posted by earlier versions
                   "grant_once": "expired", "grant_permanent": "expired", "deny_grant": "expired"}
 

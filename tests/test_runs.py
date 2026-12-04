@@ -520,12 +520,13 @@ def test_the_record_tells_an_operation_waiting_for_permission_apart(world, monke
 
 
 def test_the_check_posts_only_the_report_in_one_piece(world, monkeypatch):
-    monkeypatch.setenv("FAKE_AGY_CHECK", "text 確認します。\n**終わったこと:** 取り込み\n**終わっていないこと:** 集計")
+    monkeypatch.setenv("FAKE_AGY_CHECK", "text 確認します。\n⏳ 集計の途中で止まっていました。\n\n"
+                                         "- ✅ そこまでの処理は、すべて問題ありません。\n以上です。")
     cut_off(world, monkeypatch)
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
     notice, report, question = after_restart(world)
-    assert report.startswith("*終わったこと") and "確認します" not in report and "集計" in report
+    assert report == "⏳ 集計の途中で止まっていました。\n✅ そこまでの処理は、すべて問題ありません。"
     assert "確認できません" not in question and "どうしますか" in question
 
 
@@ -559,7 +560,7 @@ def test_the_check_refuses_what_was_never_allowed(world, monkeypatch):
 
 def test_a_report_written_before_the_refusal_is_still_shown(world, monkeypatch):
     monkeypatch.setenv("FAKE_AGY_CHECK", "ask cat out")
-    monkeypatch.setenv("FAKE_AGY_CHECK_SAYS", "**終わったこと:** 取り込み")
+    monkeypatch.setenv("FAKE_AGY_CHECK_SAYS", "⏳ 取り込みの途中で止まっていました。")
     cut_off(world, monkeypatch)
     world.bridge.report_interrupted_runs()
     world.bridge.follow_up_interruptions()
@@ -636,6 +637,80 @@ def test_a_reply_takes_over(world, monkeypatch, when):
         assert len(world.received("session/prompt")) == sent
     else:
         assert world.slack.buttons("resume_rerun") is None
+
+
+def until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def offered(world, monkeypatch, *cut):
+    thread = cut_off(world, monkeypatch, *cut)
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    return thread
+
+
+def labels(world):
+    blocks = [p["blocks"] for p in world.slack.posts if p.get("blocks") and
+              any(b.get("block_id", "").startswith("resume_") for b in p["blocks"])][-1]
+    return [e["text"]["text"] for e in blocks[-1]["elements"]]
+
+
+def test_an_investigation_asks_even_in_relaxed_and_is_followed_by_two_buttons(tmp_path, monkeypatch):
+    world = World(tmp_path, monkeypatch, permission_mode="relaxed")
+    offered(world, monkeypatch)
+    assert labels(world) == ["続きをやる", "やめる", "調査する"]
+    seen = []
+    monkeypatch.setattr(bridge, "_sandboxed",
+                        lambda cmd, root, cfg, read_only=False: (seen.append((cmd[1:], read_only)), cmd)[1])
+    start = len(world.received())
+    world.click("resume_investigate")
+    until(lambda: labels(world) == ["続きをやる", "やめる"])
+    sent = {m["method"]: m["params"] for m in world.received()[start:] if "method" in m}
+    assert seen == [(["acp"], False)] and sent["session/set_mode"]["modeId"] == "default"
+    assert "step-c" in sent["session/prompt"]["prompt"][0]["text"] and "調べた" in world.slack.everything()
+    world.click("resume_end")
+    assert world.store.interruptions() == []
+
+
+def test_an_investigation_that_did_not_get_through_can_be_asked_for_again(world, monkeypatch):
+    offered(world, monkeypatch)
+    monkeypatch.setenv("FAKE_AGY_INVESTIGATE", "quota")
+    before = len(world.slack.posts)
+    world.click("resume_investigate")
+    until(lambda: world.store.interruptions()[0]["state"] == "offered" and len(world.slack.posts) >= before + 2)
+    until(lambda: world.store.interruptions()[0]["message_ts"])
+    assert labels(world) == ["続きをやる", "やめる", "調査する"]
+
+
+def test_a_reply_during_an_investigation_waits_and_takes_over(world, monkeypatch):
+    thread = offered(world, monkeypatch)
+    monkeypatch.setenv("FAKE_AGY_INVESTIGATE", "ask cat out")
+    world.click("resume_investigate")
+    until(lambda: world.slack.buttons("perm_once"))
+    buttons = len([p for p in world.slack.posts if "どうしますか" in p["text"]])
+    world.message("text 自分で指示する", thread=thread)
+    assert any("調査が終わってから" in p["text"] for p in world.slack.posts)
+    world.click("perm_once")
+    world.finished(thread)
+    until(lambda: "自分で指示する" in world.received("session/prompt")[-1]["params"]["prompt"][0]["text"])
+    time.sleep(0.2)
+    assert world.store.interruptions() == []
+    assert len([p for p in world.slack.posts if "どうしますか" in p["text"]]) == buttons
+
+
+def test_an_investigation_cut_off_by_a_restart_only_brings_the_buttons_back(world, monkeypatch):
+    offered(world, monkeypatch)
+    (record,) = world.store.interruptions()
+    world.store.start_investigation(record["token"], "C1")
+    calls = len(world.calls())
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    assert len(world.calls()) == calls and "調査が途中で止まりました" in world.slack.posts[-1]["text"]
+    assert world.store.interruptions()[0]["ops"] == record["ops"]
 
 
 def test_no_restart_notice_into_a_channel_with_others(world):

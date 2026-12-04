@@ -75,6 +75,8 @@ class Session:
             word, _, rest = os.environ.get("FAKE_AGY_CHECK", "text 確認した").partition(" ")
             if word == "ask":
                 self.say(os.environ.get("FAKE_AGY_CHECK_SAYS", "ログを見ます。"))
+        if text.startswith("中断した作業を調査してください"):
+            word, _, rest = os.environ.get("FAKE_AGY_INVESTIGATE", "text 調べた").partition(" ")
         call = {"toolCallId": f"call_{uuid.uuid4().hex[:8]}"}
         if word == "steps":         # done, exited non-zero (completed, as agy reports it), failed, still running
             for command, status, code in (("step-a", "completed", 0), ("step-x", "completed", 3),
