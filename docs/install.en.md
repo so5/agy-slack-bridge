@@ -34,6 +34,37 @@
   installs.
 - `agy` is not installed. Install it the official way and log in as the user that runs the bridge.
 
+## What is changed on the machine
+
+Besides the install location (`<prefix>`) and the config directory, these places are changed. **They are not separate
+per install**: a second install on the same machine (for trials, say) shares them.
+
+**With root (`sudo`)** (only to install missing dependencies, and to prepare or perform tool installation)
+
+| Place | | When |
+|---|---|---|
+| OS packages | `bubblewrap`, `git`, Python's `venv` etc.; Cinc Client (package `cinc`, `/opt/cinc`) | a dependency is missing, or the tool installer is prepared |
+| `/opt/agy-slack-bridge-chef` | root-owned recipes and tool definitions (re-placed each time) | same |
+| `/usr/local/sbin/agy-tool-install` | the command that installs tools | `--enable-tool-install` |
+| `/etc/sudoers.d/agy-slack-bridge` | allows that command only, without password, to the bridge's user | `--enable-tool-install` |
+| `/opt/agy-tools`, OS packages | the installed tools | a tool is installed from `/agy-setup` |
+
+Running `--enable-tool-install` from a second install replaces the definitions and recipes in
+`/opt/agy-slack-bridge-chef` with its version (which the first bridge then uses too).
+
+**agy's settings (`~/.gemini`, shared by every agy on the machine)**
+
+| Place | How | When |
+|---|---|---|
+| `antigravity-cli/settings.json` | **only adds** to `deny` and `trustedWorkspaces`; existing entries are neither changed nor removed; never an `allow` | install, project setup |
+| `config/hooks.json` | removes only the script-integrity hook earlier versions registered | install |
+| `config/rules/` | links the shared rules; something else of the same name is left alone | install, setup |
+| `config/projects/<ID>.json` | agy creates the file of a new project. An existing one is changed **only when that project is the one operated on** (adding and removing Google and other permissions) | setup |
+
+Changing the Calendar/Mail write permission changes the permissions of every project using that profile through this
+install (the confirmation lists them). An install with `--no-settings` leaves `~/.gemini` alone (project setup still
+changes it).
+
 ## 1. Install
 
 ```sh
