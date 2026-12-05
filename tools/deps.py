@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -119,15 +120,71 @@ def install_cinc(target: Platform, release: dict, sudo: "list[str]", run=subproc
     run([*sudo, "rm", "-f", str(placed)], check=True)
 
 
-def run_recipes(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None) -> None:
+def deploy(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None,
+           local: "Path | None" = None) -> None:
+    """レシピと設定を、root が持つ場所にコピーする。`local`: 利用者のレシピ(<設定ディレクトリ>/tools)。"""
     source = source or CHEF_SOURCE
     run([*sudo, "install", "-d", "-m", "0755", str(CHEF_ROOT)], check=True)
     run([*sudo, "rm", "-rf", str(CHEF_ROOT / "cookbooks")], check=True)
     run([*sudo, "cp", "-R", str(source / "cookbooks"), str(CHEF_ROOT / "cookbooks")], check=True)
+    if local is not None and (local / "cookbooks").is_dir():
+        for book in sorted((local / "cookbooks").iterdir()):
+            if book.is_dir() and not (source / "cookbooks" / book.name).exists():      # 同梱のものは置き換えない
+                run([*sudo, "cp", "-R", str(book), str(CHEF_ROOT / "cookbooks" / book.name)], check=True)
     run([*sudo, "cp", "--remove-destination", str(source / "client.rb"), str(CHEF_ROOT / "client.rb")], check=True)
     run([*sudo, "chown", "-R", "root:root", str(CHEF_ROOT)], check=True)
     run([*sudo, "chmod", "-R", "u=rwX,go=rX", str(CHEF_ROOT)], check=True)
+
+
+def run_recipes(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None) -> None:
+    deploy(sudo, run, source)
     run([*sudo, str(CINC), "--config", str(CHEF_ROOT / "client.rb"), "--override-runlist", RUN_LIST], check=True)
+
+
+# --- /agy-setup からのツールの導入 ---------------------------------------------------------
+
+WRAPPER_PATH = Path("/usr/local/sbin/agy-tool-install")
+SUDOERS_PATH = Path("/etc/sudoers.d/agy-slack-bridge")
+_USER_RE = re.compile(r"[a-z_][a-z0-9_.-]*\$?")
+
+
+def merged_catalog(local: "Path | None" = None, builtin: "Path | None" = None) -> dict:
+    """同梱の定義と、利用者の定義(<設定ディレクトリ>/tools/catalog.json。同梱の名前は置き換えない)。"""
+    tools = json.loads((builtin or HERE / "tool_catalog.json").read_text(encoding="utf-8"))["tools"]
+    path = local / "catalog.json" if local else None
+    if path and path.exists():
+        for name, entry in json.loads(path.read_text(encoding="utf-8"))["tools"].items():
+            tools.setdefault(name, entry)
+    return {"tools": tools}
+
+
+def enable_tool_install(user: str, config_dir: Path, *, run=subprocess.run, download=fetch,
+                        target: "Platform | None" = None, release: "dict | None" = None,
+                        euid: "int | None" = None) -> None:
+    """/agy-setup から、定義にあるツールだけを入れられるようにする: レシピと定義を root の場所にコピーし、
+    専用コマンドを置いて、そのコマンドだけを `user` にパスワード無しの sudo で許す。"""
+    target, release = target or detect(), release or load_release()
+    if not _USER_RE.fullmatch(user) or user == "root":
+        raise ValueError(f"ブリッジを動かすユーザーの名前が使えません: {user!r}")
+    if target.key not in release["packages"]:
+        raise ValueError(f"この OS（{target.key}）では使えません")
+    sudo = [] if (os.geteuid() if euid is None else euid) == 0 else ["sudo"]
+    local = config_dir / "tools"
+    catalog = merged_catalog(local)
+    if not cinc_installed(release["version"], run):
+        install_cinc(target, release, sudo, run, download)
+    deploy(sudo, run, local=local)
+    with tempfile.TemporaryDirectory(prefix="agy-tools-") as tmp:
+        (Path(tmp) / "tool_catalog.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2),
+                                                     encoding="utf-8")
+        (Path(tmp) / "sudoers").write_text(f"{user} ALL=(root) NOPASSWD: {WRAPPER_PATH}\n", encoding="utf-8")
+        run([*sudo, "install", "-m", "0644", "-o", "root", "-g", "root", str(Path(tmp) / "tool_catalog.json"),
+             str(CHEF_ROOT / "tool_catalog.json")], check=True)
+        run([*sudo, "install", "-m", "0755", "-o", "root", "-g", "root", str(HERE / "agy_tool_install.py"),
+             str(WRAPPER_PATH)], check=True)
+        run([*sudo, "visudo", "-cf", str(Path(tmp) / "sudoers")], check=True)
+        run([*sudo, "install", "-m", "0440", "-o", "root", "-g", "root", str(Path(tmp) / "sudoers"),
+             str(SUDOERS_PATH)], check=True)
 
 
 def ensure(input_fn=None, assume_yes: bool = False, *, target: "Platform | None" = None, run=subprocess.run,

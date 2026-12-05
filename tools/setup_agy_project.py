@@ -106,7 +106,7 @@ import google_common  # noqa: E402
 import google_policy  # noqa: E402
 import setup_core  # noqa: E402
 from setup_core import (  # noqa: E402
-    DEFAULT_BRIDGE_CONFIG_DIR, EFFORTS, SAFETY_RULES, SetupError, _CHANNEL_ID_RE, _EMOJI_RE, _PROFILE_NAME_RE,
+    DEFAULT_BRIDGE_CONFIG_DIR, DEFAULT_PROJECTS_ROOT, EFFORTS, SAFETY_RULES, SetupError, _CHANNEL_ID_RE, _EMOJI_RE, _PROFILE_NAME_RE,
     _write_channel, cred_profile_names, current_cred_profile, current_google_profiles, current_owner,
     default_profile_name, google_profile_path, legacy_credentials, legacy_gdrive_profile, list_agy_projects,
     profile_users, revert_note, setup_problems, write_google_skill,
@@ -660,7 +660,6 @@ def configure_owner(ask: Prompter, config_path: Path) -> None:
     setup_core.set_owner(config_path, value)
 
 
-DEFAULT_PROJECTS_ROOT = "~/agy-projects"
 
 
 def configure_projects_root(ask: Prompter, config_path: Path, prefix: Path) -> None:

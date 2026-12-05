@@ -10,12 +10,26 @@ MEMBERS_PAGE = 200
 MEMBERS_MAX_PAGES = 50
 
 
-def config_problem(cfg: dict) -> "str | None":
-    """config.yaml の `owner` / `allowed_bots` の誤り。無ければ None。"""
+CHANNEL_ID_RE = re.compile(r"^[CG][A-Z0-9]{2,}$")
+COMMAND_RE = re.compile(r"^/[a-z0-9][a-z0-9_-]{0,30}$")
+DEFAULT_COMMAND = "/agy-setup"
+
+
+def config_problem(cfg: dict, require_owner: bool = True) -> "str | None":
+    """config.yaml の、誰がどこから使えるかの設定(owner / allowed_bots / admin_channel / setup_command)の
+    誤り。無ければ None。ブリッジは owner が無くても起動する(`claim` だけを受け付ける)。"""
     owner = cfg.get("owner")
-    if not owner:
+    if not owner and require_owner:
         return "owner（指示できる人の Slack ユーザー ID。例: U0123ABCD）を設定してください"
-    if not isinstance(owner, str) or not USER_ID_RE.match(owner):
+    admin = cfg.get("admin_channel")
+    if admin and (not isinstance(admin, str) or not CHANNEL_ID_RE.match(admin)):
+        return f"admin_channel は Slack のチャンネル ID を1つだけ書いてください: {admin!r}"
+    if admin and admin in (cfg.get("channels") or {}):
+        return f"管理チャンネル（{admin}）は、channels でプロジェクトに対応づけられません"
+    command = cfg.get("setup_command")
+    if command and (not isinstance(command, str) or not COMMAND_RE.match(command)):
+        return f"setup_command は /agy-setup のような形にしてください: {command!r}"
+    if owner and (not isinstance(owner, str) or not USER_ID_RE.match(owner)):
         return f"owner は Slack のユーザー ID を1つだけ書いてください: {owner!r}"
     bots = cfg.get("allowed_bots") or []
     if not isinstance(bots, list) or not all(isinstance(b, str) and USER_ID_RE.match(b) for b in bots):

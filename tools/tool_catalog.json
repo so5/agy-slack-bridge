@@ -1,0 +1,28 @@
+{
+  "tools": {
+    "poppler-utils": {
+      "title": "PDF の抽出と変換（poppler-utils）",
+      "recipe": "agy_tools::poppler_utils",
+      "platforms": ["ubuntu", "rocky"],
+      "packages": "poppler-utils",
+      "check": {"commands": ["pdftotext", "pdftoppm"]},
+      "usage": "`pdftotext`（テキスト抽出）、`pdftoppm`（ページを画像に）、`pdfinfo`、`pdfunite`、`pdfseparate`"
+    },
+    "text-tools": {
+      "title": "検索・圧縮・データベース（ripgrep、zip、sqlite3）",
+      "recipe": "agy_tools::text_tools",
+      "platforms": ["ubuntu"],
+      "packages": "ripgrep、zip、sqlite3",
+      "check": {"commands": ["rg", "zip", "sqlite3"]},
+      "usage": "`rg`（検索）、`zip`、`sqlite3`"
+    },
+    "playwright": {
+      "title": "ブラウザの自動操作（Playwright、Chromium、WebKit、日本語フォント）",
+      "recipe": "agy_tools::playwright",
+      "platforms": ["ubuntu"],
+      "packages": "Playwright と Chromium・WebKit（/opt/agy-tools/playwright）、ブラウザが使うライブラリ、fonts-noto-cjk",
+      "check": {"paths": ["/opt/agy-tools/playwright/python", "/opt/agy-tools/playwright/browsers"]},
+      "usage": "Playwright を使うスクリプトは `/opt/agy-tools/playwright/python <スクリプト>` で実行する（ブラウザは導入済み。`playwright install` はしない）"
+    }
+  }
+}

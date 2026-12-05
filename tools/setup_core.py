@@ -81,6 +81,7 @@ LEGACY_INCLUDE_LABELS = {
     "local-tools.md": "このマシンで使えるツール",
     "gdrive-cli.md": "Google Drive の読み書き",
 }
+DEFAULT_PROJECTS_ROOT = "~/agy-projects"
 GENERATED_PATHS = (".agents", ".gitignore")      # セットアップが作る・書き換えるもの
 COMMIT_MESSAGE = "agy-slack-bridge: set up agent rules"
 # 旧 Drive CLI(tools/gdrive_cli.py。MCP に置き換えた)が残したもの
@@ -429,9 +430,10 @@ def register_agy_project(target_dir: Path) -> None:
     (名前はそのディレクトリ名)。モデルを 1 回呼ぶので、未ログインだと -p は失敗するが、
     登録自体は済む。結果は呼び出し側が find_agy_project_json で確かめる。"""
     agy = os.environ.get("AGY_BIN", "agy")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SLACK_")}      # ブリッジのトークンは渡さない
     try:
-        subprocess.run([agy, "--new-project", "-p", "hi", "--print-timeout", "120s"],
-                       cwd=target_dir, capture_output=True, text=True, timeout=180)
+        subprocess.run([agy, "--new-project", "-p", "hi", "--print-timeout", "120s"], env=env,
+                       stdin=subprocess.DEVNULL, cwd=target_dir, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as e:
         report(f"  [警告] agy の実行に失敗しました: {e}")
 
@@ -968,6 +970,202 @@ def detach_credentials(ask: "Confirm", project: Project) -> None:
     remove_cred_rules(project.folder)
     finish_git(ask, project.folder, project.git_inited)
     report("  [OK] このプロジェクトでは認証情報の使い方を伝えません（プロファイルのファイルは残しています）。")
+
+
+# --- Slack から作る・対応づけるプロジェクト ------------------------------------------------
+
+NEW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")     # ディレクトリ名・プロジェクト名・チャンネル名を兼ねる
+
+
+def folder_problem(folder: "Path | None", prefix: Path, config_dir: Path, home: "Path | None" = None) -> "str | None":
+    """このディレクトリを、チャンネルに対応づけられない理由。"""
+    if folder is None:
+        return "ディレクトリの無いプロジェクトです"
+    if not folder.is_dir():
+        return f"ディレクトリがありません: {folder}"
+    home = Path(os.path.realpath(home or Path.home()))
+    real = Path(os.path.realpath(folder))
+    if real == home or real in home.parents:
+        return "ホーム全体を含むディレクトリは使えません"
+    for guarded in (prefix, config_dir, home / ".gemini"):
+        guarded = Path(os.path.realpath(guarded))
+        if real == guarded or real in guarded.parents or guarded in real.parents:
+            return f"{guarded} と重なるディレクトリは使えません"
+    return None
+
+
+def new_project_problem(name: str, config_path: Path) -> "str | None":
+    if not NEW_NAME_RE.match(name):
+        return "英小文字・数字・- _ で、英小文字か数字で始めてください（61 文字まで）"
+    root = current_projects_root(config_path)
+    if root is None:
+        return "プロジェクトの親ディレクトリ（projects_root）が設定されていません"
+    if os.path.lexists(root / name):
+        return f"{root / name} は、すでにあります"
+    return None
+
+
+def create_project(config_path: Path, name: str, prefix: Path) -> Path:
+    """親ディレクトリの下に、新しい空のディレクトリを作って agy に登録する。登録(`agy --new-project`)は
+    隔離の外で実行するので、**中身が無いことが確かなディレクトリでだけ**行う(中に .agents/ があると、
+    任意のコマンドが起動し得る)。そのため、既にあるものは使わず、登録を済ませてから何かを置く。"""
+    problem = new_project_problem(name, config_path)
+    if problem:
+        raise SetupError(problem)
+    root = current_projects_root(config_path)
+    problem = projects_root_problem(str(root), prefix, config_path.parent)
+    if problem:
+        raise SetupError(f"プロジェクトの親ディレクトリが使えません: {problem}")
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / name
+    try:
+        target.mkdir()
+    except FileExistsError:
+        raise SetupError(f"{target} は、すでにあります") from None
+    report(f"  [作成] {target}")
+    register_agy_project(target)
+    if find_agy_project_json(target) is None:
+        raise SetupError(f"agy への登録ができませんでした（agy にログインしているか、利用枠を確認してください）。"
+                         f"{target} は空のまま残っています。")
+    report("  [登録] agy にプロジェクトとして登録しました")
+    put(target, ".gitignore", "")
+    return target
+
+
+def write_channel(config_path: Path, channel_id: str, entry: dict) -> None:
+    if not _CHANNEL_ID_RE.match(channel_id):
+        raise SetupError(f"チャンネル ID の形ではありません: {channel_id!r}")
+    try:
+        _write_channel(config_path, config_path.read_text(encoding="utf-8"), channel_id, entry)
+    except bridge_config.ConfigEditError as exc:
+        raise SetupError(str(exc)) from None
+
+
+def remove_channel(config_path: Path, channel_id: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    try:
+        new = bridge_config.remove_channel(text, channel_id)
+    except bridge_config.ConfigEditError as exc:
+        raise SetupError(str(exc)) from None
+    if new != text:
+        _write_config(config_path, text, new)
+        report(f"  [更新] チャンネル {channel_id} の対応づけを外しました（プロジェクトのディレクトリは、そのままです）")
+
+
+def set_config_value(config_path: Path, key: str, value: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    try:
+        new = bridge_config.set_top_value(text, key, value)
+    except bridge_config.ConfigEditError as exc:
+        raise SetupError(str(exc)) from None
+    _write_config(config_path, text, new)
+
+
+def claim(config_path: Path, owner: "str | None", admin_channel: str, prefix: Path) -> None:
+    """owner(まだなら)と管理チャンネルを書き込み、プロジェクトの親ディレクトリが未設定なら既定にする。"""
+    if owner:
+        set_owner(config_path, owner)
+    set_config_value(config_path, "admin_channel", admin_channel)
+    report(f"  [更新] 管理チャンネル（{admin_channel}）を保存しました")
+    if current_projects_root(config_path) is None:
+        try:
+            set_projects_root(config_path, DEFAULT_PROJECTS_ROOT, prefix)
+        except (SetupError, OSError) as exc:
+            report(f"  [警告] プロジェクトの親ディレクトリ（{DEFAULT_PROJECTS_ROOT}）を使えません: {exc}")
+
+
+# --- プロジェクトの .env(秘密そのものではない値) -----------------------------------------
+
+ENV_FILE = ".env"
+_SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL")
+_SECRET_VALUE_RE = re.compile(r"^(xox[a-z]-|xapp-|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|ya29\.|ops_|glpat-|eyJ)"
+                              r"|-----BEGIN |://[^/\s:]+:[^/\s@]+@")
+
+
+def env_entry_problem(name: str, value: "str | None") -> "str | None":
+    """`.env` に書けない理由。value が None なら削除。ここに書くのは、1Password の参照(op://…)のような、
+    秘密そのものではない値だけ。"""
+    problem = cred_profiles.env_name_problem(name)
+    if problem:
+        return problem
+    if value is None:
+        return None
+    if not value or len(value) > 500 or any(ord(c) < 32 for c in value):
+        return "値は、改行を含まない 500 文字までの文字列にしてください"
+    if value.startswith("op://"):
+        return None
+    looks_random = len(value) >= 32 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", value) \
+        and re.search(r"[a-z]", value) and re.search(r"[A-Z]", value) and re.search(r"[0-9]", value)
+    if _SECRET_VALUE_RE.search(value) or looks_random or _SECRET_NAME_RE.search(name):
+        return ("秘密の値（トークンやキー）は、ここには書けません。参照（op://…）にするか、マシンにログインして"
+                "認証情報のプロファイルに入れてください")
+    return None
+
+
+def edit_env(target_dir: Path, name: str, value: "str | None") -> None:
+    """プロジェクト直下の .env の 1 行を、足す・置き換える・消す(value が None)。コミットはせず、
+    .gitignore に入れる。"""
+    problem = env_entry_problem(name, value)
+    if problem:
+        raise SetupError(problem)
+    try:
+        raw = safe_files.read(target_dir, ENV_FILE)
+        ignored = safe_files.read(target_dir, ".gitignore")
+    except safe_files.Unsafe as exc:
+        raise SetupError(f"エラー: {exc}") from None
+    lines = (raw or b"").decode("utf-8", errors="surrogateescape").splitlines()
+    mine = re.compile(rf"^\s*(export\s+)?{re.escape(name)}\s*=")
+    kept = [l for l in lines if not mine.match(l)]
+    if value is None:
+        if len(kept) == len(lines):
+            report(f"  [OK] {ENV_FILE} に {name} はありません")
+            return
+    else:
+        quoted = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+        at = next((i for i, l in enumerate(lines) if mine.match(l)), len(kept))
+        kept.insert(at, f'{name}="{quoted}"')
+    text = "".join(l + "\n" for l in kept)
+    rules = (ignored or b"").decode("utf-8", errors="surrogateescape")
+    if not any(l.strip() in (ENV_FILE, "/" + ENV_FILE) for l in rules.splitlines()):
+        put(target_dir, ".gitignore", (rules + ("" if rules.endswith("\n") or not rules else "\n")
+                                      + f"{ENV_FILE}\n").encode("utf-8", errors="surrogateescape"))
+        report(f"  [追加] .gitignore に {ENV_FILE} を追記しました")
+    put(target_dir, ENV_FILE, text.encode("utf-8", errors="surrogateescape"))
+    report(f"  [更新] {ENV_FILE} の {name} を" + ("削除しました" if value is None else "書きました"))
+    if (target_dir / ".git").exists() and project_git(target_dir, "ls-files", "--error-unmatch", "--", ENV_FILE
+                                                      ).returncode == 0:
+        report(f"  [警告] {ENV_FILE} は git で追跡されています。追跡を外すかどうかは、手で判断してください")
+
+
+# --- Google カレンダー・メールの書き込みの許可 ------------------------------------------------
+
+def projects_using_google(prefix: Path, profile: str) -> "list[dict]":
+    return [pr for pr in list_agy_projects() if profile in current_google_profiles(pr["json"], prefix)]
+
+
+def set_google_write_mode(ask: "Confirm", prefix: Path, config_dir: Path, profile: str, mode: str) -> "list[dict]":
+    """プロファイルの、書き込み系の扱い(confirm: 毎回確認 / allow: 恒久許可)を変え、そのプロファイルを使う
+    全プロジェクトの許可とスキルに反映する。反映したプロジェクトを返す。"""
+    if mode not in ("confirm", "allow"):
+        raise SetupError(f"書き込み系の扱いは confirm か allow です: {mode!r}")
+    path = google_profile_path(config_dir, profile)
+    try:
+        data = google_policy.read_profile(path)
+        if data is None:
+            raise SetupError(f"プロファイル {profile} がありません")
+        policy = {**google_policy.policy_from_data(data), "write_mode": mode}
+        google_policy.write_profile(path, google_policy.apply_policy(data, policy))
+    except (ValueError, OSError, google_policy.gc.ProfileError) as exc:
+        raise SetupError(f"プロファイル {profile} を変更できません: {exc}") from None
+    report(f"  [更新] プロファイル {profile} の書き込み系を、"
+           + ("恒久許可にしました" if mode == "allow" else "毎回の確認にしました"))
+    users = projects_using_google(prefix, profile)
+    for pr in users:
+        update_project_google_allow(pr["json"], prefix, profile, set(policy["commands"]), mode)
+        folder = pr["folder"]
+        if folder and folder.is_dir():
+            write_google_skills(ask, folder, prefix, config_dir, current_google_profiles(pr["json"], prefix))
+    return users
 
 
 # --- ブリッジの設定(config.yaml) ----------------------------------------------------------

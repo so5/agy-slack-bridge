@@ -26,7 +26,10 @@ def check(client, cfg: dict, owner: "str | None" = None, out=print) -> bool:
         return False
     self_id = client.auth_test()["user_id"]
     ok = True
-    for channel_id, entry in (cfg.get("channels") or {}).items():
+    channels = dict(cfg.get("channels") or {})
+    if cfg.get("admin_channel"):
+        channels.setdefault(cfg["admin_channel"], {"display_name": "（管理チャンネル）"})
+    for channel_id, entry in channels.items():
         reason = access.refusal(client, channel_id, None, owner=cfg["owner"], self_id=self_id,
                                 allowed_bots=cfg.get("allowed_bots") or [], require_actor=False)
         label = (entry or {}).get("display_name") or ""

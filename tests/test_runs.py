@@ -805,15 +805,40 @@ def test_unmentioned_messages_cost_no_membership_check(world, monkeypatch):
     _nothing_happened(world)
 
 
-@pytest.mark.parametrize("cfg", [{}, {"owner": ["U0A", "U0B"]}, {"owner": "someone"},
-                                 {"owner": "U0OWNER", "allowed_bots": "U0BOT"}])
+@pytest.mark.parametrize("cfg", [{"owner": ["U0A", "U0B"]}, {"owner": "someone"},
+                                 {"owner": "U0OWNER", "allowed_bots": "U0BOT"},
+                                 {"owner": "U0OWNER", "admin_channel": "C0001"}])
 def test_without_a_valid_owner_the_bridge_does_not_start(tmp_path, monkeypatch, cfg):
     import yaml
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump({"channels": {"C1": {"project": "p"}}, **cfg}))
+    path.write_text(yaml.safe_dump({"channels": {"C0001": {"project": "p"}}, **cfg}))
     monkeypatch.setattr(bridge, "CONFIG_PATH", path)
     with pytest.raises(SystemExit):
         bridge.load_channel_map()
+
+
+def test_without_an_owner_it_starts_with_no_channels_and_listens_to_nobody(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("channels: {}\n")
+    monkeypatch.setattr(bridge, "CONFIG_PATH", path)
+    assert bridge.load_channel_map() == {}
+    world = World(tmp_path / "w", monkeypatch)
+    world.bridge.owner = None
+    world.message(f"<@{SELF}> hi")
+    _nothing_happened(world)
+
+
+def test_a_changed_config_is_taken_up_and_a_broken_one_ignored(world, tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("owner: U0OWNER\nchannels: {C1: {project: p1}}\n")
+    monkeypatch.setattr(bridge, "CONFIG_PATH", path)
+    world.bridge.watch_config(bridge.load_config())
+    path.write_text("owner: U0OWNER\nadmin_channel: C0ADMIN\nchannels: {C2: {project: p2}}\n")
+    world.bridge.reload_config()
+    assert list(world.bridge.channel_map) == ["C2"] and world.bridge.admin_channel == "C0ADMIN"
+    path.write_text("owner: [nonsense\n")
+    world.bridge.reload_config()
+    assert list(world.bridge.channel_map) == ["C2"] and world.bridge.owner == "U0OWNER"
 
 
 # --- upgrading -----------------------------------------------------------------------------

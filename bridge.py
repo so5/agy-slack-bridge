@@ -50,6 +50,8 @@ import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
 import sandbox  # noqa: E402
 import run_log  # noqa: E402
+import setup_slack  # noqa: E402
+import tool_catalog  # noqa: E402
 from agy_acp import kill_process_tree as _kill_process_tree  # noqa: E402
 
 logging.basicConfig(
@@ -467,6 +469,9 @@ def _channel_problem(entry: dict) -> Optional[str]:
         return f"permission_mode は {' か '.join(PERMISSION_MODES)} です: {mode!r}"
     if entry.get("project") == WEB_UI_PROJECT:
         return f"project に {WEB_UI_PROJECT} は使えません（agy の Web UI 専用です）。agy のプロジェクトを指定してください"
+    tools = entry.get("tools")
+    if tools is not None and not (isinstance(tools, list) and all(isinstance(t, str) for t in tools)):
+        return "tools は、ツール名のリストで書いてください"
     return sandbox.config_problem(entry.get("sandbox"))
 
 
@@ -475,10 +480,11 @@ def _is_relaxed(channel_cfg: Optional[dict]) -> bool:
 
 
 def load_config() -> dict:
-    """config.yaml, with the settings about who may use the bridge checked."""
+    """config.yaml, with the settings about who may use the bridge checked. Without an owner the
+    bridge starts, and only listens for the claim command."""
     with CONFIG_PATH.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
-    problem = access.config_problem(cfg)
+    problem = access.config_problem(cfg, require_owner=False)
     if problem:
         raise SystemExit(f"{problem} ({CONFIG_PATH})")
     return cfg
@@ -492,10 +498,8 @@ def load_channel_map(cfg: Optional[dict] = None) -> dict:
         problem = _channel_problem(entry or {})
         if problem:
             raise SystemExit(f"channels.{channel_id}: {problem} ({CONFIG_PATH})")
-    if not channel_map:
-        raise SystemExit(f"No channels configured in {CONFIG_PATH}")
     for channel_id, entry in channel_map.items():
-        if "project" not in entry:
+        if "project" not in (entry or {}):
             raise SystemExit(f"channels.{channel_id} is missing a 'project' id in {CONFIG_PATH}")
     return channel_map
 
@@ -1031,7 +1035,7 @@ def create_conversation(project_id: str, root: Path, channel_cfg: dict) -> str:
         cmd += ["--model", channel_cfg["model"]]
     if channel_cfg.get("effort"):
         cmd += ["--effort", channel_cfg["effort"]]
-    boxed = _sandboxed(cmd, root, channel_cfg.get("sandbox"))
+    boxed = _sandboxed(cmd, root, tool_catalog.channel_sandbox(channel_cfg))
     child = subprocess.Popen(boxed, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, cwd=str(root))
     try:
@@ -1370,7 +1374,7 @@ class ThreadRun:
         return agy_acp.load_mcp_servers(root)
 
     def _wrap(self, cmd: list, root: Path) -> list:
-        return _sandboxed(cmd, root, self.cfg.get("sandbox"))
+        return _sandboxed(cmd, root, tool_catalog.channel_sandbox(self.cfg))
 
     def _set_mode(self) -> None:
         if not self.relaxed:
@@ -1803,7 +1807,7 @@ class CheckRun(ThreadRun):
         return [], []
 
     def _wrap(self, cmd: list, root: Path) -> list:
-        return _sandboxed(cmd, root, self.cfg.get("sandbox"), read_only=True)
+        return _sandboxed(cmd, root, tool_catalog.channel_sandbox(self.cfg), read_only=True)
 
     def _set_mode(self) -> None:
         # a conversation may carry the mode its last run set; without "default" there is no check
@@ -1973,10 +1977,55 @@ class Bridge:
                  self_user_id: str):
         self.client, self.store, self.channel_map = client, store, channel_map
         self.owner, self.allowed_bots, self.self_user_id = owner, allowed_bots, self_user_id
+        self.admin_channel: Optional[str] = None
+        self.setup_command = access.DEFAULT_COMMAND
+        self._config_seen: Optional[tuple] = None       # set by watch_config
+        self._config_lock = threading.Lock()
         self.mention_re = re.compile(rf"<@{re.escape(self_user_id)}>\s*")
         self.runs = Runs(client, store)
 
+    def apply_config(self, cfg: dict, channel_map: dict) -> None:
+        self.owner, self.allowed_bots = cfg.get("owner"), cfg.get("allowed_bots") or []
+        self.admin_channel = cfg.get("admin_channel")
+        self.setup_command = cfg.get("setup_command") or access.DEFAULT_COMMAND
+        # in place: others hold the dict
+        for channel_id in [c for c in self.channel_map if c not in channel_map]:
+            del self.channel_map[channel_id]
+        self.channel_map.update(channel_map)
+
+    @staticmethod
+    def _config_stamp() -> Optional[tuple]:
+        try:
+            stat = CONFIG_PATH.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+    def watch_config(self, cfg: dict) -> None:
+        self.apply_config(cfg, cfg.get("channels") or {})
+        self._config_seen = self._config_stamp()
+
+    def reload_config(self) -> None:
+        """Takes up a changed config.yaml without a restart. A broken one is logged and the
+        previous settings stay."""
+        with self._config_lock:
+            stamp = self._config_stamp()
+            if self._config_seen is None or stamp is None or stamp == self._config_seen:
+                return
+            self._config_seen = stamp
+            try:
+                cfg = load_config()
+                channel_map = load_channel_map(cfg)
+            except (SystemExit, Exception) as exc:      # noqa: B014 - load_config exits on bad settings
+                log.error("config.yaml was changed but cannot be used; keeping the previous settings: %s", exc)
+                return
+            self.apply_config(cfg, channel_map)
+            log.info("config.yaml reloaded: %d channels", len(self.channel_map))
+
     def allowed(self, channel_id: str, actor: Optional[str], what: str, require_actor: bool = True) -> bool:
+        if not self.owner:
+            log.warning("not reacting to %s in %s: no owner yet (claim the bridge first)", what, channel_id)
+            return False
         reason = access.refusal(self.client, channel_id, actor, owner=self.owner, self_id=self.self_user_id,
                                 allowed_bots=self.allowed_bots, require_actor=require_actor)
         if reason:
@@ -1992,7 +2041,11 @@ class Bridge:
         # subtype="file_share" and is still a human message, so let it through.
         if event.get("subtype") not in (None, "file_share"):
             return
+        self.reload_config()
         channel_id = event.get("channel")
+        if channel_id and channel_id == self.admin_channel:
+            self._in_admin_channel(event)
+            return
         channel_cfg = self.channel_map.get(channel_id)
         if not channel_cfg:
             return  # not one of our bridged channels
@@ -2058,6 +2111,16 @@ class Bridge:
             say(f":hourglass: {what}が終わってから、このメッセージに取りかかります。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
 
+    def _in_admin_channel(self, event: dict) -> None:
+        """No project there: a mention only gets told how to set things up."""
+        if event.get("user") == self.self_user_id or not self.mention_re.search(event.get("text", "")):
+            return
+        if self.allowed(event["channel"], event.get("user"), "a message"):
+            self.client.chat_postMessage(
+                channel=event["channel"], thread_ts=event.get("thread_ts") or event["ts"],
+                text=f"ここは管理チャンネルです。設定は `{self.setup_command}` で行います。"
+                     "agy との会話は、プロジェクトに対応づけたチャンネルでしてください。")
+
     def _taken_over(self, channel_id: str, thread_key: str) -> None:
         """The owner instructs the thread: what was about to be offered for an interruption is off."""
         record = self.store.drop_interruption(channel_id, thread_key)
@@ -2073,6 +2136,7 @@ class Bridge:
     def handle_button(self, body: dict, choice: str) -> None:
         """`choice`: once / conversation / deny / stop, rerun / end / investigate (after a restart),
         or expired (a button of an earlier version)."""
+        self.reload_config()
         channel_id = (body.get("channel") or {}).get("id")
         if channel_id not in self.channel_map:
             return
@@ -2226,9 +2290,11 @@ def build_app() -> "tuple[App, Bridge]":
 
     app = App(token=os.environ["SLACK_BOT_TOKEN"])
     self_user_id = app.client.auth_test()["user_id"]
-    bridge = Bridge(app.client, store, channel_map, cfg["owner"], cfg.get("allowed_bots") or [], self_user_id)
-    log.info("bridge bot user id=%s owner=%s (mention required to start a new conversation)",
-             self_user_id, cfg["owner"])
+    bridge = Bridge(app.client, store, dict(channel_map), cfg.get("owner"), cfg.get("allowed_bots") or [], self_user_id)
+    bridge.watch_config(cfg)
+    log.info("bridge bot user id=%s owner=%s admin channel=%s channels=%d (mention required to start a new "
+             "conversation)", self_user_id, bridge.owner or "(none: waiting for claim)",
+             bridge.admin_channel, len(bridge.channel_map))
 
     @app.event("message")
     def handle_message(event):  # noqa: ANN001 - Bolt signature
@@ -2242,10 +2308,39 @@ def build_app() -> "tuple[App, Bridge]":
 
     for action_id, choice in BUTTON_ACTIONS.items():
         register(action_id, choice)
+    register_setup(app, bridge)
 
     warn_about_global_rules(Path(__file__).resolve().parent)
     bridge.report_interrupted_runs()
     return app, bridge
+
+
+def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
+    """`/agy-setup` (tools/setup_slack.py): Slack is answered at once, the work runs in its own thread."""
+    setup = setup_slack.SetupCommands(bridge, app.client, Path(__file__).resolve().parent,
+                                      CONFIG_PATH.resolve().parent, AGY_BIN)
+
+    def later(job) -> None:
+        if job:
+            threading.Thread(target=job, daemon=True).start()
+
+    @app.command(bridge.setup_command)      # a changed name takes a restart (and a new app manifest)
+    def handle_command(ack, command, respond):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(setup.handle_command(command, lambda text: respond(text=text, response_type="ephemeral")))
+
+    @app.view(re.compile("^" + setup_slack.PREFIX))
+    def handle_view(ack, body):  # noqa: ANN001 - Bolt signature
+        response, job = setup.handle_view(body)
+        ack(**response)
+        later(job)
+
+    @app.action("setup_commit")
+    def handle_commit(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(setup.handle_commit(body))
+
+    return setup
 
 
 def warn_about_global_rules(prefix: Path) -> None:

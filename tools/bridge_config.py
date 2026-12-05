@@ -8,7 +8,7 @@ import yaml
 
 # bridge.py が読むチャンネル設定のキー(順序は書き出し順)。
 ENTRY_KEY_ORDER = ["project", "name", "display_name", "icon_emoji", "icon_url",
-                   "model", "effort", "watched_config_files", "telemetry"]
+                   "model", "effort", "permission_mode", "tools", "sandbox", "watched_config_files", "telemetry"]
 
 
 class ConfigEditError(Exception):
@@ -66,6 +66,31 @@ def upsert_channel(text: str, channel_id: str, entry: dict) -> str:
             out = lines[:start] + render_entry(channel_id, entry, base) + lines[stop:]
     result = "\n".join(out) + "\n"
     if read_channels(result).get(channel_id) != entry:
+        raise ConfigEditError("書き換えた config.yaml を読み戻すと意図した内容になりませんでした。書き込みを中止します。")
+    return result
+
+
+def remove_channel(text: str, channel_id: str) -> str:
+    """`channels:` から 1 エントリを消す。残りが無ければ `channels: {}` にする。"""
+    lines = text.splitlines()
+    head = next((i for i, l in enumerate(lines) if re.match(r"^channels:", l)), None)
+    if head is None or channel_id not in read_channels(text):
+        return text
+    end = next((j for j in range(head + 1, len(lines)) if lines[j].strip() and _indent(lines[j]) == 0), len(lines))
+    start = next((i for i in range(head + 1, end)
+                  if re.match(rf"^\s+(['\"]?){re.escape(channel_id)}\1\s*:", lines[i])), None)
+    if start is None:
+        raise ConfigEditError("config.yaml の channels がブロック形式ではありません。手で編集してください。")
+    base = _indent(lines[start])
+    stop = next((j for j in range(start + 1, end) if _is_content(lines[j]) and _indent(lines[j]) <= base), end)
+    while stop > start + 1 and not _is_content(lines[stop - 1]):
+        stop -= 1
+    out = lines[:start] + lines[stop:]
+    if len(read_channels(text)) == 1:
+        out[head] = "channels: {}"
+    result = "\n".join(out) + "\n"
+    expected = {k: v for k, v in read_channels(text).items() if k != channel_id}
+    if read_channels(result) != expected:
         raise ConfigEditError("書き換えた config.yaml を読み戻すと意図した内容になりませんでした。書き込みを中止します。")
     return result
 
