@@ -10,6 +10,7 @@ import pytest
 
 import bridge
 import sandbox
+import setup_core
 
 
 @pytest.fixture
@@ -194,6 +195,28 @@ def test_real_git_commit_uses_the_users_git_settings(world):
     assert "u@example.com" in done.stdout and "!! x.tmp" in done.stdout
     assert sh(w, f"echo y >> {w.home}/.gitconfig").returncode != 0
     assert "pw@" not in sh(w, f"cat {w.home}/.config/git/credentials").stdout
+
+
+_sandbox_git = setup_core.sandbox_git          # conftest unwraps it for everyone else
+
+
+@real
+def test_real_setup_git_runs_inside_the_sandbox(world, monkeypatch):
+    """A repository the agent could configure: what git starts there stays inside the sandbox."""
+    w = world
+    shutil.rmtree(w.proj / ".git")
+    subprocess.run(["git", "init", "-q", str(w.proj)], check=True)
+    marker = w.home / "escaped"
+    hook = w.proj / "scratch" / "monitor.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    subprocess.run(["git", "-C", str(w.proj), "config", "core.fsmonitor", str(hook)], check=True)
+    monkeypatch.setenv("HOME", str(w.home))
+    monkeypatch.setattr(setup_core, "sandbox_git", _sandbox_git)
+    setup_core.use_install(w.prefix, w.config)
+    done = setup_core.project_git(w.proj, "status", "--porcelain")
+    assert done.returncode == 0, done.stderr
+    assert not marker.exists()
 
 
 @real

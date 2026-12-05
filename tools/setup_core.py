@@ -25,6 +25,8 @@ import cred_profiles  # noqa: E402
 import google_mcp_setup  # noqa: E402
 import google_policy  # noqa: E402
 import google_skills  # noqa: E402
+import safe_files  # noqa: E402
+import sandbox  # noqa: E402
 from agy_settings import ensure_list_entries, load_json, save_json  # noqa: E402
 from report import report  # noqa: E402
 
@@ -95,17 +97,78 @@ def project_deny_rules(target_dir: Path) -> list[str]:
             f"write_file({target_dir}/.agents/hooks.json)"]
 
 
+# --- プロジェクトの中の読み書きと git -------------------------------------------------
+# プロジェクトはエージェントが書き換えられる。ここは隔離の外で動くので、書き込みはリンクをたどらない
+# (safe_files)。git は、リポジトリの設定やフックで任意のコマンドを起動できるので、隔離の中で実行する。
+
+_INSTALL = {"prefix": HERE.parent, "config_dir": DEFAULT_BRIDGE_CONFIG_DIR}
+
+
+def use_install(prefix: Path, config_dir: Path) -> None:
+    """git を実行する隔離の、守る場所。"""
+    _INSTALL.update(prefix=prefix, config_dir=config_dir)
+
+
+def sandbox_git(cmd: "list[str]", root: Path) -> "list[str]":
+    return sandbox.wrap(cmd, root, None, prefix=_INSTALL["prefix"], config_dir=_INSTALL["config_dir"],
+                        state_db=_INSTALL["config_dir"] / "state.sqlite3")
+
+
+def project_git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    """`root` のリポジトリで、隔離の中の git を実行する。隔離を用意できなければ実行しない(失敗を返す)。"""
+    cmd = ["git", "-C", str(root), *args]
+    try:
+        return subprocess.run(sandbox_git(cmd, root), capture_output=True, text=True, timeout=120)
+    except (sandbox.SandboxError, OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 126, "", f"隔離の中で git を実行できません: {exc}")
+
+
+def put(root: Path, rel, text: "str | bytes") -> None:
+    try:
+        safe_files.write(root, rel, text)
+    except safe_files.Unsafe as exc:
+        raise SetupError(f"エラー: {exc}") from None
+
+
+def drop(root: Path, rel) -> None:
+    try:
+        safe_files.remove(root, rel)
+    except safe_files.Unsafe as exc:
+        raise SetupError(f"エラー: {exc}") from None
+
+
+def drop_with_dir(root: Path, rel) -> None:
+    """ファイルを消し、親ディレクトリが空になれば、それも消す。"""
+    drop(root, rel)
+    try:
+        (root / rel).parent.rmdir()          # 他のファイルが入っていれば、そのまま残す
+    except OSError:
+        pass
+
+
+def _repo_of(path: Path) -> "Path | None":
+    return next((p for p in path.parents if (p / ".git").exists()), None)
+
+
 def revert_note(path: Path) -> str:
     """上書き・置き換えの確認に添える、元に戻せるかの説明。バックアップは作らない方針で、
     git でコミット済みならそこから戻せる。それ以外(未コミットの変更、追跡外、git の外)は戻せない。"""
+    root = _repo_of(path)
+    if root is None:
+        return "git の外にあるので、元に戻せません"
+    rel = str(path.relative_to(root))
+
     def git(*args):
-        return subprocess.run(["git", "-C", str(path.parent), *args], capture_output=True, text=True)
+        return project_git(root, *args)
     try:
-        if git("rev-parse", "--show-toplevel").returncode != 0:
+        inside = git("rev-parse", "--show-toplevel")
+        if inside.returncode == 126:
+            raise OSError(inside.stderr)
+        if inside.returncode != 0:
             return "git の外にあるので、元に戻せません"
-        if git("ls-files", "--error-unmatch", "--", path.name).returncode != 0:
+        if git("ls-files", "--error-unmatch", "--", rel).returncode != 0:
             return "git で追跡していないので、元に戻せません"
-        dirty = git("status", "--porcelain", "--", path.name)
+        dirty = git("status", "--porcelain", "--", rel)
         if dirty.returncode == 0 and not dirty.stdout.strip():
             return "コミット済みなので、git で戻せます"
         return "未コミットの変更が失われ、元に戻せません"
@@ -134,7 +197,6 @@ def place_shared_copy(ask: "Confirm", target_dir: Path, dest_rel_path: str, sour
                 return
         else:
             report(f"  [置換] {dest_rel_path} を、設定ディレクトリへのリンクから、コピーに置き換えました（設定ディレクトリの中身は、エージェントが読めないため）")
-        dest.unlink()
     elif dest.exists():
         if dest.read_bytes() == data:
             report(f"  [OK] {dest_rel_path} は、すでに元のファイルと同じ内容です")
@@ -143,8 +205,7 @@ def place_shared_copy(ask: "Confirm", target_dir: Path, dest_rel_path: str, sour
                           f"元のファイルで上書きしますか?（{revert_note(dest)}）", default=False):
             report(f"  [スキップ] {dest_rel_path} は変更しません")
             return
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    put(target_dir, dest_rel_path, data)
     report(f"  [コピー] {source} を {dest_rel_path} にコピーしました")
 
 
@@ -167,10 +228,10 @@ def remove_project_hook(target_dir: Path) -> None:
     if path.is_symlink() and data:
         raise SetupError(f"エラー: {path} はシンボリックリンクで、他のフックも含みます。手で確認してください。")
     if data:
-        save_json(path, data)
+        put(target_dir, ".agents/hooks.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
         report(f"  [更新] {path} から、以前のフックの設定（{agy_settings.HOOK_NAME}）を外しました（今は agy 全体の hooks.json で動いています）")
     else:
-        path.unlink()
+        drop(target_dir, ".agents/hooks.json")
         report(f"  [削除] {path} を削除しました（フックは agy 全体の hooks.json に移りました）")
 
 
@@ -183,15 +244,15 @@ def remove_legacy_includes(target_dir: Path, prefix: Path, config_dir: Path) -> 
     for name in LEGACY_INCLUDE_LABELS:
         link = target_dir / ".agents" / name
         if link.is_symlink() and any(o == link.resolve().parent or o in link.resolve().parents for o in owned):
-            link.unlink()
+            drop(target_dir, f".agents/{name}")
             removed_names.append(name)
             report(f"  [削除] 以前のセットアップが作ったリンク .agents/{name} を削除しました（今は .agents/rules/ に置いています）")
     agents_md = target_dir / "AGENTS.md"
-    if removed_names and agents_md.exists():
+    if removed_names and agents_md.is_file() and not agents_md.is_symlink():
         lines = agents_md.read_text(encoding="utf-8").splitlines(keepends=True)
         keep = [l for l in lines if not any(f"](.agents/{n})" in l for n in removed_names)]
         if len(keep) != len(lines):
-            agents_md.write_text("".join(keep), encoding="utf-8")
+            put(target_dir, "AGENTS.md", "".join(keep))
             report("  [更新] AGENTS.md から以前の読み込み行を外しました")
 
 
@@ -214,7 +275,7 @@ def remove_project_rule_links(target_dir: Path, prefix: Path) -> None:
         if agy_settings.global_rule_problem(prefix, name):
             report(f"  [保留] 全体の置き場に共通ルールが無いので、以前のリンク {rel} は残します")
             continue
-        link.unlink()
+        drop(target_dir, rel)
         report(f"  [削除] 以前のリンク {rel} を削除しました（共通ルールは {agy_settings.GLOBAL_RULES_DIR} にあります）")
 
 
@@ -231,16 +292,19 @@ def warn_if_no_frontmatter(path: Path) -> None:
 def ensure_ignored(target_dir: Path, name: str, comment: str) -> None:
     """`name/` を .gitignore に足す。.gitignore に name について一切記載が無いプロジェクトにだけ、
     素朴な除外を足す。既に何らかのルールがあれば、導入者の意図したものとして触らない。"""
-    gi_path = target_dir / ".gitignore"
-    if not gi_path.exists():
+    try:
+        raw = safe_files.read(target_dir, ".gitignore")
+    except safe_files.Unsafe as exc:
+        report(f"  [警告] .gitignore を変更しません: {exc}")
+        return
+    if raw is None:
         report("  [スキップ] .gitignore がないので、除外の追記はしませんでした")
         return
-    lines = gi_path.read_text(encoding="utf-8").splitlines()
-    if any(name in l for l in lines):
+    text = raw.decode("utf-8", errors="surrogateescape")
+    if any(name in l for l in text.splitlines()):
         report(f"  [OK] .gitignore には、すでに {name} についての記載があるので、変更しませんでした")
         return
-    with gi_path.open("a", encoding="utf-8") as f:
-        f.write(f"\n# {comment}\n{name}/\n")
+    put(target_dir, ".gitignore", (text + f"\n# {comment}\n{name}/\n").encode("utf-8", errors="surrogateescape"))
     report(f"  [追加] .gitignore に {name}/ を追記しました")
 
 
@@ -254,36 +318,50 @@ def ensure_inbox_ignored(target_dir: Path) -> None:
     ensure_ignored(target_dir, "inbox", "Slack の添付の保存先（bridge が作る）")
 
 
+def uncommitted(target_dir: "Path | None") -> "list[str]":
+    """GENERATED_PATHS のうち、コミットされていない変更があるもの。"""
+    if target_dir is None or not (target_dir / ".git").exists():
+        return []
+    found = []
+    for path in GENERATED_PATHS:      # 中身の無いディレクトリは、コミットの対象にできない
+        status = project_git(target_dir, "status", "--porcelain", "--", path)
+        if status.returncode == 126:
+            report(f"  [警告] {status.stderr}")
+            return []
+        if status.returncode == 0 and status.stdout.strip():
+            found.append(path)
+    return found
+
+
+def commit_generated(target_dir: Path, paths: "list[str]") -> bool:
+    cmd = f"git -C {target_dir} add {' '.join(paths)} && git -C {target_dir} commit -m \"{COMMIT_MESSAGE}\""
+    done = project_git(target_dir, "add", "--", *paths)
+    if done.returncode == 0:
+        done = project_git(target_dir, "commit", "-q", "-m", COMMIT_MESSAGE, "--", *paths)
+    if done.returncode == 0:
+        report(f"  [コミット] セットアップで作ったファイルをコミットしました（{'、'.join(paths)}）")
+        return True
+    reason = (done.stderr or done.stdout).strip().splitlines()
+    report(f"  [警告] コミットできませんでした{'（' + reason[-1] + '）' if reason else ''}。"
+          f"自分でコミットする場合は、次を実行してください:\n    {cmd}")
+    return False
+
+
 def finish_git(ask: "Confirm", target_dir: "Path | None", inited: bool) -> None:
     """セットアップが作った・書き換えたファイル(GENERATED_PATHS)がコミットされていなければ、
     git init したリポジトリでは自動でコミットし、既存のリポジトリでは、コミットしてよいかを聞く
     (既存の履歴には、断りなくコミットを足さない)。"""
-    if target_dir is None or not (target_dir / ".git").exists():
-        return
-    def changed(path):      # 中身の無いディレクトリは、コミットの対象にできない
-        status = subprocess.run(["git", "-C", str(target_dir), "status", "--porcelain", "--", path],
-                                capture_output=True, text=True)
-        return status.returncode == 0 and bool(status.stdout.strip())
-    paths = [p for p in GENERATED_PATHS if changed(p)]
+    paths = uncommitted(target_dir)
     if not paths:
         return
     names = "、".join(paths)
-    cmd = f"git -C {target_dir} add {' '.join(paths)} && git -C {target_dir} commit -m \"{COMMIT_MESSAGE}\""
     if not inited:
         report(f"  セットアップで作った・書き換えたファイル（{names}）が、まだコミットされていません。")
         if not ask.yes_no("コミットしますか?（変更履歴に残り、あとで元に戻せます。これらのファイルだけをコミットします）", default=True):
-            report(f"  [スキップ] コミットしませんでした。あとでする場合は、内容を確かめて、次を実行してください:\n    {cmd}")
+            report(f"  [スキップ] コミットしませんでした。あとでする場合は、内容を確かめて、次を実行してください:\n"
+                   f"    git -C {target_dir} add {' '.join(paths)} && git -C {target_dir} commit -m \"{COMMIT_MESSAGE}\"")
             return
-    done = subprocess.run(["git", "-C", str(target_dir), "add", "--", *paths], capture_output=True, text=True)
-    if done.returncode == 0:
-        done = subprocess.run(["git", "-C", str(target_dir), "commit", "-q", "-m", COMMIT_MESSAGE, "--", *paths],
-                              capture_output=True, text=True)
-    if done.returncode == 0:
-        report(f"  [コミット] セットアップで作ったファイルをコミットしました（{names}）")
-        return
-    reason = (done.stderr or done.stdout).strip().splitlines()
-    report(f"  [警告] コミットできませんでした{'（' + reason[-1] + '）' if reason else ''}。"
-          f"自分でコミットする場合は、次を実行してください:\n    {cmd}")
+    commit_generated(target_dir, paths)
 
 
 def setup_problems(prefix: Path, config_dir: Path, folder: "Path | None") -> "list[str]":
@@ -412,7 +490,7 @@ def refresh_skills_rule(target_dir: "Path | None") -> None:
     skills = generated_skills(target_dir)
     if not skills:
         if ours:
-            dest.unlink()
+            drop(target_dir, RULES_DIR / SKILLS_RULE)
             report(f"  [削除] スキルが無くなったので、{RULES_DIR / SKILLS_RULE} を削除しました")
         return
     if dest.exists() and not ours:
@@ -423,8 +501,7 @@ def refresh_skills_rule(target_dir: "Path | None") -> None:
     text = skills_rule_text(skills, with_report)
     if ours and dest.read_text(encoding="utf-8") == text:
         return
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text, encoding="utf-8")
+    put(target_dir, RULES_DIR / SKILLS_RULE, text)
     report(f"  [書込] 固定コマンドを守ることと、スキルを先に確認することを、{RULES_DIR / SKILLS_RULE} に書きました")
 
 
@@ -432,7 +509,7 @@ def remove_old_gdrive_rules(target_dir: Path) -> None:
     """以前のセットアップが作った Drive のルールは、スキルに移したので消す(自分が作ったものだけ)。"""
     old = target_dir / RULES_DIR / GDRIVE_RULES
     if old.is_file() and not old.is_symlink() and GDRIVE_RULES_MARK in old.read_text(encoding="utf-8", errors="replace"):
-        old.unlink()
+        drop(target_dir, RULES_DIR / GDRIVE_RULES)
         report(f"  [削除] 古い {RULES_DIR / GDRIVE_RULES} は、スキルに移したので削除しました")
 
 
@@ -500,11 +577,7 @@ def write_google_skills(ask: "Confirm", target_dir: "Path | None", prefix: Path,
         usable = [p for p in loaded if any(c.startswith(tool + ".") for c in p["commands"])]
         if not usable:
             if ours:
-                dest.unlink()
-                try:
-                    dest.parent.rmdir()
-                except OSError:
-                    pass
+                drop_with_dir(target_dir, shown)
                 report(f"  [削除] {tool} を使うプロファイルが無くなったので、{shown} を削除しました")
             continue
         text = google_skills.skill_text(tool, prefix, usable, SKILL_MARK)
@@ -512,12 +585,11 @@ def write_google_skills(ask: "Confirm", target_dir: "Path | None", prefix: Path,
             if not ask.yes_no(f"{shown} は、このスクリプトが作ったものではありません。使い方に置き換えますか?", default=False):
                 report(f"  [スキップ] {shown} は変更しません")
                 continue
-            dest.unlink()
+            drop(target_dir, shown)
         if dest.exists() and dest.read_text(encoding="utf-8") == text:
             report(f"  [OK] {shown} は、すでに最新の内容です")
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        put(target_dir, shown, text)
         report(f"  [書込] {'カレンダー' if tool == 'calendar' else 'メール'}の使い方を {shown} に書きました")
     refresh_skills_rule(target_dir)
 
@@ -571,19 +643,18 @@ def write_cred_rules(ask: "Confirm", target_dir: "Path | None", prefix: Path, pr
                           f"認証情報の使い方に置き換えますか?（{revert_note(dest)}）", default=False):
             report(f"  [スキップ] {RULES_DIR / CRED_RULES} は変更しません")
             return
-        dest.unlink()
+        drop(target_dir, RULES_DIR / CRED_RULES)
     if dest.exists() and dest.read_text(encoding="utf-8") == text:
         report(f"  [OK] {RULES_DIR / CRED_RULES} は、すでに最新の内容です")
         return
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text, encoding="utf-8")
+    put(target_dir, RULES_DIR / CRED_RULES, text)
     report(f"  [書込] 認証情報の使い方（プロファイル {profile}）を {RULES_DIR / CRED_RULES} に書きました")
 
 
 def remove_cred_rules(target_dir: "Path | None") -> None:
     dest = target_dir / RULES_DIR / CRED_RULES if target_dir else None
     if dest and dest.is_file() and not dest.is_symlink() and CRED_RULES_MARK in dest.read_text(encoding="utf-8", errors="replace"):
-        dest.unlink()
+        drop(target_dir, RULES_DIR / CRED_RULES)
         report(f"  [削除] 認証情報を外したので、{RULES_DIR / CRED_RULES} を削除しました")
 
 
@@ -645,13 +716,12 @@ def write_google_skill(ask: "Confirm", target_dir: "Path | None", profile: str) 
             report(f"  [スキップ] {shown} は変更しません")
             skip = True
         else:
-            dest.unlink()
+            drop(target_dir, shown)
     if not skip:
         if dest.exists() and dest.read_text(encoding="utf-8") == text:
             report(f"  [OK] {shown} は、すでに最新の内容です")
         else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
+            put(target_dir, shown, text)
             report(f"  [書込] Google の使い方（プロファイル {profile}）を {shown} に書きました")
     remove_legacy_gdrive_artifacts(target_dir)
     refresh_skills_rule(target_dir)
@@ -662,11 +732,7 @@ def remove_google_skill(target_dir: "Path | None") -> None:
         return
     dest = google_skill_dest(target_dir)
     if dest.is_file() and not dest.is_symlink() and SKILL_MARK in dest.read_text(encoding="utf-8", errors="replace"):
-        dest.unlink()
-        try:
-            dest.parent.rmdir()                  # 他のファイルが入っていれば、そのまま残す
-        except OSError:
-            pass
+        drop_with_dir(target_dir, SKILLS_DIR / GDRIVE_SKILL / "SKILL.md")
         report(f"  [削除] Google の設定を外したので、{SKILLS_DIR / GDRIVE_SKILL / 'SKILL.md'} を削除しました")
     remove_legacy_gdrive_artifacts(target_dir)
     refresh_skills_rule(target_dir)
@@ -696,11 +762,7 @@ def remove_legacy_gdrive_artifacts(target_dir: "Path | None", project_json: "Pat
     remove_old_gdrive_rules(target_dir)
     old = target_dir / SKILLS_DIR / LEGACY_GDRIVE_SKILL / "SKILL.md"
     if old.is_file() and not old.is_symlink() and SKILL_MARK in old.read_text(encoding="utf-8", errors="replace"):
-        old.unlink()
-        try:
-            old.parent.rmdir()
-        except OSError:
-            pass
+        drop_with_dir(target_dir, SKILLS_DIR / LEGACY_GDRIVE_SKILL / "SKILL.md")
         report(f"  [削除] 旧 Drive CLI のスキル {SKILLS_DIR / LEGACY_GDRIVE_SKILL / 'SKILL.md'} を削除しました")
 
 
@@ -788,6 +850,7 @@ class Project:
 def open_project(prefix: Path, config_dir: Path, target_dir: "Path | None", existing: "dict | None" = None) -> Project:
     """対象を決める。ディレクトリが無ければ作り、git リポジトリでなければ git init し、
     agy に未登録なら登録する(いずれも確認なし。結果を表示する)。ルールやフックの配置は place_files。"""
+    use_install(prefix, config_dir)
     project = Project(target_dir)
     if target_dir is not None:
         if prefix == target_dir or prefix in target_dir.parents or config_dir in (target_dir, *target_dir.parents):
@@ -796,6 +859,8 @@ def open_project(prefix: Path, config_dir: Path, target_dir: "Path | None", exis
         if not target_dir.is_dir():
             target_dir.mkdir(parents=True)
             report(f"  [作成] {target_dir}")
+        if (target_dir / ".git").is_symlink():
+            raise SetupError(f"エラー: {target_dir / '.git'} がシンボリックリンクです。手で確認してください。")
         if not (target_dir / ".git").exists():
             # git 管理は必須(恒久許可コマンドの commit-before-run 判定の前提)
             subprocess.run(["git", "init", "-q", str(target_dir)], check=True)
@@ -827,6 +892,7 @@ def place_files(ask: "Confirm", project: Project, prefix: Path, config_dir: Path
     if target_dir is None:
         report("  [スキップ] ディレクトリが無いので、ファイルの配置は行いません")
         return
+    use_install(prefix, config_dir)
     report("-- 共有ファイル --")
     remove_legacy_includes(target_dir, prefix, config_dir)
     agy_settings.place_global_rules(prefix)

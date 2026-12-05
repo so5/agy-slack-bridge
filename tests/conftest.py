@@ -41,6 +41,13 @@ def _isolated_agy_settings(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _git_unwrapped(monkeypatch):
+    """Setup tests don't build a sandbox around git (test_sandbox.py does, once, for real)."""
+    import setup_core
+    monkeypatch.setattr(setup_core, "sandbox_git", lambda cmd, root: cmd)
+
+
+@pytest.fixture(autouse=True)
 def _no_system_packages(monkeypatch):
     """No test installs anything on the machine (tests of deps pass their own commands)."""
     import deps

@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 
 import agy_settings
+import safe_files
 
 SERVER_NAME = "google"
 MCP_CONFIG_RELPATH = Path(".agents") / "mcp_config.json"
@@ -79,6 +80,11 @@ def current_profile(target_dir: "Path | None") -> "str | None":
     return None
 
 
+def _save_mcp_config(target_dir: Path, data: dict) -> None:
+    # プロジェクトの中は、リンクをたどらずに書く(safe_files)
+    safe_files.write(target_dir, MCP_CONFIG_RELPATH, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
 def register(target_dir: Path, profile: str) -> bool:
     """google サーバーを登録(他のサーバーは残す)。書き換えたら True。"""
     data = read_mcp_config(target_dir)
@@ -87,7 +93,7 @@ def register(target_dir: Path, profile: str) -> bool:
     if servers.get(SERVER_NAME) == entry:
         return False
     servers[SERVER_NAME] = entry
-    agy_settings.save_json(target_dir / MCP_CONFIG_RELPATH, data)
+    _save_mcp_config(target_dir, data)
     return True
 
 
@@ -97,7 +103,7 @@ def unregister(target_dir: Path) -> bool:
     if SERVER_NAME not in servers:
         return False
     del servers[SERVER_NAME]
-    agy_settings.save_json(target_dir / MCP_CONFIG_RELPATH, data)
+    _save_mcp_config(target_dir, data)
     return True
 
 
