@@ -1,7 +1,7 @@
 # Playwright in a place of its own, owned by root, with its browsers: nothing in anyone's home, so
 # the sandbox needs no additions. Ubuntu only (Playwright supports Debian and Ubuntu).
 base = '/opt/agy-tools/playwright'
-version = '1.61.0'
+version = '1.65.3'
 
 apt_update 'before installing' do
   action :update
