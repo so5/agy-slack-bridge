@@ -14,6 +14,10 @@ import setup_core
 import setup_slack
 import tool_catalog
 
+import deps as _deps
+
+_enable_tool_install = _deps.enable_tool_install          # conftest replaces it for everyone else
+
 OWNER, OTHER, SELF = "U0OWNER", "U0OTHER", "U0SELF"
 ADMIN, WORK, PUBLIC = "C0ADMIN", "C0WORK", "C0PUBLIC"
 
@@ -340,6 +344,7 @@ def test_the_root_wrapper_takes_nothing_but_a_known_tool_name(tmp_path, args):
 
 def test_enabling_the_tool_installer_allows_only_the_wrapper(tmp_path, monkeypatch):
     import deps
+    monkeypatch.setattr(deps, "enable_tool_install", _enable_tool_install)
     monkeypatch.setattr(deps, "cinc_installed", lambda *a, **k: True)
     local = tmp_path / "cfg/tools"
     (local / "cookbooks/agy_local").mkdir(parents=True)

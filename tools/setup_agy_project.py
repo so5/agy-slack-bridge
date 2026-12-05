@@ -100,6 +100,7 @@ sys.path.insert(0, str(HERE))
 import access  # noqa: E402
 import agy_models  # noqa: E402
 import bridge_config  # noqa: E402
+import claim  # noqa: E402
 import cred_profiles  # noqa: E402
 import google_mcp_setup  # noqa: E402
 import google_common  # noqa: E402
@@ -1061,18 +1062,13 @@ class Session:
 
     @operation_method("インストール時の設定", redo="プロジェクトの一覧の t)")
     def initial(self) -> None:
-        """インストール時に要る設定のうち、まだのものだけを聞く(`--initial`。install.py が呼ぶ)。"""
-        missing = setup_core.missing_initial(self.config_dir)
-        if not missing:
-            print("  [OK] インストール時の設定（Slack のトークン・owner・プロジェクトの親ディレクトリ）は、設定されています")
+        """インストール時に端末で要る設定(Slack のトークン)の、まだのものだけを聞く(`--initial`。
+        install.py が呼ぶ)。owner と管理チャンネルは、Slack から `claim` で登録する。"""
+        if all(setup_core.token_states(self.config_dir / "env").values()):
+            print("  [OK] Slack のトークンは、設定されています")
             return
-        print(f"-- インストール時の設定（未設定: {', '.join(missing)}） --")
-        if any(k.startswith("SLACK_") for k in missing):
-            configure_tokens(self.ask, self.config_dir / "env")
-        if "owner" in missing:
-            configure_owner(self.ask, self.config_dir / "config.yaml")
-        if "projects_root" in missing:
-            configure_projects_root(self.ask, self.config_dir / "config.yaml", self.prefix)
+        print("-- Slack のトークン --")
+        configure_tokens(self.ask, self.config_dir / "env")
 
     # --- 状態 ---
     def mapped_channels(self, project_id: str) -> list[str]:
@@ -1268,8 +1264,18 @@ def main(argv: "list[str] | None" = None, ask: "Prompter | None" = None) -> None
     ap.add_argument("--bridge-config-dir", type=Path, default=DEFAULT_BRIDGE_CONFIG_DIR)
     ap.add_argument("--all", action="store_true", help="メニューを出さず、全部の段階を順に実行して終わる")
     ap.add_argument("--initial", action="store_true",
-                    help="インストール時に要る設定（Slack のトークン・owner・プロジェクトの親ディレクトリ）の、まだのものだけを聞いて終わる")
+                    help="インストール時に要る設定（Slack のトークン）が、まだなら聞いて終わる")
+    ap.add_argument("--claim-code", action="store_true",
+                    help="owner と管理チャンネルを Slack から登録するためのコードを発行して終わる")
     args = ap.parse_args(argv)
+
+    if args.claim_code:
+        config_dir = args.bridge_config_dir.expanduser().resolve()
+        if setup_core.current_owner(config_dir / "config.yaml"):
+            sys.exit("owner は設定されています。登録し直すには、config.yaml の owner と admin_channel を消してください。")
+        print(f"次のコードを、管理チャンネルで `/agy-setup claim <コード>` と入力してください（{claim.TTL_SEC // 60} 分有効）:\n\n"
+              f"    {claim.create(config_dir)}\n")
+        return
 
     if ask is None:
         if not sys.stdin.isatty():

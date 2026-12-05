@@ -53,6 +53,7 @@ def _no_system_packages(monkeypatch):
     import deps
     monkeypatch.setattr(deps, "missing", lambda *a, **k: [])
     monkeypatch.setattr(deps, "ensure", lambda *a, **k: [])
+    monkeypatch.setattr(deps, "enable_tool_install", lambda *a, **k: pytest.fail("tool installer"))
 
 
 @pytest.fixture(autouse=True)

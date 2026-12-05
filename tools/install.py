@@ -35,7 +35,10 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      設定する(root で --prefix /opt/... に入れた後、通常ユーザーで実行する)。
   --no-settings      ~/.gemini/antigravity-cli/settings.json、~/.gemini/config/hooks.json、
                      ~/.gemini/config/rules/ を書き換えない。
-  --no-setup         最後に setup_agy_project.py を実行するかの確認を出さない。
+  --no-setup         端末の質問(ツールの導入の準備、Slack のトークン)をしない。claim のコードも表示しない。
+  --enable-tool-install
+                     Slack の /agy-setup から、定義にあるツールを入れられるようにする: レシピと定義を root の
+                     場所にコピーし、専用コマンドを置いて、それだけをパスワード無しの sudo で許す。
 
 settings.json には、インストール先と設定ディレクトリを agy のエージェントに読み書き
 させない deny ルール(と、agy 自身の設定を読ませない deny)を追加します。許可(allow)は
@@ -45,8 +48,8 @@ settings.json には、インストール先と設定ディレクトリを agy �
 (root で実行したときは、root のホームの settings.json を書いてしまうので行いません。
 通常ユーザーでの --config-only で行います)。
 
-端末のときは、インストールに必須の設定(Slack のトークン、owner、Slack から作るプロジェクトの親ディレクトリ)の
-まだのものを聞き(`setup_agy_project.py --initial`)、最後に、続けて setup_agy_project.py を実行するか確認します。
+端末のときは、Slack のトークン(まだなら)を聞きます。最後に、起動の仕方と、owner と管理チャンネルを
+Slack から登録するためのコード(`/agy-setup claim <コード>`)を表示します。
 
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
@@ -60,6 +63,7 @@ settings.json には、インストール先と設定ディレクトリを agy �
 防御は deny ルールと、root 所有のインストール先です)。
 """
 import argparse
+import getpass
 import os
 import re
 import shutil
@@ -70,6 +74,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_settings  # noqa: E402
+import claim  # noqa: E402
 import commit_check  # noqa: E402
 import deps  # noqa: E402
 
@@ -79,7 +84,7 @@ DEFAULT_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
 
 # リポジトリ直下から、そのままコピーするファイル。
 ROOT_FILES = ["bridge.py", "requirements.txt", "requirements-gdrive.txt",
-              "config.example.yaml", "env.example", "LICENSE"]
+              "config.example.yaml", "env.example", "slack-app-manifest.yaml", "LICENSE"]
 # ディレクトリごと同期するもの(インストール先に残った古いファイルは消す)。
 SYNC_DIRS = ["tools"]
 IGNORED_NAMES = {"__pycache__", ".pytest_cache"}
@@ -221,15 +226,6 @@ def create_config(prefix: Path, config_dir: Path) -> None:
         print(f"  [作成] {dest}")
 
 
-def warn_without_owner(config_dir: Path) -> None:
-    """owner が無い config.yaml(以前の版からの更新)では、ブリッジは起動しない。"""
-    config = config_dir / "config.yaml"
-    if config.exists() and not re.search(r"^owner\s*:\s*[\"']?[UW][A-Z0-9]", config.read_text(encoding="utf-8"), re.M):
-        print(f"  [警告] {config} に owner（指示できる人の Slack ユーザー ID）がありません。設定するまで、ブリッジは起動しません。"
-              "setup_agy_project.py の「Slack app の設定」か、手で `owner: U…` を足してください。"
-              "Slack アプリにはスコープ channels:read と groups:read が要ります（マニフェストを更新して再インストール）。")
-
-
 def check_bwrap(run=subprocess.run, which=shutil.which) -> bool:
     """ブリッジは agy を必ず bwrap の中で動かす。使えるかを確かめて、使えなければ警告する。"""
     bwrap = which("bwrap")
@@ -275,26 +271,63 @@ def _run_setup(cmd: list[str], runner) -> None:
 
 
 def run_initial_setup(prefix: Path, config_dir: Path, runner=subprocess.run) -> None:
-    """インストールに必須の設定(Slack のトークン・owner・プロジェクトの親ディレクトリ)の、まだのものを聞く。"""
-    print("\n=== インストール時に必要な設定 ===")
+    """インストールに要る設定のうち、端末で入れるもの(Slack のトークン)の、まだのものを聞く。"""
+    print("\n=== Slack のトークン ===")
     _run_setup([*setup_command(prefix, config_dir), "--initial"], runner)
 
 
-def offer_setup(prefix: Path, config_dir: Path, input_fn=input, runner=subprocess.run) -> None:
-    cmd = setup_command(prefix, config_dir)
-    print("\n続けて agy プロジェクトを設定します(チャンネルとの対応づけ、権限など)。")
-    while True:
+def offer_tool_install(config_dir: Path, requested: bool, input_fn) -> None:
+    """Slack の `/agy-setup` から、定義にあるツールを入れられるようにする(管理者権限を使うので、
+    指定されたときか、端末で同意したときだけ)。入れてあれば、レシピと定義を新しくする。"""
+    present = deps.WRAPPER_PATH.exists()
+    if not requested:
+        if input_fn is None:
+            return
+        question = ("Slack から入れるツールの定義とレシピを、新しくしますか? [Y/n]: " if present else
+                    "Slack の /agy-setup から、定義にあるツールを入れられるようにしますか?\n"
+                    "  （専用コマンド 1 つだけを、このユーザーにパスワード無しの sudo で許します） [y/N]: ")
         try:
-            raw = input_fn("続けてセットアップを実行しますか? [Y/n]: ").strip().lower()
+            answer = input_fn(question).strip().lower()
         except (KeyboardInterrupt, EOFError):
-            print("\n中断しました。後で設定する場合は、端末で次のコマンドを実行してください:\n  " + " ".join(cmd))
             return
-        if raw in ("", "y", "yes"):
-            _run_setup(cmd, runner)
+        if answer not in (("", "y", "yes") if present else ("y", "yes")):
             return
-        if raw in ("n", "no"):
-            print("後で設定する場合は、端末で次のコマンドを実行してください:\n  " + " ".join(cmd))
-            return
+    print("=== ツールの導入の準備 ===")
+    try:
+        deps.enable_tool_install(getpass.getuser(), config_dir)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        print(f"  [警告] 準備できませんでした: {exc}")
+        return
+    print(f"  [OK] {deps.WRAPPER_PATH} を置きました")
+
+
+def next_steps(prefix: Path, config_dir: Path, show_code: bool) -> None:
+    """インストールの後にすること。"""
+    unit = prefix / "systemd" / "agy-slack-bridge.service"
+    print("\n=== 次にすること ===")
+    print("1. 起動します（設定を変えた再インストールの後は、restart）:\n"
+          f"     mkdir -p ~/.config/systemd/user && cp {unit} ~/.config/systemd/user/\n"
+          "     systemctl --user daemon-reload && systemctl --user enable --now agy-slack-bridge.service\n"
+          "     loginctl enable-linger \"$USER\"")
+    text = ""
+    try:
+        text = (config_dir / "config.yaml").read_text(encoding="utf-8")
+    except OSError:
+        pass
+    command = (re.search(r"^setup_command\s*:\s*[\"']?(/[a-z0-9_-]+)", text, re.M) or [None, "/agy-setup"])[1]
+    if not re.search(r"^owner\s*:\s*[\"']?[UW][A-Z0-9]", text, re.M):
+        print("2. Slack で、自分とボットだけの非公開チャンネル（管理チャンネル）を作ります。")
+        if show_code and text:
+            print(f"3. そのチャンネルで、次を実行します（{claim.TTL_SEC // 60} 分有効）:\n\n"
+                  f"     {command} claim {claim.create(config_dir)}\n")
+        else:
+            print("3. コードを発行して、そのチャンネルで claim します:\n     "
+                  + " ".join(setup_command(prefix, config_dir)) + " --claim-code")
+    elif not re.search(r"^admin_channel\s*:", text, re.M):
+        print(f"2. 管理チャンネルにする非公開チャンネル（自分とボットだけ）で、{command} を実行します。")
+    else:
+        print(f"2. 設定は、管理チャンネルの {command} で行います。")
+    print("端末で設定する場合:\n     " + " ".join(setup_command(prefix, config_dir)))
 
 
 def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run) -> None:
@@ -313,6 +346,7 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--config-only", action="store_true")
     ap.add_argument("--no-settings", action="store_true")
     ap.add_argument("--no-setup", action="store_true")
+    ap.add_argument("--enable-tool-install", action="store_true")
     args = ap.parse_args(argv)
 
     prefix = args.prefix.expanduser().resolve()
@@ -353,7 +387,6 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     if not skip_config:
         print(f"=== 設定ディレクトリ: {config_dir} ===")
         create_config(prefix, config_dir)
-        warn_without_owner(config_dir)
 
     if as_root and not args.config_only:
         print("  [注意] root で実行しているため、settings.json は書き換えません。")
@@ -362,15 +395,15 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         apply_settings(prefix, config_dir)
 
     if as_root and not args.config_only:
-        print(f"\n次に、通常ユーザーで `python3 {prefix}/tools/install.py --prefix {prefix} --config-only` を実行し、"
-              f"続けて {prefix}/tools/setup_agy_project.py でプロジェクトを設定してください。")
-    elif args.no_setup or not sys.stdin.isatty() and input_fn is input:
-        print(f"\n完了。次は、次のコマンドでプロジェクトを設定してください:\n  "
-              + " ".join(setup_command(prefix, config_dir)))
-    else:
-        if not skip_config:
-            run_initial_setup(prefix, config_dir, runner)
-        offer_setup(prefix, config_dir, input_fn, runner)
+        print(f"\n次に、通常ユーザーで `python3 {prefix}/tools/install.py --prefix {prefix} --config-only` を実行してください。")
+        return
+    interactive = input_fn is not input or sys.stdin.isatty()
+    ask = input_fn if interactive and not args.no_setup else None
+    if not as_root:
+        offer_tool_install(config_dir, args.enable_tool_install, ask)
+    if ask is not None and not skip_config:
+        run_initial_setup(prefix, config_dir, runner)
+    next_steps(prefix, config_dir, show_code=ask is not None)
 
 
 if __name__ == "__main__":

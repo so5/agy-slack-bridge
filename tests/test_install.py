@@ -102,25 +102,6 @@ def test_no_settings_flag_leaves_settings_alone(dirs):
     assert not agy_settings.GLOBAL_SETTINGS_PATH.exists()
 
 
-def test_setup_offer_yes_runs_setup_no_prints_command(dirs, capsys, monkeypatch):
-    prefix, cfg = dirs
-    ran = []
-    for answer, expect_run in (("", True), ("y", True), ("n", False)):
-        ran.clear()
-        install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
-                     input_fn=lambda _p, a=answer: a, runner=lambda cmd: ran.append(cmd))
-        assert ran[0][-1] == "--initial"                 # what installing needs is asked whatever the answer
-        assert (len(ran) == 2) == expect_run
-    out = capsys.readouterr().out
-    assert "後で設定する場合は" in out and f"{prefix.resolve()}/tools/setup_agy_project.py" in out
-    assert len(ran) == 1
-    ran.clear()
-    install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
-                 input_fn=lambda _p: "y", runner=lambda cmd: ran.append(cmd))
-    assert ran[1][1:] == [f"{prefix.resolve()}/tools/setup_agy_project.py", "--prefix", str(prefix.resolve()),
-                          "--bridge-config-dir", str(cfg.resolve())]
-
-
 def test_the_retired_hook_is_unregistered_and_other_hooks_stay(dirs):
     agy_settings.GLOBAL_HOOKS_PATH.write_text(json.dumps({"other": {"Stop": []}, "script-integrity": {"PreToolUse": []}}))
     run(dirs)
@@ -154,7 +135,44 @@ def test_unit_without_agy_on_path_warns_and_omits_the_line(dirs, monkeypatch, ca
     assert "agy が PATH に見つかりません" in capsys.readouterr().out
 
 
-def test_offer_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp_path):
+def test_on_a_terminal_it_asks_for_the_tokens_and_shows_the_claim_command(dirs, capsys, monkeypatch):
+    prefix, cfg = dirs
+    monkeypatch.setattr(install.deps, "WRAPPER_PATH", prefix / "no-wrapper")
+    ran = []
+    install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
+                 input_fn=lambda _p: "", runner=lambda cmd: ran.append(cmd))    # Enter: no tool installer
+    assert len(ran) == 1 and ran[0][-1] == "--initial"
+    out = capsys.readouterr().out
+    assert "/agy-setup claim " in out and "systemctl --user" in out
+    code = out.split("/agy-setup claim ")[1].split()[0]
+    import claim
+    assert claim.verify(cfg.resolve(), code) is None
+
+
+def test_after_the_owner_is_set_no_code_is_made(dirs, capsys):
+    prefix, cfg = dirs
+    run(dirs)
+    assert "--claim-code" in capsys.readouterr().out and not (cfg / "claim.json").exists()
+    (cfg / "config.yaml").write_text("owner: U0OWNER\nchannels: {}\n")
+    run(dirs)
+    out = capsys.readouterr().out
+    assert "claim" not in out and "管理チャンネルにする" in out
+
+
+def test_the_tool_installer_is_set_up_only_on_request(dirs, monkeypatch):
+    prefix, cfg = dirs
+    asked = []
+    monkeypatch.setattr(install.deps, "enable_tool_install", lambda user, config_dir: asked.append(config_dir))
+    monkeypatch.setattr(install.deps, "WRAPPER_PATH", prefix / "no-wrapper")
+    run(dirs)
+    assert asked == []
+    run(dirs, "--enable-tool-install")
+    install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
+                 input_fn=lambda p: "y" if "agy-setup" in p else "", runner=lambda cmd: None)
+    assert asked == [cfg.resolve()] * 2
+
+
+def test_the_initial_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp_path):
     import signal
     import subprocess
     import sys
@@ -169,13 +187,19 @@ def test_offer_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp
             capture_output=True, text=True).stdout.strip()
 
     before = signal.getsignal(signal.SIGINT)
-    install.offer_setup(tmp_path / "p", tmp_path / "c", input_fn=lambda _: "", runner=runner)
+    install.run_initial_setup(tmp_path / "p", tmp_path / "c", runner=runner)
     assert seen["child"] == "True" and seen["parent"] not in (signal.SIG_DFL, signal.SIG_IGN, before)
     assert signal.getsignal(signal.SIGINT) is before
 
-    def interrupted(_):
-        raise KeyboardInterrupt
-    install.offer_setup(tmp_path / "p", tmp_path / "c", input_fn=interrupted, runner=runner)   # no traceback
+
+def test_the_manifest_takes_names_and_the_command(capsys):
+    import manifest
+    import yaml
+    data = yaml.safe_load(manifest.build("second", "agy2", "/agy-setup-test"))
+    assert data["features"]["slash_commands"][0]["command"] == "/agy-setup-test"
+    assert data["display_information"]["name"] == "second" and data["features"]["bot_user"]["display_name"] == "agy2"
+    assert {"commands", "groups:write"} <= set(data["oauth_config"]["scopes"]["bot"])
+    assert manifest.main(["--command", "bad"]) == 2
 
 
 def test_install_google_mcp_makes_a_dedicated_venv_and_upgrades(tmp_path, monkeypatch):

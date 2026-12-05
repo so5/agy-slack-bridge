@@ -1066,20 +1066,27 @@ def initial(env, ask):
     setup.main(["--initial", "--prefix", str(env.prefix), "--bridge-config-dir", str(env.cfg)], ask=ask)
 
 
-def test_initial_asks_only_what_is_missing(env):
-    root = env.tmp / "agy-projects"
-    ask = Scripted({"owner の": "U0OWNER", "親ディレクトリ": str(root)},
-                   secrets={"SLACK_BOT_TOKEN": "xoxb-real", "SLACK_APP_TOKEN": "xapp-real"})
+def test_initial_asks_only_for_missing_tokens(env):
+    ask = Scripted(secrets={"SLACK_BOT_TOKEN": "xoxb-real", "SLACK_APP_TOKEN": "xapp-real"})
     initial(env, ask)
-    assert root.is_dir() and config_value(env, "projects_root") == str(root) and config_value(env, "owner") == "U0OWNER"
-    assert env.registered == []                              # no project is touched
+    assert not any("owner" in q or "親ディレクトリ" in q for q in ask.asked)
+    assert all(setup_core.token_states(env.cfg / "env").values()) and env.registered == []
     again = Scripted()
     initial(env, again)
     assert again.asked == []
 
 
+def test_a_claim_code_is_only_made_while_there_is_no_owner(env, capsys):
+    args = ["--claim-code", "--prefix", str(env.prefix), "--bridge-config-dir", str(env.cfg)]
+    setup.main(args)
+    assert "/agy-setup claim" in capsys.readouterr().out and (env.cfg / "claim.json").exists()
+    setup_core.set_owner(env.cfg / "config.yaml", "U0OWNER")
+    with pytest.raises(SystemExit):
+        setup.main(args)
+
+
 def test_the_projects_root_has_a_default_and_refuses_places_that_would_open_too_much(env):
-    initial(env, Scripted())
+    run(env)
     assert config_value(env, "projects_root") == os.path.expanduser("~/agy-projects")
     home = os.path.expanduser("~")
     for bad in ("relative/dir", home, "/", f"{home}/.ssh", f"{home}/.config/x", str(env.prefix),
