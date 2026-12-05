@@ -78,7 +78,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
 
 処理の本体は setup_core.py にあり、このスクリプトは端末の質問とメニュー(と、秘密の値の入力)を受け持つ。
 
-設定ファイルを変えたあとは、ブリッジの再起動が必要な場合があります。
+config.yaml の変更は、再起動なしで反映されます(トークンを変えた場合は再起動)。
 """
 import argparse
 import contextlib
@@ -1130,7 +1130,7 @@ class Session:
             self.drive(gate=True)
             self.google(gate=True)
             self.credentials(gate=True)
-        print("\n完了。設定を変えた場合は、ブリッジを再起動してください。")
+        print("\n完了。config.yaml の変更は再起動なしで反映されます（トークンを変えた場合は再起動してください）。")
 
 
 # --- メニュー ------------------------------------------------------------------------
@@ -1227,7 +1227,7 @@ def main_menu(session: Session) -> None:
                      options, "q")
         try:
             if key == "q":
-                print("設定を変えた場合は、ブリッジを再起動してください。")
+                print("config.yaml の変更は再起動なしで反映されます（トークンを変えた場合は再起動してください）。")
                 return
             if key == "t":
                 session.tokens()
@@ -1244,7 +1244,7 @@ def main_menu(session: Session) -> None:
                 if project_menu(session):
                     key = "q"
             if key == "q":
-                print("設定を変えた場合は、ブリッジを再起動してください。")
+                print("config.yaml の変更は再起動なしで反映されます（トークンを変えた場合は再起動してください）。")
                 return
         except SetupError as e:
             print(e)

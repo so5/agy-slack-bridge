@@ -14,9 +14,8 @@ and events by hand.
    (a manifest cannot create this one, so it is the only manual step).
 4. **Install App** → **Install to Workspace**. The **Bot User OAuth Token** (`xoxb-…`)
    shown is `SLACK_BOT_TOKEN`.
-5. Invite the bot to each channel you want to bridge (`/invite @agy` in the channel).
-6. Note each channel's ID (the `C…` / `G…` value at the bottom of the channel details);
-   you enter it in the setup dialogue.
+5. Create a private channel (you and the bot only) to be the management channel and invite the bot (`/invite @agy`).
+   After starting the bridge, run `/agy-setup claim <code>` there.
 
 You can enter the two tokens in the `tools/setup_agy_project.py` dialogue (the input is
 not echoed; they are stored in `~/.config/agy-slack-bridge/env` with mode 0600).
@@ -39,8 +38,13 @@ If you configure the app by hand instead, or want to review it later:
 | | `chat:write.customize` | per-channel display name and icon (optional) |
 | Event Subscriptions (bot events) | `message.channels` / `message.groups` | receive messages (match the scopes) |
 | Interactivity | enabled | permission buttons etc. (no Request URL needed with Socket Mode) |
+| Bot token scopes (`/agy-setup`) | `commands` / `groups:write` | the setup command; creating new private channels and inviting |
+| Slash commands | `/agy-setup` | setup (same name as `setup_command` in `config.yaml`) |
 
 Drop the scopes of features you don't use. Delete the slash commands, shortcut and Home tab left over from earlier versions (the bridge no longer answers them).
+
+A manifest with other names or another command (a second app for trials, say) is made with
+`<prefix>/.venv/bin/python <prefix>/tools/manifest.py --name … --display-name … --command /agy-setup-test`.
 
 ## Security note
 

@@ -13,6 +13,10 @@ there** (reasons below).
 | `report.py` | Where the setup operations' result lines go (printed, or collected by the caller) |
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
+| `setup_slack.py` | `/agy-setup` in the management channel (dialogs and actions; used by `bridge.py`). `claim.py` makes the first-registration code |
+| `safe_files.py` | Reads and writes in directories the agent can write, without following symlinks |
+| `tool_catalog.py` / `tool_catalog.json` | Definitions of the tools the agent may be given; recipes in `chef/`. `agy_tool_install.py` is the root command |
+| `manifest.py` | Prints the Slack app manifest with chosen names and command |
 | `deps.py` | Checks and installs the required OS dependencies (used by `install.py`). Version and checksums in `cinc_release.json`, recipes in `chef/` |
 | `check_rules.py` | Checks that the shared rules are placed, and that agy reads them (`--ask-agy`) |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |

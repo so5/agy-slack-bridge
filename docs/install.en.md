@@ -56,7 +56,8 @@ permission model relies on must live where the agent cannot write (see
 | `--gitleaks-version X.Y.Z` | install this version of gitleaks, used by the secret check on commits (replaces `~/.local/bin/gitleaks`) |
 | `--no-gitleaks` | neither check nor install gitleaks |
 | `--install-deps` / `--no-deps` | install missing required dependencies without asking / neither check nor install |
-| `--no-setup` | skip the final "run the project setup now?" prompt |
+| `--enable-tool-install` | allow installing tools from `/agy-setup` ("Installing tools" in [usage.en.md](usage.en.md); uses `sudo`) |
+| `--no-setup` | ask nothing on the terminal (tool installer, Slack tokens) and show no claim code |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` / shared rules (`~/.gemini/config/rules/`) |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
 | `--no-venv`, `--no-config` | do not create the venv / the config dir |
@@ -73,13 +74,11 @@ What it does:
 - When gitleaks is missing, asks on a terminal, then downloads the pinned version into `~/.local/bin/gitleaks` (checksum verified; without a terminal it installs nothing and warns). An existing gitleaks is left alone whatever its version ("Secret check on commits" in [usage.en.md](usage.en.md)).
 - Generates the systemd unit (`<prefix>/systemd/agy-slack-bridge.service`) with the absolute
   path of `agy` as `AGY_BIN` (a warning if it cannot find it).
-- On a terminal, asks for whatever is still missing of the **settings installing needs**: the two Slack tokens, the owner
-  (the Slack user ID of the person who may instruct the bridge) and the projects directory (new projects started from
-  Slack are created under it only; default `~/agy-projects`; a directory containing the whole home, one under a hidden
-  directory of the home, or one overlapping the install or config directory is refused). Ask again later with
-  `setup_agy_project.py --initial`; change them with `t` in the menu.
-- Finally asks whether to run the project setup (next section) right away (Y runs it; N prints
-  the command to run later).
+- On a terminal, asks whether to prepare the tool installer (default No), and for whichever of the two Slack tokens is
+  missing.
+- Finally shows how to start the bridge, and the code for registering the owner and management channel from Slack
+  (`/agy-setup claim <code>`, valid 60 minutes). Without a terminal no code is shown (make one with
+  `setup_agy_project.py --claim-code`).
 
 ### Installing as root under `/opt` (strongest)
 
@@ -94,6 +93,10 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
 Run the second line as your normal user (so the config goes to your home, not root's).
 
 ## 2. Set up a project
+
+**Normally this is done from Slack, with `/agy-setup` in the management channel, after starting the bridge** ("Setting up
+from Slack" in [usage.en.md](usage.en.md)). Registering credentials and Google keys / tokens, or doing without Slack, is
+done on a terminal as follows.
 
 ```sh
 <prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [<path-to-project>]
@@ -157,9 +160,9 @@ Under systemd:
 
 ## 5. Day-to-day
 
-- After changing `config.yaml` or `env`, restart the bridge:
+- Changes to `config.yaml` apply without a restart. Restart after changing `env` or `setup_command`:
   `systemctl --user restart agy-slack-bridge.service`
-- Adding a project: run `setup_agy_project.py` again and map the new channel.
+- Adding a project: `/agy-setup` in the management channel (or run `setup_agy_project.py` again).
 - Permission buttons work in Slack. To change models or permanent grants, edit `config.yaml` and the project's permission file ([usage.en.md](usage.en.md)).
 
 ## 6. Upgrade
@@ -172,25 +175,46 @@ systemctl --user restart agy-slack-bridge.service
 
 Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untouched.
 
-### Updating from the version that called `-p` (an owner is now required)
+### Updating from an earlier version (before M3.5)
 
-1. Add the scopes `channels:read` and `groups:read` to the Slack app and reinstall it ([slack-app.en.md](slack-app.en.md)).
-2. Add a top-level `owner: U…` (your own user ID) to `config.yaml`, and `allowed_bots` for channels with other bots.
-   Give a channel with `project: default-cli-project` another project.
-3. Run `python3 tools/install.py --no-setup [same options]`.
-4. Before restarting, check that the channels qualify (this posts nothing):
-   `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`. For a channel that does not, make it private (Slack
-   can convert a public channel) or remove the other members.
-5. Restart the bridge.
+From a version that called agy with `-p` (including the earlier published `master`):
 
-To go back, install the previous version again and restart (it ignores `owner` and `allowed_bots`).
+1. **Slack app:** apply the new `slack-app-manifest.yaml` under **App Manifest** and reinstall (adds `channels:read`,
+   `groups:read`, `commands`, `groups:write` and `/agy-setup`; the old slash commands, shortcut and Home tab go away).
+   If the Bot token changed, update `env`.
+2. **`config.yaml`:** add `owner: U…` (your user ID) at the top level, and `allowed_bots` for channels with other bots.
+   Map channels using `project: default-cli-project` to another project.
+3. `git pull` and run `python3 tools/install.py [same options]` (missing `bubblewrap` and the like are installed after
+   asking).
+4. **Run each project's setup again** (`setup_agy_project.py`: new deny rules, the commit check, removal of retired
+   hooks and of rule links agy never read).
+5. Before restarting, check: `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py` (posts nothing) and
+   `<prefix>/.venv/bin/python <prefix>/tools/check_rules.py --ask-agy`.
+6. Restart, and run `/agy-setup` in the private channel that is to be the management channel.
+
+**What changes (read before updating)**
+
+- Only the owner is obeyed, and only in **private channels** with nobody but the owner, the app and `allowed_bots`.
+  Public channels and channels with other people no longer work.
+- agy always runs inside the sandbox (`bwrap`). A project's `scripts/`, `aws-lambda/`, `.venv/` etc. are read-only, and
+  most of the home is invisible; add credentials and the like with the channel's `sandbox`.
+- Slash commands such as `/agy-permissions`, permanent grants from Slack, script review and the like are gone
+  (leftover settings are ignored).
+- The shared rules apply to every agy on the machine.
+
+To go back, install the earlier version again and restart. Carrying on conversations of threads started with an earlier
+version has not been checked.
+
+From an intermediate M3.5 version (owner already set), do steps 1, 3, 4 and 6.
 
 ## 7. Uninstall
 
 1. `systemctl --user disable --now agy-slack-bridge.service` and delete the unit file.
 2. Delete the install dir (`<prefix>`).
 3. Delete the config dir (it holds the tokens and the state DB; keep it if you want them). If `install.py` installed
-   dependencies, also remove `/opt/agy-slack-bridge-chef` and Cinc Client (package `cinc`) if you do not need them.
+   dependencies, also remove `/opt/agy-slack-bridge-chef` and Cinc Client (package `cinc`) if you do not need them. If you
+   prepared the tool installer, delete `/etc/sudoers.d/agy-slack-bridge` and `/usr/local/sbin/agy-tool-install` too
+   (installed tools are in `/opt/agy-tools` and the system packages).
 4. Remove what the bridge added to agy's settings: the install-dir / config-dir `deny` entries and
    each project's `trustedWorkspaces` in `settings.json`.
 5. The `agent-safety-rules.md` and `tool-usage-rules.md` links in `~/.gemini/config/rules/` (and, in projects not set up again since, links of the same names in `.agents/rules/`), and any bridge-created grants in each project's `permissionGrants`.
@@ -208,7 +232,8 @@ To go back, install the previous version again and restart (it ignores `owner` a
 | "隔離(bwrap)を用意できないため agy を実行しません" (cannot set up the sandbox) | Read the reason shown: is `bwrap` there, do the paths in `sandbox` exist, is there a `~/.gemini/antigravity-cli/settings.json` (`install.py` creates it)? |
 | agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
 | A commit is stopped with "検査ができません" (cannot check) | gitleaks is missing. Run `install.py --gitleaks-version X.Y.Z`, or put it at `~/.local/bin/gitleaks` by hand ("Secret check on commits" in [usage.en.md](usage.en.md)) |
-| A config change has no effect | Restart the bridge |
+| A config change has no effect | Look for `config.yaml was changed but cannot be used` in the journal. `env` and `setup_command` need a restart |
+| `/agy-setup` does nothing | Does the manifest have the command and the `commands` / `groups:write` scopes, and was the app reinstalled? Is the name the same as `setup_command`? Are you the owner? The journal |
 | The safety rules do not seem to apply | Run `<prefix>/tools/check_rules.py` (`--ask-agy` also checks that agy reads them). If they are not placed, run `install.py`. A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
 | The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; for problems with the MCP settings, see the reply ("MCP の設定の一部を使えません") and the journal |
 | `setup_agy_project.py` says it is not installed | Run `tools/install.py` first |

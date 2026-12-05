@@ -14,9 +14,8 @@
    `SLACK_APP_TOKEN` です（マニフェストでは作れないので、ここだけ手作業です）。
 4. **Install App** → **Install to Workspace**。表示される **Bot User OAuth Token**
    （`xoxb-…`）が `SLACK_BOT_TOKEN` です。
-5. ブリッジに使うチャンネルにボットを招待します（チャンネルで `/invite @agy`）。
-6. チャンネルの ID を控えます（チャンネルの詳細の一番下にある `C…` / `G…`）。
-   セットアップの対話で入力します。
+5. 管理チャンネルにする非公開チャンネル（自分とボットだけ）を作り、ボットを招待します（`/invite @agy`）。
+   ブリッジを起動したら、そこで `/agy-setup claim <コード>` を実行します。
 
 2 つのトークンは、`tools/setup_agy_project.py` の対話で入力できます（入力は画面に出ず、
 `~/.config/agy-slack-bridge/env` に 0600 で保存されます）。
@@ -39,8 +38,13 @@
 | | `chat:write.customize` | チャンネルごとの表示名・アイコン（任意） |
 | Event Subscriptions（Bot Events） | `message.channels` / `message.groups` | メッセージの受信（スコープに合わせる） |
 | Interactivity | 有効 | 許可ボタンなどの操作（Socket Mode なので Request URL は不要） |
+| Bot Token Scopes（`/agy-setup`） | `commands` / `groups:write` | 設定のコマンド、新しい非公開チャンネルの作成と招待 |
+| Slash Commands | `/agy-setup` | 設定（`config.yaml` の `setup_command` と同じ名前） |
 
 任意の機能を使わないなら、対応するスコープは省いてかまいません。以前の版のアプリに残っているスラッシュコマンド、ショートカット、Home タブは、削除してください（ブリッジは応答しません）。
+
+名前やコマンド名を変えたマニフェスト（試験用の 2 つ目のアプリなど）は、`<prefix>/.venv/bin/python <prefix>/tools/manifest.py
+--name … --display-name … --command /agy-setup-test` で作れます。
 
 ## セキュリティ上の注意
 

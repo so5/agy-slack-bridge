@@ -77,8 +77,7 @@ Slack ワークスペース（アプリを作れる権限）。`git`、`bubblewr
 3. **Basic Information** → **App-Level Tokens** → **Generate Token and Scopes** で、スコープ
    `connections:write` のトークンを作る。`xapp-…` で始まる値が **App トークン**（`SLACK_APP_TOKEN`）。
 4. **Install App** → **Install to Workspace**。表示される `xoxb-…` が **Bot トークン**（`SLACK_BOT_TOKEN`）。
-5. ブリッジに使う**非公開チャンネル**を作り、ボットを招待する（チャンネルで `/invite @agy`）。
-6. チャンネルの ID（チャンネルの詳細の一番下にある `C…` / `G…`）を控える。
+5. **管理チャンネル**にする非公開チャンネル（自分とボットだけ）を作り、ボットを招待する（チャンネルで `/invite @agy`）。
 
 > ⚠ このマニフェストでアプリを新規作成する手順は、まだ実際に試せていません（スコープなどの一覧は
 > 運用中のアプリと突き合わせてあります）。うまくいかなければ、[docs/slack-app.md](docs/slack-app.md) の
@@ -97,11 +96,28 @@ python3 tools/install.py --with-gdrive --with-google-mcp   # カレンダー・�
 
 | 質問 | 答え方 |
 |---|---|
-| `続けてセットアップを実行しますか? [Y/n]` | **Y**（次の 3 が始まります）。N なら、後で実行するコマンドが表示されます |
+| `Slack の /agy-setup から、定義にあるツールを入れられるようにしますか? [y/N]` | **y** にすると、専用コマンド 1 つだけをパスワード無しの `sudo` で許します（[docs/usage.md](docs/usage.md) の「ツールの導入」） |
+| `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` | 手順 1 の 2 つのトークン（画面に表示されません） |
 
-### 3. プロジェクトを設定する（`setup_agy_project.py`）
+最後に、起動の仕方と、**`/agy-setup claim <コード>`**（60 分有効）が表示されます。
 
-後から実行する（N と答えた場合、設定を変える場合）ときは、次のコマンドを実行します。
+### 2-1. 起動して、Slack から設定する
+
+1. 下の「4. 起動する」の手順で起動する。
+2. 管理チャンネルで、表示された `/agy-setup claim <コード>` を実行する。実行した人が **owner**（指示できるただ一人）に、
+   そのチャンネルが管理チャンネルになる。
+3. 管理チャンネルで `/agy-setup` を実行する。
+   - **新しいプロジェクト**（`/agy-setup new`）: 名前を入れると、非公開チャンネルとディレクトリ（既定は `~/agy-projects` の下）
+     を作り、agy に登録して対応づける。
+   - **すでに使っている agy のプロジェクト**: 非公開チャンネルを作ってボットを招待し、「既存のプロジェクトを対応づける」を選ぶ。
+4. 対応づけたチャンネルで `@agy こんにちは` と話しかける。
+
+認証情報や Google の鍵・トークンの登録は、秘密情報なので、次の 3 のとおりマシンで行います。詳しくは
+[docs/usage.md](docs/usage.md) の「Slack からの設定」。
+
+### 3. 端末で設定する（`setup_agy_project.py`。認証情報の登録、Slack を使わない場合）
+
+次のコマンドを実行します。
 
 ```sh
 ~/.local/share/agy-slack-bridge/.venv/bin/python ~/.local/share/agy-slack-bridge/tools/setup_agy_project.py
@@ -297,10 +313,10 @@ loginctl enable-linger "$USER"      # ログアウト後も動かす／起動時
 
 ## 運用
 
-- 設定を変えたら再起動: `systemctl --user restart agy-slack-bridge.service`
+- `config.yaml` の変更は、再起動なしで反映されます。トークン（`env`）と `setup_command` を変えたら再起動: `systemctl --user restart agy-slack-bridge.service`
 - ログ: `journalctl --user -u agy-slack-bridge.service -f`
-- プロジェクトの追加・設定の変更: `setup_agy_project.py` をもう一度実行する（冪等）。
-- アップグレード: `git pull` して `python3 tools/install.py --no-setup` を再実行し、再起動する
+- プロジェクトの追加・設定の変更: 管理チャンネルの `/agy-setup`、または端末で `setup_agy_project.py`（冪等）。
+- アップグレード（以前の版からは [docs/install.md](docs/install.md) の「以前の版からの更新」）: `git pull` して `python3 tools/install.py --no-setup` を再実行し、再起動する
   （設定は上書きされません）。
 - アンインストールとトラブルシュートは [docs/install.md](docs/install.md)。
 

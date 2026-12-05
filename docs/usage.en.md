@@ -190,12 +190,75 @@ The bridge reacts only in **private channels where the owner (one Slack user who
 - The Slack app needs the scopes `channels:read` and `groups:read`.
 - `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py` shows whether the channels qualify (it posts nothing).
 
+## Setting up from Slack (`/agy-setup`)
+
+Only the **owner** is obeyed, and only in the **management channel** (a private channel with just the owner and the
+bot; no project is mapped there, and a mention only gets a hint). Dialogs are modals; results are recorded in the
+management channel, and changes in behaviour are also announced in the channel concerned. Run elsewhere, it tells the
+owner alone to use the management channel.
+
+- **First registration:** while there is no owner, the bridge reacts only to `/agy-setup claim <code>`. The code is
+  made on the machine (at the end of `install.py`, or `setup_agy_project.py --claim-code`). It expires after 60
+  minutes and after 5 wrong tries.
+- **After updating from an earlier version:** with an owner but no management channel, running `/agy-setup` in a
+  private channel with no project makes it the management channel.
+- `/agy-setup` (menu), `/agy-setup new`, `/agy-setup status`.
+
+| Can do | |
+|---|---|
+| New project | creates a private channel and invites you, creates a **new directory** under the projects directory (`projects_root`), registers it with agy and maps them. An existing directory is never used |
+| Map an existing project | maps a project registered with agy to a private channel the bot was invited to (with a confirmation) |
+| Appearance and model | display name, icon emoji, model, effort |
+| Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine |
+| Calendar/Mail write permission | ask every time / permanent permission, confirmed with the list of projects affected |
+| `.env` | add or delete references (`op://…`) and non-secret values. Token-like values and names such as `PATH` are refused. Never committed; added to `.gitignore` |
+| Permission mode | `ask` / `relaxed` (with a confirmation) |
+| Tools | see "Installing tools" below |
+| Others | re-place rules and hooks, remove a mapping, change the projects directory |
+
+- Nothing is committed into an existing repository unasked: uncommitted files are listed with a "コミットする" button.
+- What would need a confirmation to replace something (a hand-written file, say) is not done from Slack, only
+  recorded. Do it from a terminal.
+- `sandbox` cannot be changed from Slack (status shows it). Lists of permanent grants are not managed there.
+- No AI is called, except once when registering a new project (`agy --new-project -p hi`: fixed text, in the directory
+  just created and still empty, outside the sandbox).
+- Setup touches, from outside the sandbox, directories the agent can write: it writes without following symlinks, and
+  runs git inside the sandbox.
+- The command name can be changed with `setup_command` in `config.yaml` (name it the same in the manifest, and
+  restart). For a second app in the same workspace, make its manifest with `tools/manifest.py --command /agy-setup-test`.
+
+### Installing tools
+
+Tools for the agent are only those defined in `tools/tool_catalog.json`, enabled per project.
+
+| Tool | | Systems |
+|---|---|---|
+| `poppler-utils` | PDF text extraction and conversion | Ubuntu, Rocky Linux |
+| `text-tools` | ripgrep, zip, sqlite3 | Ubuntu |
+| `playwright` | Playwright, Chromium, WebKit, Japanese fonts (`/opt/agy-tools/playwright`) | Ubuntu |
+
+- Prepare on the machine: `install.py --enable-tool-install` (or answer y on the terminal). Recipes and definitions are
+  copied to the root-owned `/opt/agy-slack-bridge-chef`, `/usr/local/sbin/agy-tool-install` is placed, and **only that
+  command** is allowed to the bridge's user with passwordless `sudo`. It accepts one tool name from the definitions.
+- Note: if the owner's Slack account or the bridge is taken over, the defined tools can be installed (no arbitrary
+  command can be run). agy inside the sandbox cannot use `sudo`; agy used directly from a terminal can call the command
+  if permitted.
+- Installation is machine-wide; use is enabled for the chosen project (`channels.<ID>.tools` and
+  `.agents/rules/tools.md`). If a definition adds to the sandbox (`ro` / `rw`), the confirmation shows it, and it is
+  added to that channel's sandbox only (the three bundled ones add nothing). Disabling does not uninstall.
+- Your own tools go in `<config dir>/tools/catalog.json` (same format) and `tools/cookbooks/agy_local/`; run
+  `install.py --enable-tool-install` again.
+
 ## Per-channel settings (`config.yaml`)
 
 `tools/setup_agy_project.py` writes these; you can also edit
 `~/.config/agy-slack-bridge/config.yaml` by hand (see `config.example.yaml`).
-Restart the bridge after changing it.
+Changes apply without a restart (a file with a mistake is logged and the previous settings stay); changing
+`setup_command` needs a restart.
 
+- `admin_channel` (top level): the management channel. `setup_command` (top level, optional): the setup command's name
+  (default `/agy-setup`).
+- `tools`: the tools this channel may use (written by `/agy-setup`).
 - `project`: the agy project ID this channel maps to (1 channel = 1 project).
 - `display_name` / `icon_emoji` (or `icon_url`): post under a different name and avatar per
   channel. Needs the `chat:write.customize` scope (the manifest includes it).

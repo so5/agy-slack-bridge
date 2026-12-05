@@ -79,8 +79,8 @@ When you re-run it, the current values appear as defaults.
 3. **Basic Information** → **App-Level Tokens** → **Generate Token and Scopes**: create a token with the
    scope `connections:write`. The value starting with `xapp-…` is the **App token** (`SLACK_APP_TOKEN`).
 4. **Install App** → **Install to Workspace**. The `xoxb-…` shown is the **Bot token** (`SLACK_BOT_TOKEN`).
-5. Create a **private channel** for the bridge and invite the bot (`/invite @agy` in the channel).
-6. Note the channel ID (`C…` / `G…`, at the bottom of the channel details).
+5. Create a private channel (you and the bot only) to be the **management channel**, and invite the bot
+   (`/invite @agy` in the channel).
 
 > ⚠ Creating a new app from this manifest has not actually been tried yet (the scope list was checked
 > against the running app). If it fails, configure the app by hand using the list in
@@ -100,11 +100,28 @@ The install location is `~/.local/share/agy-slack-bridge` (`<prefix>` below); th
 
 | Prompt | Answer |
 |---|---|
-| `続けてセットアップを実行しますか? [Y/n]` (Run the setup now?) | **Y** (step 3 starts). On N it prints the command to run later |
+| `Slack の /agy-setup から、定義にあるツールを入れられるようにしますか? [y/N]` (allow installing the defined tools from `/agy-setup`?) | On **y**, exactly one dedicated command is allowed with passwordless `sudo` ("Installing tools" in [docs/usage.en.md](docs/usage.en.md)) |
+| `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` | the two tokens of step 1 (not echoed) |
 
-### 3. Set up the project (`setup_agy_project.py`)
+At the end it shows how to start the bridge and **`/agy-setup claim <code>`** (valid for 60 minutes).
 
-To run it later (you answered N, or want to change settings):
+### 2-1. Start, then set up from Slack
+
+1. Start the bridge as in "4. Start" below.
+2. In the management channel run the `/agy-setup claim <code>` shown. Whoever runs it becomes the **owner** (the one
+   person who may instruct the bridge), and that channel the management channel.
+3. Run `/agy-setup` there.
+   - **A new project** (`/agy-setup new`): give a name; it creates a private channel and a directory (under
+     `~/agy-projects` by default), registers it with agy and maps them.
+   - **An agy project you already use**: create a private channel, invite the bot, and choose "map an existing project".
+4. Talk to it in the mapped channel: `@agy hello`.
+
+Credentials and Google keys / tokens are secrets, so they are registered on the machine as in step 3. See "Setting up
+from Slack" in [docs/usage.en.md](docs/usage.en.md).
+
+### 3. Setting up on the machine (`setup_agy_project.py`; credentials, or without Slack)
+
+Run:
 
 ```sh
 ~/.local/share/agy-slack-bridge/.venv/bin/python ~/.local/share/agy-slack-bridge/tools/setup_agy_project.py
@@ -300,10 +317,10 @@ For usage (`resume`, permission buttons, per-channel settings) see [docs/usage.e
 
 ## Operation
 
-- After changing the config, restart: `systemctl --user restart agy-slack-bridge.service`
+- Changes to `config.yaml` apply without a restart. Restart after changing the tokens (`env`) or `setup_command`: `systemctl --user restart agy-slack-bridge.service`
 - Logs: `journalctl --user -u agy-slack-bridge.service -f`
-- Adding a project / changing settings: run `setup_agy_project.py` again (idempotent).
-- Upgrade: `git pull`, re-run `python3 tools/install.py --no-setup`, restart (your config is not overwritten).
+- Adding a project / changing settings: `/agy-setup` in the management channel, or `setup_agy_project.py` (idempotent).
+- Upgrade (from earlier versions see "Updating from an earlier version" in [docs/install.en.md](docs/install.en.md)): `git pull`, re-run `python3 tools/install.py --no-setup`, restart (your config is not overwritten).
 - Uninstall and troubleshooting: [docs/install.en.md](docs/install.en.md).
 
 ## Documentation

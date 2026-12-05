@@ -29,15 +29,24 @@
 # (absolute or ~); project_ro: more read-only globs inside the project (scripts/, .venv/ etc.
 # already are). See "Isolation (bwrap)" in docs/usage.md.
 #
-# owner (REQUIRED; the bridge does not start without it): the Slack user ID of the one person
+# owner: the Slack user ID of the one person (until it is set, the bridge only listens for
+# `/agy-setup claim <code>`, which sets owner and admin_channel). It is the one person
 # who may instruct the bridge (profile -> "..." -> "Copy member ID"). It reacts only in PRIVATE
 # channels whose members are the owner, this app and the bots listed in allowed_bots (bot user
 # IDs, optional). Anywhere else, and when the members cannot be checked, it stays silent and
 # only logs why. Needs the bot scopes channels:read and groups:read.
 #owner: U0123ABCD
+#
+# admin_channel: the private channel (owner and bot only) where /agy-setup works. No project is
+# mapped there. setup_command: the command's name, as in the app manifest (default /agy-setup).
+#admin_channel: C0123ADMIN
+#setup_command: /agy-setup
+#
+# channels.<id>.tools: tools of tools/tool_catalog.json this channel may use (/agy-setup writes it).
+# Changes to this file apply without a restart (except setup_command).
 
 # projects_root: new projects started from Slack are created under this directory only (projects
-# set up from a terminal can be anywhere). Asked by install.py.
+# set up from a terminal can be anywhere). claim sets ~/agy-projects when empty.
 #projects_root: /home/you/agy-projects
 #allowed_bots: [U0456EFGH]
 #

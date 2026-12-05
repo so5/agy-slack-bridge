@@ -54,7 +54,8 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--gitleaks-version X.Y.Z` | 機密情報のコミット検査に使う gitleaks を、この版にする（`~/.local/bin/gitleaks` を置き換える） |
 | `--no-gitleaks` | gitleaks を確認も導入もしない |
 | `--install-deps` / `--no-deps` | 足りない必須の依存を聞かずに入れる / 確認も導入もしない |
-| `--no-setup` | 最後の「続けてセットアップするか」の確認を出さない |
+| `--enable-tool-install` | `/agy-setup` からツールを入れられるようにする（[usage.md](usage.md) の「ツールの導入」。`sudo` を使う） |
+| `--no-setup` | 端末の質問（ツールの導入の準備、Slack のトークン）をせず、claim のコードも出さない |
 | `--no-settings` | agy の `settings.json`・`hooks.json`・共通ルール（`~/.gemini/config/rules/`）を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |
 | `--no-venv`, `--no-config` | venv / 設定ディレクトリを作らない |
@@ -71,12 +72,9 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 - gitleaks が無ければ、端末で確かめてから、固定の版をダウンロードして `~/.local/bin/gitleaks` に入れる（チェックサムを照合する。端末でなければ入れず、警告する）。すでにあれば、版に関わらず触らない（[usage.md](usage.md) の「機密情報のコミット検査」）。
 - 起動用の systemd ユニット（`<prefix>/systemd/agy-slack-bridge.service`）を生成する。
   `agy` の絶対パスを `AGY_BIN` として書く（見つからなければ警告）。
-- 端末では、**インストール時に必須の設定**のうち、まだのものを聞く: Slack のトークン 2 つ、owner（指示できる人の
-  Slack ユーザー ID）、プロジェクトの親ディレクトリ（Slack から作る新しいプロジェクトは、この下にだけ作る。既定
-  `~/agy-projects`。ホーム全体、ホームの隠しディレクトリの下、インストール先・設定ディレクトリと重なる場所は指定できない）。
-  後で聞き直すときは `setup_agy_project.py --initial`、入れ直すときはメニューの `t`。
-- 最後に、続けてセットアップ（次の節）を実行するか確認する（Y でそのまま実行、N なら後で実行する
-  コマンドを表示）。
+- 端末では、ツールの導入の準備をするかを聞き（既定は No）、Slack のトークン 2 つのうち、まだのものを聞く。
+- 最後に、起動の仕方と、owner と管理チャンネルを Slack から登録するためのコード（`/agy-setup claim <コード>`。60 分有効）を
+  表示する。端末でなければコードは出さない（`setup_agy_project.py --claim-code` で発行する）。
 
 ### root で `/opt` などに入れる場合（最も堅い）
 
@@ -92,6 +90,9 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
 
 ## 2. プロジェクトのセットアップ
 
+**ふだんは、起動した後に Slack の管理チャンネルから `/agy-setup` で行います**（[usage.md](usage.md) の「Slack からの設定」）。
+認証情報や Google の鍵・トークンの登録と、Slack を使わない場合は、端末で次のように行います。
+
 ```sh
 <prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [<プロジェクトのパス>]
 ```
@@ -99,7 +100,7 @@ python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --
 対話式で、人間が端末から実行します（エージェントに実行させるものではありません）。
 プロジェクトの一覧のメニューが開くので、設定するプロジェクトを選ぶか、新規作成します。プロジェクトのメニューで
 「順に全部設定する」を選ぶと、以下を順に聞かれます（インストール時に必須の設定は、一覧のメニューの `t`）。
-`install.py` の最後の確認で Y と答えれば、そのまま始まります。主な内容:
+主な内容:
 
 1. 対象の指定（agy に登録済みのプロジェクトから選ぶか、新しいディレクトリのパスを入力）。
    ディレクトリが git リポジトリでなければ `git init` します（git 管理は必須です）。`git init` したリポジトリには、セットアップが作ったファイル（`.agents/`、`.gitignore`）をコミットします。既存のリポジトリには勝手にコミットせず、コミットしていないファイルがあれば、コミットしてよいかを聞きます（既定は Yes。これらのファイルだけをコミットします。No なら、あとでコミットするコマンドを表示します）。`.gitignore` がある場合は、`scratch/` と `inbox/`（Slack の添付の保存先）の除外を足します（すでに記載があれば触りません）。
@@ -152,9 +153,9 @@ systemd で動かすときの注意:
 
 ## 5. 日々の運用
 
-- 設定（`config.yaml`、`env`）を変えたら、ブリッジを再起動します:
+- `config.yaml` の変更は再起動なしで反映されます。`env` と `setup_command` を変えたら、ブリッジを再起動します:
   `systemctl --user restart agy-slack-bridge.service`
-- プロジェクトを増やす: `setup_agy_project.py` をもう一度実行し、新しいチャンネルを対応づける。
+- プロジェクトを増やす: 管理チャンネルの `/agy-setup`（または `setup_agy_project.py` をもう一度実行する）。
 - 許可ボタンは Slack で使えます。モデルや恒久許可の変更は、`config.yaml` とプロジェクトの許可ファイルを編集します（[usage.md](usage.md)）。
 
 ## 6. アップグレード
@@ -167,25 +168,43 @@ systemctl --user restart agy-slack-bridge.service
 
 コードだけが入れ替わり、設定（`config.yaml`、`env`、状態 DB）はそのままです。
 
-### `-p` で呼んでいた版から更新する(owner が必須になりました)
+### 以前の版からの更新（M3.5 より前の版から）
 
-1. Slack アプリにスコープ `channels:read` と `groups:read` を足して、再インストールします（[slack-app.md](slack-app.md)）。
-2. `config.yaml` のトップレベルに `owner: U…`（指示する本人のユーザー ID）を足します。他の bot がいるチャンネルは
-   `allowed_bots` も書きます。`project: default-cli-project` のチャンネルがあれば、別のプロジェクトにします。
-3. `python3 tools/install.py --no-setup [同じオプション]` を実行します。
-4. 再起動の前に、チャンネルが条件を満たすか確かめます（何も投稿しません）:
-   `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`。「使えない」チャンネルは、非公開にする（公開チャンネルは
-   Slack で非公開に変更できます）か、他の参加者を外します。
-5. ブリッジを再起動します。
+`-p` で agy を呼んでいた版（公開中の以前の `master` を含む）からは、次の順に行います。
 
-戻す場合は、前の版を入れ直して再起動します（`owner` と `allowed_bots` は、前の版では無視されます）。
+1. **Slack アプリ:** 新しい `slack-app-manifest.yaml` の内容を **App Manifest** に反映して、再インストールします
+   （`channels:read`、`groups:read`、`commands`、`groups:write` と `/agy-setup` が加わります。以前のスラッシュコマンド、
+   ショートカット、Home タブは無くなります）。Bot トークンが変わった場合は `env` を更新します。
+2. **`config.yaml`:** トップレベルに `owner: U…`（指示する本人のユーザー ID）を足します。他の bot がいるチャンネルは
+   `allowed_bots` も書きます。`project: default-cli-project` のチャンネルは、別のプロジェクトにします。
+3. `git pull` して `python3 tools/install.py [同じオプション]` を実行します（足りない `bubblewrap` などは、確認して入れます）。
+4. **各プロジェクトのセットアップをもう一度実行します**（`setup_agy_project.py`。新しい deny、コミット検査、廃止した
+   フックや読まれないルールのリンクの掃除）。
+5. 再起動の前に確かめます: `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`（何も投稿しません）と
+   `<prefix>/.venv/bin/python <prefix>/tools/check_rules.py --ask-agy`。
+6. ブリッジを再起動し、管理チャンネルにする非公開チャンネルで `/agy-setup` を実行します。
+
+**変わること（確認してから更新してください）**
+
+- 反応するのは owner だけで、owner・アプリ・`allowed_bots` だけがいる**非公開チャンネル**でだけです。公開チャンネルや、
+  他の人がいるチャンネルは使えなくなります。
+- agy は必ず隔離（`bwrap`）の中で動きます。プロジェクトの `scripts/`、`aws-lambda/`、`.venv/` などは読み取り専用で、
+  ホームの下は基本的に見えません。認証情報などが必要なら、チャンネルの `sandbox` で足します。
+- スラッシュコマンド（`/agy-permissions` など）、Slack からの恒久許可、スクリプトの検査などの機能は無くなりました
+  （残っている設定は無視します）。
+- 共通ルールは、このマシンの agy 全体にかかります。
+
+戻す場合は、前の版を入れ直して再起動します。以前の版で始めたスレッドの会話の引き継ぎは、確認していません。
+
+M3.5 の途中の版（`owner` を設定済み）からは、手順 1、3、4、6 を行います。
 
 ## 7. アンインストール
 
 1. `systemctl --user disable --now agy-slack-bridge.service` と、ユニットファイルの削除。
 2. インストール先（`<prefix>`）の削除。
 3. 設定ディレクトリの削除（トークンと状態 DB が含まれます。残したいなら残す）。`install.py` が依存を入れた場合は、
-   `/opt/agy-slack-bridge-chef` と Cinc Client（パッケージ名 `cinc`）も、不要なら削除します。
+   `/opt/agy-slack-bridge-chef` と Cinc Client（パッケージ名 `cinc`）も、不要なら削除します。ツールの導入を準備した場合は、
+   `/etc/sudoers.d/agy-slack-bridge` と `/usr/local/sbin/agy-tool-install`（入れたツールは `/opt/agy-tools` など）も削除します。
 4. agy の設定から、ブリッジが足したものを削除: `settings.json` の `deny`（インストール先・設定
    ディレクトリに関するもの）と各プロジェクトの `trustedWorkspaces`。
 5. `~/.gemini/config/rules/` の `agent-safety-rules.md` と `tool-usage-rules.md`（リンク。以前のセットアップのままのプロジェクトは、`.agents/rules/` の同じ名前のリンクも）と、各プロジェクトの
@@ -204,7 +223,8 @@ systemctl --user restart agy-slack-bridge.service
 | 「隔離(bwrap)を用意できないため agy を実行しません」 | 表示された理由を確認する。`bwrap` の有無、`sandbox` に指定したパスの存在、`~/.gemini/antigravity-cli/settings.json` の有無（`install.py` が作る） |
 | agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
 | コミットが「検査ができません」で止まる | gitleaks が無い。`install.py --gitleaks-version X.Y.Z`、または手で `~/.local/bin/gitleaks` に入れる（[usage.md](usage.md) の「機密情報のコミット検査」） |
-| 設定を変えたのに反映されない | ブリッジを再起動する |
+| 設定を変えたのに反映されない | ジャーナルに `config.yaml was changed but cannot be used` が無いか。`env` と `setup_command` は再起動が必要 |
+| `/agy-setup` が反応しない | マニフェストにコマンドと `commands`・`groups:write` があり、再インストールしたか。コマンド名が `setup_command` と同じか。owner か。ジャーナル |
 | 安全規則が効いていない | `<prefix>/tools/check_rules.py`（`--ask-agy` で、agy が読んでいるかまで確かめる）。置かれていなければ `install.py` を実行する。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
 | Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。MCP の設定の問題は、返信の「MCP の設定の一部を使えません」とジャーナルを見る |
 | `setup_agy_project.py` が「インストールされていません」 | 先に `tools/install.py` を実行する |

@@ -15,6 +15,7 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
+import safe_files
 from report import report
 
 HERE = Path(__file__).resolve().parent
@@ -180,19 +181,16 @@ def place_hooks(target_dir: Path, home: "Path | None" = None) -> bool:
         return False
     hooks = target_dir / ".git" / "hooks"
     hooks.mkdir(exist_ok=True)
+    # プロジェクトの中なので、リンクをたどらずに書く(safe_files)
     pre, reftx, config = hooks / "pre-commit", hooks / "reference-transaction", hooks / "gitleaks.toml"
     text = hook_text(home)
     if pre.is_file() and pre.read_text(encoding="utf-8") == text and os.access(pre, os.X_OK):
         report("  [OK] コミット検査のフックは、すでに最新です")
     else:
-        tmp = hooks / "pre-commit.tmp"
-        tmp.write_text(text, encoding="utf-8")
-        tmp.chmod(0o755)
-        tmp.replace(pre)
+        safe_files.write(target_dir, ".git/hooks/pre-commit", text, mode=0o755)
         report("  [配置] コミット検査のフック（.git/hooks/pre-commit）を置きました")
     if not config.exists():
-        shutil.copyfile(CONFIG_SOURCE, config)
-        config.chmod(0o644)
+        safe_files.write(target_dir, ".git/hooks/gitleaks.toml", CONFIG_SOURCE.read_bytes(), mode=0o644)
         report("  [配置] .git/hooks/gitleaks.toml（誤検知の例外は、人がここに書き足す）")
     if _git_version() < MIN_GIT:
         report(f"  [警告] git が {MIN_GIT[0]}.{MIN_GIT[1]} より古いので、reference-transaction フックは置きません"

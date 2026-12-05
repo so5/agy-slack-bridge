@@ -130,6 +130,7 @@ class SetupCommands:
         self.prefix, self.config_dir, self.agy_bin = prefix, config_dir, agy_bin
         self.config_path = config_dir / "config.yaml"
         self._busy = threading.Lock()           # 設定の処理は、1 つずつ
+        self._names: dict = {}                  # channel -> #name(画面は 3 秒以内に出す)
 
     @property
     def command_name(self) -> str:
@@ -303,10 +304,12 @@ class SetupCommands:
 
     # --- 対象 ---
     def _channel_name(self, channel: str) -> str:
-        try:
-            return "#" + self.client.conversations_info(channel=channel)["channel"]["name"]
-        except Exception:
-            return channel
+        if channel not in self._names:
+            try:
+                self._names[channel] = "#" + self.client.conversations_info(channel=channel)["channel"]["name"]
+            except Exception:
+                return channel
+        return self._names[channel]
 
     def _entry(self, channel: str) -> dict:
         return dict(self.host.channel_map.get(channel) or {})
@@ -394,6 +397,9 @@ class SetupCommands:
     # --- 新規 ---
     def _look_blocks(self, entry: dict) -> list:
         _, models = agy_models.load_cache(self.config_dir)
+        current = entry.get("model")
+        if models and current and current not in [m for m, _ in models]:
+            models = [(current, current), *models]          # keep what is set, even if agy no longer lists it
         model = (_select("model", "モデル", [(NONE, "指定しない（agy の既定）"), *models], entry.get("model") or NONE)
                  if models else _text("model", "モデル（任意）", entry.get("model"), optional=True))
         efforts = [(NONE, "指定しない"), *((e, e) for e in core.EFFORTS)]
