@@ -1,4 +1,4 @@
-# Cinc Client in local mode (no server). install.py copies this and cookbooks/ to a root-owned
+# Cinc Client in local mode (no server). The installer places this and cookbooks/ in a root-owned
 # place and runs it from there: recipes run as root, so nothing a user or an agent can write is run.
 local_mode true
 chef_repo_path __dir__

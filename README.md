@@ -86,13 +86,12 @@ Slack ワークスペース（アプリを作れる権限）。`git`、`bubblewr
 ### 2. インストールする
 
 ```sh
-git clone https://github.com/so5/agy-slack-bridge.git
-cd agy-slack-bridge
-python3 tools/install.py --with-gdrive --with-google-mcp   # カレンダー・メールを使わないなら --with-gdrive、Drive 等を使わないなら --with-google-mcp は不要
+# カレンダー・メールを使わないなら --with-gdrive、Drive 等を使わないなら --with-google-mcp は不要
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
 ```
 
 インストール先は `~/.local/share/agy-slack-bridge`（以下 `<prefix>`）、設定は `~/.config/agy-slack-bridge` です。
-`/opt` に root で入れる方法とオプションは [docs/install.md](docs/install.md)。
+中身を読んでから実行する方法、`/opt` に root で入れる方法、オプションは [docs/install.md](docs/install.md)。
 
 | 質問 | 答え方 |
 |---|---|
@@ -205,7 +204,7 @@ Drive、ドキュメント、スプレッドシート、スライドは、別リ
 
 - **アクセスの範囲は、Google ドライブの共有で決まります。** サービスアカウント（SA）に共有したものだけが見えます。閲覧者なら読み取りだけ、コメント可ならコメントまで、編集者なら編集までです。ブリッジに、許可フォルダやコマンドの絞り込みの設定はありません（範囲を分けたいときは、プロジェクトごとに SA を分ける）。
 - 削除、共有権限の変更、メールの送信はできません。SA は自分の容量を持たないので、**マイドライブには、ファイルの新規作成とコピーができません**（共有ドライブの中だけ）。人が空のファイルを作って SA に編集者で共有し、エージェントが更新します。
-- 事前に `python3 tools/install.py --with-google-mcp` で google-mcp を入れます（専用の venv、既定 `~/.local/share/google-mcp`。`--google-mcp-src` でローカルのディレクトリも指定できます）。google-mcp のインストール先と設定ディレクトリ（`~/.config/google-mcp`）は、エージェントに読み書きさせません（deny）。
+- 事前にインストーラに `--with-google-mcp` を付けて google-mcp を入れます（専用の venv、既定 `~/.local/share/google-mcp`。`--google-mcp-src` でローカルのディレクトリも指定できます）。google-mcp のインストール先と設定ディレクトリ（`~/.config/google-mcp`）は、エージェントに読み書きさせません（deny）。
 - セットアップは、google-mcp の設定ディレクトリにプロファイル（`profiles/<プロファイル名>.json`）と鍵（`keys/<プロファイル名>.sa.json`、0600）を作り、プロジェクトの `.agents/mcp_config.json` に MCP サーバー `google`（`google-mcp --profile … --workspace <プロジェクト>`）を登録します。読み取りのツールは、そのプロジェクトの許可に入れます。書き込みのツールは、Slack で毎回**承認**を求められます。エージェント向けのスキル `.agents/skills/google-drive/SKILL.md` も書きます。
 - プロファイル名は、agy のプロジェクト ID（プロジェクトごとに一意）が自動で付きます。他のプロジェクトのプロファイルがあると、新しく作るか、同じ SA を使うかを選べます（`n`: 新しく作る。番号: そのプロジェクトと同じ SA）。
 
@@ -316,7 +315,7 @@ loginctl enable-linger "$USER"      # ログアウト後も動かす／起動時
 - `config.yaml` の変更は、再起動なしで反映されます。トークン（`env`）と `setup_command` を変えたら再起動: `systemctl --user restart agy-slack-bridge.service`
 - ログ: `journalctl --user -u agy-slack-bridge.service -f`
 - プロジェクトの追加・設定の変更: 管理チャンネルの `/agy-setup`、または端末で `setup_agy_project.py`（冪等）。
-- アップグレード（以前の版からは [docs/install.md](docs/install.md) の「以前の版からの更新」）: `git pull` して `python3 tools/install.py --no-setup` を再実行し、再起動する
+- アップグレード（以前の版からは [docs/install.md](docs/install.md) の「以前の版からの更新」）: `curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --no-setup`（インストール時の指定も付ける）を実行し、再起動する
   （設定は上書きされません）。
 - アンインストールとトラブルシュートは [docs/install.md](docs/install.md)。
 

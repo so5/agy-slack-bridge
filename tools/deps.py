@@ -1,9 +1,13 @@
 """ブリッジに必須の OS の依存(bubblewrap、git、Python の venv)の確認と導入(install.py が使う)。
 
 足りないものがあるときだけ、版と SHA-256 を固定した Cinc Client(tools/cinc_release.json)を入れて、
-tools/chef/ のレシピを実行する。レシピは root で動くので、root が持つ場所(CHEF_ROOT)にコピーしてから
-実行し、一般ユーザやエージェントが書き換えられる場所のものは実行しない。OS ごとの違いはレシピに閉じる。
+レシピを実行する。レシピは root で動くので、root が持つ場所(CHEF_ROOT)に置いたものだけを実行し、
+一般ユーザやエージェントが書き換えられる場所のものは実行しない。OS ごとの違いはレシピに閉じる。
 入っているものの版は上げない。gitleaks と Python のパッケージは、ここでは扱わない。
+
+レシピ、ツールの定義、専用コマンドの管理は root の場所だけで行う。インストール先(ユーザー側)には置かず、
+インストール元(リリースのアーカイブか、チェックアウト)の tools/chef/ から、root の場所に置く。ここは
+マシンの全インストールで共有するので、新しい版は置き換え、古い版は指定が無ければ置き換えない。
 """
 import hashlib
 import importlib.util
@@ -17,6 +21,8 @@ import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+import version
 
 HERE = Path(__file__).resolve().parent
 RELEASE_PATH = HERE / "cinc_release.json"
@@ -120,71 +126,135 @@ def install_cinc(target: Platform, release: dict, sudo: "list[str]", run=subproc
     run([*sudo, "rm", "-f", str(placed)], check=True)
 
 
-def deploy(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None,
-           local: "Path | None" = None) -> None:
-    """レシピと設定を、root が持つ場所にコピーする。`local`: 利用者のレシピ(<設定ディレクトリ>/tools)。"""
-    source = source or CHEF_SOURCE
-    run([*sudo, "install", "-d", "-m", "0755", str(CHEF_ROOT)], check=True)
-    run([*sudo, "rm", "-rf", str(CHEF_ROOT / "cookbooks")], check=True)
-    run([*sudo, "cp", "-R", str(source / "cookbooks"), str(CHEF_ROOT / "cookbooks")], check=True)
-    if local is not None and (local / "cookbooks").is_dir():
-        for book in sorted((local / "cookbooks").iterdir()):
-            if book.is_dir() and not (source / "cookbooks" / book.name).exists():      # 同梱のものは置き換えない
-                run([*sudo, "cp", "-R", str(book), str(CHEF_ROOT / "cookbooks" / book.name)], check=True)
-    run([*sudo, "cp", "--remove-destination", str(source / "client.rb"), str(CHEF_ROOT / "client.rb")], check=True)
-    run([*sudo, "chown", "-R", "root:root", str(CHEF_ROOT)], check=True)
-    run([*sudo, "chmod", "-R", "u=rwX,go=rX", str(CHEF_ROOT)], check=True)
+# --- root の場所(レシピ、ツールの定義、専用コマンド) ----------------------------------------
 
-
-def run_recipes(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None) -> None:
-    deploy(sudo, run, source)
-    run([*sudo, str(CINC), "--config", str(CHEF_ROOT / "client.rb"), "--override-runlist", RUN_LIST], check=True)
-
-
-# --- /agy-setup からのツールの導入 ---------------------------------------------------------
-
+CATALOG_NAME = "tool_catalog.json"
+WRAPPER_NAME = "agy_tool_install.py"
 WRAPPER_PATH = Path("/usr/local/sbin/agy-tool-install")
 SUDOERS_PATH = Path("/etc/sudoers.d/agy-slack-bridge")
 _USER_RE = re.compile(r"[a-z_][a-z0-9_.-]*\$?")
 
 
-def merged_catalog(local: "Path | None" = None, builtin: "Path | None" = None) -> dict:
-    """同梱の定義と、利用者の定義(<設定ディレクトリ>/tools/catalog.json。同梱の名前は置き換えない)。"""
-    tools = json.loads((builtin or HERE / "tool_catalog.json").read_text(encoding="utf-8"))["tools"]
-    path = local / "catalog.json" if local else None
-    if path and path.exists():
-        for name, entry in json.loads(path.read_text(encoding="utf-8"))["tools"].items():
-            tools.setdefault(name, entry)
-    return {"tools": tools}
+def sudo_prefix(euid: "int | None" = None) -> "list[str]":
+    return [] if (os.geteuid() if euid is None else euid) == 0 else ["sudo"]
 
 
-def enable_tool_install(user: str, config_dir: Path, *, run=subprocess.run, download=fetch,
+def has_source(source: "Path | None" = None) -> bool:
+    """レシピの元があるか(インストール先から実行したときは無い)。"""
+    return ((source or CHEF_SOURCE) / "cookbooks").is_dir()
+
+
+def _tree(root: Path) -> "dict[str, bytes]":
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts}
+
+
+def _same(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class RootState:
+    """root の場所と、インストール元の比較。status は absent / current / stale / newer。"""
+    status: str
+    changed: "tuple[str, ...]" = ()
+    installed: "str | None" = None
+    offered: str = ""
+
+
+def root_state(source: "Path | None" = None, offered: "str | None" = None) -> RootState:
+    """読むだけで比べる(管理者権限は使わない)。"""
+    source, offered = source or CHEF_SOURCE, offered or version.current()
+    if not (CHEF_ROOT / "cookbooks").is_dir():
+        return RootState("absent", offered=offered)
+    installed = version.read_release(CHEF_ROOT / version.RELEASE_NAME)
+    changed = []
+    try:
+        if _tree(source / "cookbooks") != _tree(CHEF_ROOT / "cookbooks") \
+                or not _same(source / "client.rb", CHEF_ROOT / "client.rb"):
+            changed.append("レシピ")
+    except OSError:
+        changed.append("レシピ")
+    if not _same(source / CATALOG_NAME, CHEF_ROOT / CATALOG_NAME):
+        changed.append("ツールの定義")
+    if WRAPPER_PATH.exists() and not _same(source / WRAPPER_NAME, WRAPPER_PATH):
+        changed.append("専用コマンド")
+    if not changed:
+        return RootState("current", installed=installed, offered=offered)
+    status = "newer" if version.key(installed) > version.key(offered) else "stale"
+    return RootState(status, tuple(changed), installed, offered)
+
+
+def _install_wrapper(sudo: "list[str]", run, source: Path) -> None:
+    run([*sudo, "install", "-m", "0755", "-o", "root", "-g", "root", str(source / WRAPPER_NAME),
+         str(WRAPPER_PATH)], check=True)
+
+
+def deploy(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None,
+           offered: "str | None" = None) -> None:
+    """レシピ、設定、ツールの定義を root の場所に置く。専用コマンドを置いてあれば、それも新しくする。"""
+    source, offered = source or CHEF_SOURCE, offered or version.current()
+    run([*sudo, "install", "-d", "-m", "0755", str(CHEF_ROOT)], check=True)
+    run([*sudo, "rm", "-rf", str(CHEF_ROOT / "cookbooks")], check=True)
+    run([*sudo, "cp", "-R", str(source / "cookbooks"), str(CHEF_ROOT / "cookbooks")], check=True)
+    for name in ("client.rb", CATALOG_NAME):
+        run([*sudo, "cp", "--remove-destination", str(source / name), str(CHEF_ROOT / name)], check=True)
+    with tempfile.TemporaryDirectory(prefix="agy-release-") as tmp:
+        path = Path(tmp) / version.RELEASE_NAME
+        path.write_text(json.dumps({"version": offered}) + "\n", encoding="utf-8")
+        run([*sudo, "cp", "--remove-destination", str(path), str(CHEF_ROOT / version.RELEASE_NAME)], check=True)
+    run([*sudo, "chown", "-R", "root:root", str(CHEF_ROOT)], check=True)
+    run([*sudo, "chmod", "-R", "u=rwX,go=rX", str(CHEF_ROOT)], check=True)
+    if WRAPPER_PATH.exists():
+        _install_wrapper(sudo, run, source)
+
+
+def run_recipes(sudo: "list[str]", run=subprocess.run, source: "Path | None" = None) -> None:
+    """必須の依存のレシピを、root の場所のもので実行する。そこが無いか古ければ、先に置く。"""
+    if root_state(source).status in ("absent", "stale"):
+        deploy(sudo, run, source)
+    run([*sudo, str(CINC), "--config", str(CHEF_ROOT / "client.rb"), "--override-runlist", RUN_LIST], check=True)
+
+
+# --- /agy-setup からのツールの導入 ---------------------------------------------------------
+
+def tool_install_enabled(run=subprocess.run) -> bool:
+    """このユーザーが、専用コマンドをパスワード無しで実行できるか(一覧を見るだけで、何も実行しない)。"""
+    if not WRAPPER_PATH.exists():
+        return False
+    done = run(["sudo", "-n", "-l", str(WRAPPER_PATH)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return done.returncode == 0
+
+
+def enable_tool_install(user: str, *, replace: bool = False, run=subprocess.run, download=fetch,
                         target: "Platform | None" = None, release: "dict | None" = None,
-                        euid: "int | None" = None) -> None:
-    """/agy-setup から、定義にあるツールだけを入れられるようにする: レシピと定義を root の場所にコピーし、
-    専用コマンドを置いて、そのコマンドだけを `user` にパスワード無しの sudo で許す。"""
+                        euid: "int | None" = None, source: "Path | None" = None) -> None:
+    """/agy-setup から、定義にあるツールだけを入れられるようにする: レシピと定義を root の場所に置き、
+    専用コマンドを置いて、そのコマンドだけを `user` にパスワード無しの sudo で許す。root の場所のほうが
+    新しければ、`replace` でない限り、そのレシピと定義を使う。"""
     target, release = target or detect(), release or load_release()
+    source = source or CHEF_SOURCE
     if not _USER_RE.fullmatch(user) or user == "root":
         raise ValueError(f"ブリッジを動かすユーザーの名前が使えません: {user!r}")
     if target.key not in release["packages"]:
         raise ValueError(f"この OS（{target.key}）では使えません")
-    sudo = [] if (os.geteuid() if euid is None else euid) == 0 else ["sudo"]
-    local = config_dir / "tools"
-    catalog = merged_catalog(local)
+    sudo = sudo_prefix(euid)
     if not cinc_installed(release["version"], run):
         install_cinc(target, release, sudo, run, download)
-    deploy(sudo, run, local=local)
+    state = root_state(source)
+    if replace or state.status in ("absent", "stale"):
+        deploy(sudo, run, source)
+    if not WRAPPER_PATH.exists() or replace or state.status != "newer":
+        _install_wrapper(sudo, run, source)
     with tempfile.TemporaryDirectory(prefix="agy-tools-") as tmp:
-        (Path(tmp) / "tool_catalog.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2),
-                                                     encoding="utf-8")
-        (Path(tmp) / "sudoers").write_text(f"{user} ALL=(root) NOPASSWD: {WRAPPER_PATH}\n", encoding="utf-8")
-        run([*sudo, "install", "-m", "0644", "-o", "root", "-g", "root", str(Path(tmp) / "tool_catalog.json"),
-             str(CHEF_ROOT / "tool_catalog.json")], check=True)
-        run([*sudo, "install", "-m", "0755", "-o", "root", "-g", "root", str(HERE / "agy_tool_install.py"),
-             str(WRAPPER_PATH)], check=True)
-        run([*sudo, "visudo", "-cf", str(Path(tmp) / "sudoers")], check=True)
-        run([*sudo, "install", "-m", "0440", "-o", "root", "-g", "root", str(Path(tmp) / "sudoers"),
-             str(SUDOERS_PATH)], check=True)
+        sudoers = Path(tmp) / "sudoers"
+        sudoers.write_text(f"{user} ALL=(root) NOPASSWD: {WRAPPER_PATH}\n", encoding="utf-8")
+        run([*sudo, "visudo", "-cf", str(sudoers)], check=True)
+        run([*sudo, "install", "-m", "0440", "-o", "root", "-g", "root", str(sudoers), str(SUDOERS_PATH)],
+            check=True)
 
 
 def ensure(input_fn=None, assume_yes: bool = False, *, target: "Platform | None" = None, run=subprocess.run,
@@ -201,7 +271,7 @@ def ensure(input_fn=None, assume_yes: bool = False, *, target: "Platform | None"
     if target.key not in release["packages"]:
         print(f"  [警告] この OS（{target.key}）では自動で入れません。手で入れてから、もう一度実行してください。")
         return wanted
-    sudo = [] if (os.geteuid() if euid is None else euid) == 0 else ["sudo"]
+    sudo = sudo_prefix(euid)
     print(f"  Cinc Client {release['version']}（無ければ入れます）で入れます。管理者権限を使います"
           f"{'（sudo のパスワードを聞かれることがあります）' if sudo else ''}。")
     if not assume_yes:

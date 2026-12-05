@@ -42,7 +42,7 @@
 #admin_channel: C0123ADMIN
 #setup_command: /agy-setup
 #
-# channels.<id>.tools: tools of tools/tool_catalog.json this channel may use (/agy-setup writes it).
+# channels.<id>.tools: tools of tools/chef/tool_catalog.json this channel may use (/agy-setup writes it).
 # Changes to this file apply without a restart (except setup_command).
 
 # projects_root: new projects started from Slack are created under this directory only (projects

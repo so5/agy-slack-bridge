@@ -15,9 +15,11 @@ there** (reasons below).
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
 | `setup_slack.py` | `/agy-setup` in the management channel (dialogs and actions; used by `bridge.py`). `claim.py` makes the first-registration code |
 | `safe_files.py` | Reads and writes in directories the agent can write, without following symlinks |
-| `tool_catalog.py` / `tool_catalog.json` | Definitions of the tools the agent may be given; recipes in `chef/`. `agy_tool_install.py` is the root command |
+| `tool_catalog.py` | Reads the definitions of the tools the agent may be given (from the root-owned place) |
+| `chef/` | What goes to the root-owned places: recipes, tool definitions (`tool_catalog.json`), the dedicated command (`agy_tool_install.py`). Not copied into the install location |
+| `install.sh.in` / `build_release.py` / `version.py` | Build the release's `install.sh` and archive (shared by the GitHub workflow `.github/workflows/release.yml` and local trials), and version numbers. The version line is in `VERSION` at the top |
 | `manifest.py` | Prints the Slack app manifest with chosen names and command |
-| `deps.py` | Checks and installs the required OS dependencies (used by `install.py`). Version and checksums in `cinc_release.json`, recipes in `chef/` |
+| `deps.py` | Checks and installs the required OS dependencies (used by `install.py`). Version and checksums in `cinc_release.json`. Also compares and updates the root-owned place |
 | `check_rules.py` | Checks that the shared rules are placed, and that agy reads them (`--ask-agy`) |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
 | `agy_acp.py` | Client of `agy acp` (Agent Client Protocol), and the conversion of permission requests, MCP settings and model IDs (used by `bridge.py`) |
@@ -44,6 +46,13 @@ The agent runs as the same OS user. agy run through the bridge is inside bwrap, 
 install location is read-only and the config directory is invisible; the `deny` rules are added
 on top (they are all that applies to agy used interactively). For the strongest setup, install
 as root, e.g. with `--prefix /opt/agy-slack-bridge`.
+
+## Releases
+
+When `master` is updated (documentation-only changes excepted), the GitHub workflow runs the tests and publishes the
+release `v<VERSION>.<run number>` (archive and `install.sh`). On `feature/` branches it only builds (nothing is
+published). To try locally, build with `python3 tools/build_release.py --out <dir>` and install with the command shown.
+A locally built version (`<VERSION>.0.dev<commit count>`) counts as older than any release.
 
 ## Usage
 

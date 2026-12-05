@@ -89,13 +89,12 @@ When you re-run it, the current values appear as defaults.
 ### 2. Install
 
 ```sh
-git clone https://github.com/so5/agy-slack-bridge.git
-cd agy-slack-bridge
-python3 tools/install.py --with-gdrive --with-google-mcp   # leave out --with-gdrive if you will not use Calendar/Mail, --with-google-mcp if you will not use Drive etc.
+# leave out --with-gdrive if you will not use Calendar/Mail, --with-google-mcp if you will not use Drive etc.
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
 ```
 
 The install location is `~/.local/share/agy-slack-bridge` (`<prefix>` below); the config is
-`~/.config/agy-slack-bridge`. For installing as root under `/opt` and the options, see
+`~/.config/agy-slack-bridge`. For reading the script before running it, installing as root under `/opt`, and the options, see
 [docs/install.en.md](docs/install.en.md).
 
 | Prompt | Answer |
@@ -209,7 +208,7 @@ Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-s
 
 - **The range of access is decided by Google Drive sharing.** Only what you share with the service account (SA) is visible: Viewer means read only, Commenter means comments too, Editor means editing too. The bridge has no allowed-folder or command narrowing (to separate ranges, use one SA per project).
 - Deleting, changing sharing permissions and sending mail are not possible. An SA has no storage quota, so **it cannot create or copy files in My Drive** (only inside shared drives). A human creates an empty file and shares it with the SA as Editor, and the agent updates it.
-- Install google-mcp first with `python3 tools/install.py --with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
+- Install google-mcp first by giving the installer `--with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
 - Setup creates, in google-mcp's config directory, a profile (`profiles/<profile>.json`) and a key (`keys/<profile>.sa.json`, 0600), and registers the MCP server `google` (`google-mcp --profile … --workspace <project>`) in the project's `.agents/mcp_config.json`. Read tools go into the project's allow list. Write tools ask for **approval** in Slack every time. It also writes the agent-facing skill `.agents/skills/google-drive/SKILL.md`.
 - The profile name defaults to the agy project ID (unique per project). If another project has a profile, you can create a new one or use the same SA (`n`: new; a number: the same SA as that project).
 
@@ -320,7 +319,7 @@ For usage (`resume`, permission buttons, per-channel settings) see [docs/usage.e
 - Changes to `config.yaml` apply without a restart. Restart after changing the tokens (`env`) or `setup_command`: `systemctl --user restart agy-slack-bridge.service`
 - Logs: `journalctl --user -u agy-slack-bridge.service -f`
 - Adding a project / changing settings: `/agy-setup` in the management channel, or `setup_agy_project.py` (idempotent).
-- Upgrade (from earlier versions see "Updating from an earlier version" in [docs/install.en.md](docs/install.en.md)): `git pull`, re-run `python3 tools/install.py --no-setup`, restart (your config is not overwritten).
+- Upgrade (from earlier versions see "Updating from an earlier version" in [docs/install.en.md](docs/install.en.md)): run `curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --no-setup` (with the options you installed with), restart (your config is not overwritten).
 - Uninstall and troubleshooting: [docs/install.en.md](docs/install.en.md).
 
 ## Documentation

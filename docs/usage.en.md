@@ -229,7 +229,7 @@ owner alone to use the management channel.
 
 ### Installing tools
 
-Tools for the agent are only those defined in `tools/tool_catalog.json`, enabled per project.
+Tools for the agent are only those defined in `tools/chef/tool_catalog.json` (on the machine, the copy in the root-owned place), enabled per project.
 
 | Tool | | Systems |
 |---|---|---|
@@ -237,17 +237,19 @@ Tools for the agent are only those defined in `tools/tool_catalog.json`, enabled
 | `text-tools` | ripgrep, zip, sqlite3 | Ubuntu |
 | `playwright` | Playwright, Chromium, WebKit, Japanese fonts (`/opt/agy-tools/playwright`) | Ubuntu |
 
-- Prepare on the machine: `install.py --enable-tool-install` (or answer y on the terminal). Recipes and definitions are
-  copied to the root-owned `/opt/agy-slack-bridge-chef`, `/usr/local/sbin/agy-tool-install` is placed, and **only that
-  command** is allowed to the bridge's user with passwordless `sudo`. It accepts one tool name from the definitions.
+- Prepare on the machine: run the installer with `--enable-tool-install` (or answer y on the terminal). Recipes and
+  definitions are placed in the root-owned `/opt/agy-slack-bridge-chef`, `/usr/local/sbin/agy-tool-install` is placed,
+  and **only that command** is allowed to the bridge's user with passwordless `sudo`. It accepts one tool name from the
+  definitions.
+- The bridge reads tool definitions only from the root-owned place; if there are none, `/agy-setup` says how to prepare.
+  Updating to a version with more tools, the installer asks to update that place ("Recipes in the root-owned place" in
+  [install.en.md](install.en.md)). Recipes or definitions made by users are not accepted.
 - Note: if the owner's Slack account or the bridge is taken over, the defined tools can be installed (no arbitrary
   command can be run). agy inside the sandbox cannot use `sudo`; agy used directly from a terminal can call the command
   if permitted.
 - Installation is machine-wide; use is enabled for the chosen project (`channels.<ID>.tools` and
   `.agents/rules/tools.md`). If a definition adds to the sandbox (`ro` / `rw`), the confirmation shows it, and it is
   added to that channel's sandbox only (the three bundled ones add nothing). Disabling does not uninstall.
-- Your own tools go in `<config dir>/tools/catalog.json` (same format) and `tools/cookbooks/agy_local/`; run
-  `install.py --enable-tool-install` again.
 
 ## Per-channel settings (`config.yaml`)
 

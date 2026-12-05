@@ -741,7 +741,10 @@ class SetupCommands:
                 mark = "導入済み" if tool_catalog.installed(entry) else "未導入"
                 options.append((f"add:{name}", f"使えるようにする: {name}（{mark}）"))
         if not options:
-            return _view("done", "ツール", _section("この OS で使えるツールの定義がありません。"), state, submit=None)
+            why = ("この OS で使えるツールの定義がありません。" if tool_catalog.installable_path().exists() else
+                   "ツールの定義が、まだこのマシンにありません。端末でインストーラを `--enable-tool-install` 付きで"
+                   "実行して、準備してください。")
+            return _view("done", "ツール", _section(why), state, submit=None)
         return _view("tools", "ツール", [_select("change", "ツール", options)], state)
 
     def _submit_tools(self, state, values):

@@ -1,0 +1,104 @@
+#!/bin/sh
+# agy-slack-bridge @VERSION@ installer
+#
+#   curl -fsSL https://github.com/@REPO@/releases/latest/download/install.sh | sh
+#   curl -fsSL .../install.sh | sh -s -- --no-setup --with-gdrive      (install.py の指定を渡す)
+#
+# このスクリプトが指定するもの(ほかは tools/install.py にそのまま渡す):
+#   --release vX.Y.Z   その版のリリースを入れる
+#   --branch NAME      ブランチの今の内容を入れる(試験用。内容は確かめられない)
+#   --archive FILE     手元のアーカイブを入れる(試験用。この install.sh と一緒に作ったもの)
+#
+# 全体を関数にして最後に呼ぶ(ダウンロードが途中で切れたものは実行されない)。
+set -eu
+
+VERSION='@VERSION@'
+SHA256='@SHA256@'
+REPO='@REPO@'
+RELEASES="https://github.com/$REPO/releases"
+WORK=''
+
+die() { echo "エラー: $*" >&2; exit 1; }
+
+cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; fi; }
+
+download() { # URL FILE
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1" || die "ダウンロードできません: $1"
+}
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# 端末があれば、質問には端末から答える(`curl ... | sh` では、標準入力がスクリプトになる)
+run_on_terminal() {
+    if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
+        "$@" </dev/tty
+    else
+        "$@"
+    fi
+}
+
+main() {
+    release='' branch='' archive=''
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        arg=$1
+        shift
+        n=$((n - 1))
+        case $arg in
+            --release | --branch | --archive)
+                [ "$n" -gt 0 ] || die "$arg には値が要ります"
+                case $arg in
+                    --release) release=$1 ;;
+                    --branch) branch=$1 ;;
+                    --archive) archive=$1 ;;
+                esac
+                shift
+                n=$((n - 1))
+                ;;
+            *) set -- "$@" "$arg" ;;
+        esac
+    done
+
+    for command in curl tar sha256sum python3; do
+        command -v "$command" >/dev/null 2>&1 || die "$command がありません。入れてから、もう一度実行してください"
+    done
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10 以上が必要です"
+
+    WORK=$(mktemp -d)
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+
+    if [ -n "$release" ]; then
+        case $release in v[0-9]*) ;; *) die "版は v3.5.1 の形で指定してください" ;; esac
+        download "$RELEASES/download/$release/install.sh" "$WORK/install.sh"
+        run_on_terminal sh "$WORK/install.sh" "$@"
+        return
+    fi
+
+    if [ -n "$branch" ]; then
+        echo "[注意] ブランチ $branch の今の内容を入れます(試験用。リリースではなく、チェックサムは確かめません)"
+        download "https://github.com/$REPO/archive/refs/heads/$branch.tar.gz" "$WORK/source.tar.gz"
+        again="curl -fsSL $RELEASES/latest/download/install.sh | sh -s -- --branch $(quote "$branch")"
+    else
+        if [ -n "$archive" ]; then
+            [ -f "$archive" ] || die "ファイルがありません: $archive"
+            cp "$archive" "$WORK/source.tar.gz"
+            again="sh $(quote "$(readlink -f "$0")") --archive $(quote "$(readlink -f "$archive")")"
+        else
+            echo "agy-slack-bridge $VERSION を取得します"
+            download "$RELEASES/download/v$VERSION/agy-slack-bridge-$VERSION.tar.gz" "$WORK/source.tar.gz"
+            again="curl -fsSL $RELEASES/latest/download/install.sh | sh -s --"
+        fi
+        echo "$SHA256  $WORK/source.tar.gz" | sha256sum --check --status - ||
+            die "アーカイブのチェックサムが一致しません。入れません"
+    fi
+
+    mkdir "$WORK/source"
+    tar -xzf "$WORK/source.tar.gz" -C "$WORK/source" --strip-components=1
+    [ -f "$WORK/source/tools/install.py" ] || die "アーカイブの中身が違います"
+    AGY_INSTALL_COMMAND=$again
+    export AGY_INSTALL_COMMAND
+    run_on_terminal python3 "$WORK/source/tools/install.py" "$@"
+}
+
+main "$@"

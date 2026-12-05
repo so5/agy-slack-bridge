@@ -3,7 +3,7 @@
 ## 前提
 
 - Linux マシン（`systemd` のユーザーサービスが使えるもの）。下の「対応する OS」を見てください。
-- Python 3.10 以上。`git`、`bubblewrap`、Python の `venv` は、足りなければ `install.py` が入れます（対応する OS のみ）。
+- `curl`、`tar`、`sha256sum`、Python 3.10 以上。`git`、`bubblewrap`、Python の `venv` は、足りなければ `install.py` が入れます（対応する OS のみ）。
 - `agy`（Antigravity CLI）がインストール済みで、**ブリッジを動かすユーザーでログイン済み**であること。
 - Slack ワークスペースと、作成した Slack アプリのトークン 2 つ（[slack-app.md](slack-app.md)）。
 - `bubblewrap`（`bwrap`）。ブリッジは agy を必ず bwrap の中で実行し、使えなければ実行しません。非特権のユーザー名前空間を制限している環境では、bwrap が起動できることを確認してください（`install.py` が確かめます）。
@@ -27,9 +27,9 @@
 
 - 導入には [Cinc Client](https://cinc.sh/)（Chef の community 版。ライセンスキー不要）をローカルモードで使います。
   版と SHA-256 は `tools/cinc_release.json` に固定していて、ダウンロードしたパッケージは照合してから入れます。
-  レシピは `tools/chef/` にあります。
+  レシピはリポジトリの `tools/chef/` にあります。
 - この部分だけ管理者権限（`sudo`）を使います。`install.py` 全体は、一般ユーザで実行してください。
-- レシピは root で動くので、root が持つ `/opt/agy-slack-bridge-chef` にコピーしてから実行します。
+- レシピは root で動くので、root が持つ `/opt/agy-slack-bridge-chef` に置いてから、そこのものを実行します。
 - 端末でない場合は入れません。聞かずに入れるには `--install-deps`、確認も導入もしないなら `--no-deps`。
 - `agy` は入れません。公式の手順で入れて、ブリッジを動かすユーザーでログインしてください。
 
@@ -43,13 +43,21 @@
 | 場所 | 内容 | いつ |
 |---|---|---|
 | OS のパッケージ | `bubblewrap`、`git`、Python の `venv` など。Cinc Client（パッケージ `cinc`、`/opt/cinc`） | 依存が足りないとき、ツールの導入を準備したとき |
-| `/opt/agy-slack-bridge-chef` | root が持つレシピとツールの定義（実行のたびに、置き直す） | 同上 |
+| `/opt/agy-slack-bridge-chef` | レシピ、ツールの定義、その版（下の「root の場所のレシピ」） | 同上と、中身が変わった版を入れるとき |
 | `/usr/local/sbin/agy-tool-install` | ツールを入れる専用コマンド | `--enable-tool-install` |
 | `/etc/sudoers.d/agy-slack-bridge` | そのコマンドだけを、ブリッジのユーザーにパスワード無しで許す | `--enable-tool-install` |
 | `/opt/agy-tools`、OS のパッケージ | 入れたツール | `/agy-setup` でツールを入れたとき |
 
-2 つ目のインストールで `--enable-tool-install` を実行すると、`/opt/agy-slack-bridge-chef` の定義とレシピが、そちらの
-版に置き換わります（1 つ目のブリッジにも効きます）。
+### root の場所のレシピ
+
+レシピ、ツールの定義、専用コマンドは、root が持つ場所だけに置きます（インストール先には写しません）。
+**このマシンの全インストールで共有します。** 試験用のインストールで更新すると、本番のブリッジが使うツールの一覧も変わります。
+
+- インストーラは、中身を読んで比べ、**変わったときだけ**、理由を示して `sudo` で更新します。
+- 断った場合、端末でない場合、`--no-setup` の場合は、古いままにして、更新するコマンドを警告で表示します。
+  聞かずに更新するには `--update-recipes`。
+- このマシンのほうが新しい版なら、置き換えません。置き換えるには `--replace-recipes`。
+- ブリッジは、定義の知らない項目を無視します（新しい版の定義を、古いブリッジが読めるように）。
 
 **agy の設定（`~/.gemini`。このマシンの agy で共有）**
 
@@ -66,15 +74,43 @@
 
 ## 1. インストール
 
+**ブリッジを動かすユーザーで**、次の 1 行を実行します。
+
 ```sh
-git clone https://github.com/so5/agy-slack-bridge.git
-cd agy-slack-bridge
-python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh
 ```
 
-ブリッジ本体、`tools/`（安全規則、セットアップスクリプト）、venv を
-**固定のインストール先**に入れます。チェックアウトから直接は動かしません。権限モデルが頼る部品を、
-エージェントが書き換えられない場所に置くためです（理由の詳細は [tools/README.md](../tools/README.md)）。
+指定を渡すときは `sh -s --` の後に書きます。
+
+```sh
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+```
+
+中身を読んでから実行したい場合:
+
+```sh
+curl -fsSLO https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh
+less install.sh
+sh install.sh --with-gdrive
+```
+
+- `install.sh` は、そのリリースのアーカイブを取得し、`install.sh` に書かれた SHA-256 と照合してから、
+  中の `tools/install.py` を実行します。取得するのは公開したリリースだけで、開発中の `master` ではありません。
+- 質問には、パイプで実行しても端末から答えられます。
+- ブリッジ本体、`tools/`（安全規則、セットアップスクリプト）、venv を**固定のインストール先**に入れます。
+  権限モデルが頼る部品を、エージェントが書き換えられない場所に置くためです（理由は [tools/README.md](../tools/README.md)）。
+- 入れた版は `<prefix>/release.json` にあります。
+
+`install.sh` だけの指定:
+
+| 指定 | 意味 |
+|---|---|
+| `--release vX.Y.Z` | その版のリリースを入れる |
+| `--branch NAME` | ブランチの今の内容を入れる（試験用。チェックサムは確かめない） |
+| `--archive FILE` | 手元で作ったアーカイブを入れる（試験用。`python3 tools/build_release.py` が `install.sh` と一緒に作る） |
+
+チェックアウトから `python3 tools/install.py` を実行しても同じです（開発用）。以下で `install.py --…` と書く指定は、
+`install.sh` にそのまま渡せます。
 
 | オプション | 意味 |
 |---|---|
@@ -86,7 +122,8 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--no-gitleaks` | gitleaks を確認も導入もしない |
 | `--install-deps` / `--no-deps` | 足りない必須の依存を聞かずに入れる / 確認も導入もしない |
 | `--enable-tool-install` | `/agy-setup` からツールを入れられるようにする（[usage.md](usage.md) の「ツールの導入」。`sudo` を使う） |
-| `--no-setup` | 端末の質問（ツールの導入の準備、Slack のトークン）をせず、claim のコードも出さない |
+| `--update-recipes` / `--replace-recipes` | root の場所のレシピを聞かずに更新する / このマシンのほうが新しくても置き換える（上の「root の場所のレシピ」） |
+| `--no-setup` | 端末の質問（ツールの導入の準備、レシピの更新、Slack のトークン）をせず、claim のコードも出さない |
 | `--no-settings` | agy の `settings.json`・`hooks.json`・共通ルール（`~/.gemini/config/rules/`）を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |
 | `--no-venv`, `--no-config` | venv / 設定ディレクトリを作らない |
@@ -113,9 +150,12 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 守っているだけです。root 所有にすると、より強く守れます。
 
 ```sh
-sudo python3 tools/install.py --prefix /opt/agy-slack-bridge --with-gdrive
+curl -fsSLO https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh
+sudo sh install.sh --prefix /opt/agy-slack-bridge --with-gdrive
 python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --config-only
 ```
+
+ツールの導入も準備する場合は、通常ユーザーで `sh install.sh --prefix /opt/agy-slack-bridge --config-only --enable-tool-install`。
 
 2 行目は通常ユーザーで実行します（root のホームではなく、あなたのホームの設定を作るため）。
 
@@ -192,12 +232,12 @@ systemd で動かすときの注意:
 ## 6. アップグレード
 
 ```sh
-cd agy-slack-bridge && git pull
-python3 tools/install.py --no-setup [同じオプション]      # root 版は上の 2 行
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --no-setup [インストール時と同じ指定]      # root 版は上の「root で /opt などに入れる場合」
 systemctl --user restart agy-slack-bridge.service
 ```
 
-コードだけが入れ替わり、設定（`config.yaml`、`env`、状態 DB）はそのままです。
+コードだけが入れ替わり、設定（`config.yaml`、`env`、状態 DB）はそのままです。レシピやツールの定義が変わった版では、
+更新のコマンドが警告で表示されます（`--no-setup` を外すと、その場で聞きます）。
 
 ### 以前の版からの更新（M3.5 より前の版から）
 
@@ -208,7 +248,7 @@ systemctl --user restart agy-slack-bridge.service
    ショートカット、Home タブは無くなります）。Bot トークンが変わった場合は `env` を更新します。
 2. **`config.yaml`:** トップレベルに `owner: U…`（指示する本人のユーザー ID）を足します。他の bot がいるチャンネルは
    `allowed_bots` も書きます。`project: default-cli-project` のチャンネルは、別のプロジェクトにします。
-3. `git pull` して `python3 tools/install.py [同じオプション]` を実行します（足りない `bubblewrap` などは、確認して入れます）。
+3. 上の「1. インストール」の 1 行を、以前と同じ指定で実行します（足りない `bubblewrap` などは、確認して入れます）。
 4. **各プロジェクトのセットアップをもう一度実行します**（`setup_agy_project.py`。新しい deny、コミット検査、廃止した
    フックや読まれないルールのリンクの掃除）。
 5. 再起動の前に確かめます: `<prefix>/.venv/bin/python <prefix>/tools/check_channels.py`（何も投稿しません）と

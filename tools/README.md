@@ -15,9 +15,11 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る)。`tool-usage-rules.md` とともに `~/.gemini/config/rules/` にリンクされる |
 | `setup_slack.py` | 管理チャンネルの `/agy-setup`(画面と処理。`bridge.py` が使う)。`claim.py` は最初の登録のコード |
 | `safe_files.py` | エージェントが書き換えられるディレクトリに、シンボリックリンクをたどらずに読み書きする部品 |
-| `tool_catalog.py` / `tool_catalog.json` | AI に使わせるツールの定義。レシピは `chef/`。`agy_tool_install.py` は root の専用コマンド |
+| `tool_catalog.py` | AI に使わせるツールの定義を読む(root の場所のもの) |
+| `chef/` | root の場所に置くもの: レシピ、ツールの定義(`tool_catalog.json`)、専用コマンド(`agy_tool_install.py`)。インストール先には写さない |
+| `install.sh.in` / `build_release.py` / `version.py` | リリースの `install.sh` とアーカイブを作る(GitHub のワークフロー `.github/workflows/release.yml` と手元で共用)、版の番号。版の系列はリポジトリ直下の `VERSION` |
 | `manifest.py` | Slack アプリのマニフェストを、名前とコマンド名を指定して出力する |
-| `deps.py` | 必須の OS の依存の確認と導入(`install.py` が使う)。版とチェックサムは `cinc_release.json`、レシピは `chef/` |
+| `deps.py` | 必須の OS の依存の確認と導入(`install.py` が使う)。版とチェックサムは `cinc_release.json`。root の場所の比較と更新もここ |
 | `check_rules.py` | 共通ルールが置かれているか、agy が読んでいるか(`--ask-agy`)を確かめる |
 | `agy_acp.py` | `agy acp`(Agent Client Protocol)のクライアントと、許可の要求・MCP の設定・モデル ID の変換(`bridge.py` が使う) |
 | `access.py` | 利用者の制限(owner だけがいる非公開チャンネルでだけ反応する)の判定 |
@@ -42,6 +44,13 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 エージェントは同じ OS ユーザーで動きます。ブリッジ経由の agy は bwrap の中で動き、インストール先は読み取り専用、設定ディレクトリは見えません。加えて
 `deny` ルールを足します(対話的に使う agy には、これだけが効きます)。最も堅くしたいときは、`--prefix /opt/agy-slack-bridge` のように root で
 インストールします。
+
+## リリース
+
+`master` が更新されると(ドキュメントだけの変更を除く)、GitHub のワークフローがテストして、`v<VERSION>.<通し番号>` の
+リリース(アーカイブと `install.sh`)を公開します。`feature/` ブランチでは、作るところまでです(公開しない)。
+手元で試すには、`python3 tools/build_release.py --out <ディレクトリ>` で作り、表示されたコマンドで入れます。手元で作る版
+(`<VERSION>.0.dev<コミット数>`)は、どのリリースよりも古い扱いです。
 
 ## 使い方
 

@@ -14,9 +14,7 @@ import setup_core
 import setup_slack
 import tool_catalog
 
-import deps as _deps
 
-_enable_tool_install = _deps.enable_tool_install          # conftest replaces it for everyone else
 
 OWNER, OTHER, SELF = "U0OWNER", "U0OTHER", "U0SELF"
 ADMIN, WORK, PUBLIC = "C0ADMIN", "C0WORK", "C0PUBLIC"
@@ -315,6 +313,8 @@ def test_a_tool_is_installed_by_name_and_adds_only_what_its_definition_says(mapp
 
 def test_a_failed_install_changes_nothing(mapped, monkeypatch):
     world = mapped
+    bundled = tool_catalog.read(tool_catalog.deps.CHEF_SOURCE / "tool_catalog.json")
+    monkeypatch.setattr(tool_catalog, "current", lambda: bundled)
     monkeypatch.setattr(tool_catalog, "supported", lambda e, target=None: True)
     monkeypatch.setattr(tool_catalog, "installed", lambda e: False)
     monkeypatch.setattr(tool_catalog, "install", lambda name: (False, "sudo: a password is required"))
@@ -323,52 +323,26 @@ def test_a_failed_install_changes_nothing(mapped, monkeypatch):
 
 
 def test_the_bundled_tool_definitions_are_valid_and_have_their_recipes():
-    tools = json.loads(tool_catalog.BUILTIN_PATH.read_text())["tools"]
-    assert tool_catalog.read(tool_catalog.BUILTIN_PATH).keys() == tools.keys()
+    path = tool_catalog.deps.CHEF_SOURCE / "tool_catalog.json"
+    tools = json.loads(path.read_text())["tools"]
+    assert tool_catalog.read(path).keys() == tools.keys()
     for entry in tools.values():
         book, recipe = entry["recipe"].split("::")
-        assert (tool_catalog.HERE / "chef/cookbooks" / book / "recipes" / f"{recipe}.rb").is_file()
+        assert (tool_catalog.deps.CHEF_SOURCE / "cookbooks" / book / "recipes" / f"{recipe}.rb").is_file()
 
 
-@pytest.mark.parametrize("args", [[], ["a", "b"], ["--help"], ["../x"], ["unknown"], ["only-rocky"], ["bad-recipe"]])
-def test_the_root_wrapper_takes_nothing_but_a_known_tool_name(tmp_path, args):
-    import agy_tool_install as wrapper
-    (tmp_path / "tool_catalog.json").write_text(json.dumps({"tools": {
-        "ok": {"recipe": "agy_tools::ok", "platforms": ["ubuntu"]},
-        "only-rocky": {"recipe": "agy_tools::x", "platforms": ["rocky"]},
-        "bad-recipe": {"recipe": "agy_tools::x],recipe[evil", "platforms": ["ubuntu"]}}}))
-    with pytest.raises(ValueError):
-        wrapper.command_for(args, str(tmp_path), "ubuntu")
-    assert wrapper.command_for(["ok"], str(tmp_path), "ubuntu")[-1] == "recipe[agy_tools::ok]"
-
-
-def test_enabling_the_tool_installer_allows_only_the_wrapper(tmp_path, monkeypatch):
-    import deps
-    monkeypatch.setattr(deps, "enable_tool_install", _enable_tool_install)
-    monkeypatch.setattr(deps, "cinc_installed", lambda *a, **k: True)
-    local = tmp_path / "cfg/tools"
-    (local / "cookbooks/agy_local").mkdir(parents=True)
-    (local / "cookbooks/agy_tools").mkdir()                       # must not replace the bundled one
-    (local / "catalog.json").write_text(json.dumps({"tools": {"mine": {"title": "m"}, "playwright": {"title": "x"}}}))
-    ran, written = [], {}
-
-    def run(cmd, **kw):
-        ran.append(" ".join(cmd))
-        if cmd[1:3] == ["visudo", "-cf"]:
-            written["sudoers"] = open(cmd[3]).read()
-        if cmd[-1].endswith("tool_catalog.json") and cmd[1] == "install":
-            written["catalog"] = json.loads(open(cmd[-2]).read())["tools"]
-        return subprocess.CompletedProcess(cmd, 0, "19.4.46", "")
-    release = {"version": "19.4.46", "packages": {"ubuntu-26.04-x86_64": {}}}
-    ubuntu = deps.Platform("ubuntu", "26.04", "x86_64")
-    for bad in ("root", "a b", "x ALL=(ALL) ALL"):
-        with pytest.raises(ValueError):
-            deps.enable_tool_install(bad, tmp_path / "cfg", run=run, target=ubuntu, release=release, euid=1000)
-    assert ran == []
-    deps.enable_tool_install("someone", tmp_path / "cfg", run=run, target=ubuntu, release=release, euid=1000)
-    assert written["sudoers"] == "someone ALL=(root) NOPASSWD: /usr/local/sbin/agy-tool-install\n"
-    assert "mine" in written["catalog"] and written["catalog"]["playwright"]["title"] != "x"
-    assert any("cookbooks/agy_local" in c for c in ran) and not any(c.startswith(f"sudo cp -R {local}/cookbooks/agy_tools") for c in ran)
+def test_tools_come_only_from_the_root_area_and_newer_fields_are_ignored(mapped):
+    world = mapped
+    assert tool_catalog.current() == {}
+    view = world.channel_op(WORK, "tools")
+    assert "--enable-tool-install" in json.dumps(view, ensure_ascii=False)
+    root = tool_catalog.deps.CHEF_ROOT
+    root.mkdir(parents=True)
+    entry = {"title": "t", "recipe": "agy_tools::t", "usage": "u", "platforms": ["ubuntu", "a-future-os"],
+             "check": {"commands": ["t"]}, "a_future_field": {"x": 1}}
+    (root / "tool_catalog.json").write_text(json.dumps({"a_future_key": 1, "tools": {
+        "fine": entry, "needs-more-sandbox": {**entry, "sandbox": {"a_future_kind": ["/x"]}}}}))
+    assert list(tool_catalog.current()) == ["fine"]
 
 
 def test_the_bridge_registers_the_command_under_its_configured_name(world):

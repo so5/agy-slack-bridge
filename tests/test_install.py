@@ -162,14 +162,67 @@ def test_after_the_owner_is_set_no_code_is_made(dirs, capsys):
 def test_the_tool_installer_is_set_up_only_on_request(dirs, monkeypatch):
     prefix, cfg = dirs
     asked = []
-    monkeypatch.setattr(install.deps, "enable_tool_install", lambda user, config_dir: asked.append(config_dir))
-    monkeypatch.setattr(install.deps, "WRAPPER_PATH", prefix / "no-wrapper")
+    monkeypatch.setattr(install.deps, "enable_tool_install", lambda user, replace=False: asked.append(replace))
     run(dirs)
     assert asked == []
     run(dirs, "--enable-tool-install")
     install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv"],
                  input_fn=lambda p: "y" if "agy-setup" in p else "", runner=lambda cmd: None)
-    assert asked == [cfg.resolve()] * 2
+    assert asked == [False] * 2
+
+
+def test_once_set_up_the_tool_installer_needs_no_root_again(dirs, monkeypatch, capsys):
+    install.deps.WRAPPER_PATH.write_text((install.deps.CHEF_SOURCE / "agy_tool_install.py").read_text())
+    monkeypatch.setattr(install.deps, "tool_install_enabled", lambda: True)
+    monkeypatch.setattr(install.deps, "root_state", lambda *a, **k: install.deps.RootState("current"))
+    run(dirs, "--enable-tool-install")                      # conftest fails the test if anything uses root
+    assert "準備してあります" in capsys.readouterr().out
+
+
+def test_recipes_stay_out_of_the_prefix_and_old_copies_are_removed(dirs):
+    prefix, cfg = dirs
+    (prefix / "tools/chef/cookbooks").mkdir(parents=True)
+    (prefix / "tools/chef/cookbooks/old.rb").write_text("x")
+    (prefix / "tools/tool_catalog.json").write_text("{}")
+    run(dirs)
+    assert not (prefix / "tools/chef").exists() and not (prefix / "tools/tool_catalog.json").exists()
+    assert install.version.read_release(prefix / "release.json") == install.version.current()
+
+
+@pytest.mark.parametrize("state,answer,flags,updated,said", [
+    ("stale", None, [], False, "--update-recipes"),                 # not on a terminal, or --no-setup
+    ("stale", "n", [], False, "--update-recipes"),
+    ("stale", "", [], True, "更新しました"),
+    ("stale", None, ["--update-recipes"], True, "更新しました"),
+    ("newer", "", [], False, "--replace-recipes"),
+    ("newer", None, ["--replace-recipes"], True, "更新しました"),
+    ("current", "", [], False, None),
+    ("absent", None, [], False, None)])
+def test_the_root_area_is_updated_only_when_changed_and_agreed(dirs, monkeypatch, capsys, state, answer, flags,
+                                                               updated, said):
+    prefix, cfg = dirs
+    done = []
+    monkeypatch.setattr(install.deps, "root_state",
+                        lambda *a, **k: install.deps.RootState(state, ("レシピ",), "3.5.1", "3.5.2"))
+    monkeypatch.setattr(install.deps, "deploy", lambda *a, **k: done.append(1))
+    if state != "absent":
+        install.deps.WRAPPER_PATH.write_text("x")                  # prepared before: no question about that
+    args = ["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv", *flags]
+    if answer is None:
+        install.main([*args, "--no-setup"])
+    else:
+        install.main(args, input_fn=lambda p: answer if "更新しますか" in p else "n", runner=lambda cmd: None)
+    out = capsys.readouterr().out
+    assert bool(done) is updated
+    if said:
+        assert said in out and (updated or f"--prefix {prefix.resolve()}" in out)
+    else:
+        assert "root の場所" not in out
+
+
+def test_the_command_to_run_again_is_the_one_the_installer_gave(monkeypatch):
+    monkeypatch.setenv(install.INSTALL_COMMAND_ENV, "curl -fsSL URL | sh -s --")
+    assert install.install_command(["--update-recipes"]) == "curl -fsSL URL | sh -s -- --update-recipes"
 
 
 def test_the_initial_setup_survives_ctrl_c_and_the_child_keeps_the_default_handler(tmp_path):

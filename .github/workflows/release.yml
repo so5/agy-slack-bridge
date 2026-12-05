@@ -1,0 +1,91 @@
+# master が更新されたら(ドキュメントだけの変更を除く)、テストして、リリースを作る。
+# feature ブランチでは、同じ手順で作るところまで(公開しない。できたものは artifact に置く)。
+# 外部の Action はコミットで固定し、書き込みの権限は公開するジョブだけに与える。
+name: release
+
+on:
+  push:
+    branches: [master, "feature/**"]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**.md"
+      - "tools/**"        # tools/ の .md は、agy に読ませるルールなど、動作の一部
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: bubblewrap(隔離の実物のテストに使う)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # この使い捨ての実行環境では、AppArmor がユーザー名前空間を制限している
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid true && echo "bwrap: OK" ||
+            echo "::warning::bwrap が動かないので、隔離の実物のテストはスキップされます"
+
+      - name: テスト
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt -r requirements-gdrive.txt -r requirements-dev.txt
+          .venv/bin/python -m pytest -q -p no:cacheprovider -rs
+
+      - name: 版を決める
+        id: version
+        run: |
+          base=$(cat VERSION)
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            echo "version=$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$base.0.dev$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: アーカイブと install.sh を作る
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 tools/build_release.py --out dist --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+          # 作ったもので、インストールできることを確かめる(この実行環境の中だけ)
+          sh dist/install.sh --archive "dist/agy-slack-bridge-$VERSION.tar.gz" \
+            --prefix "$RUNNER_TEMP/prefix" --config-dir "$RUNNER_TEMP/config" \
+            --no-deps --no-gitleaks --no-setup --no-settings
+          grep -F "\"$VERSION\"" "$RUNNER_TEMP/prefix/release.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: リリースを公開する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "v$VERSION" "dist/agy-slack-bridge-$VERSION.tar.gz" dist/install.sh \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes --latest

@@ -23,6 +23,7 @@ _fake_bin.mkdir(parents=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools" / "chef"))     # root の専用コマンド
 
 
 import pytest  # noqa: E402
@@ -45,6 +46,18 @@ def _git_unwrapped(monkeypatch):
     """Setup tests don't build a sandbox around git (test_sandbox.py does, once, for real)."""
     import setup_core
     monkeypatch.setattr(setup_core, "sandbox_git", lambda cmd, root: cmd)
+
+
+@pytest.fixture(autouse=True)
+def _own_root_area(tmp_path_factory, monkeypatch):
+    """The machine's root-owned recipes, wrapper and sudoers file are never read: each test has its own, empty."""
+    import deps
+    root = tmp_path_factory.mktemp("root-area")
+    monkeypatch.setattr(deps, "CHEF_ROOT", root / "chef")
+    monkeypatch.setattr(deps, "WRAPPER_PATH", root / "agy-tool-install")
+    monkeypatch.setattr(deps, "SUDOERS_PATH", root / "sudoers")
+    monkeypatch.setattr(deps, "tool_install_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(deps, "deploy", lambda *a, **k: pytest.fail("writing the root area"))
 
 
 @pytest.fixture(autouse=True)

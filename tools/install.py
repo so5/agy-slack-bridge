@@ -6,7 +6,8 @@
 権限モデルの要を置かないための、インストール手順です。インストール先は、
 agy の deny ルールで読み書きを禁じる対象になります。
 
-使い方(リポジトリのチェックアウトから):
+ふだんは、リリースの install.sh(1 コマンド)から実行されます(docs/install.md)。
+使い方(アーカイブを展開した場所か、リポジトリのチェックアウトから):
     python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-mcp [--google-mcp-src SRC]]
 
   --prefix DIR       インストール先(既定: ~/.local/share/agy-slack-bridge)。
@@ -35,10 +36,18 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      設定する(root で --prefix /opt/... に入れた後、通常ユーザーで実行する)。
   --no-settings      ~/.gemini/antigravity-cli/settings.json、~/.gemini/config/hooks.json、
                      ~/.gemini/config/rules/ を書き換えない。
-  --no-setup         端末の質問(ツールの導入の準備、Slack のトークン)をしない。claim のコードも表示しない。
+  --no-setup         端末の質問(ツールの導入の準備、レシピの更新、Slack のトークン)をしない。claim のコードも
+                     表示しない。レシピの更新が要るときは、そのためのコマンドを警告で表示する。
   --enable-tool-install
                      Slack の /agy-setup から、定義にあるツールを入れられるようにする: レシピと定義を root の
-                     場所にコピーし、専用コマンドを置いて、それだけをパスワード無しの sudo で許す。
+                     場所に置き、専用コマンドを置いて、それだけをパスワード無しの sudo で許す。
+  --update-recipes   root の場所のレシピ・ツールの定義・専用コマンドがこの版より古ければ、聞かずに更新する
+                     (sudo を使う)。
+  --replace-recipes  root の場所のほうが新しくても、この版のものに置き換える(sudo を使う)。
+
+レシピ、ツールの定義、専用コマンドは、root が持つ場所(/opt/agy-slack-bridge-chef と
+/usr/local/sbin/agy-tool-install)だけに置き、インストール先には写しません。このマシンの全インストールで
+共有します。中身が変わったときだけ、理由を示して sudo を使います。
 
 settings.json には、インストール先と設定ディレクトリを agy のエージェントに読み書き
 させない deny ルール(と、agy 自身の設定を読ませない deny)を追加します。許可(allow)は
@@ -53,7 +62,8 @@ Slack から登録するためのコード(`/agy-setup claim <コード>`)を表
 
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
-    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py ...)
+    <prefix>/release.json        (入れた版)
+    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py ...。chef/ は写さない)
     <prefix>/.venv/
     <prefix>/systemd/agy-slack-bridge.service   (このインストール先を指す unit)
 
@@ -64,8 +74,10 @@ Slack から登録するためのコード(`/agy-setup claim <コード>`)を表
 """
 import argparse
 import getpass
+import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -77,6 +89,7 @@ import agy_settings  # noqa: E402
 import claim  # noqa: E402
 import commit_check  # noqa: E402
 import deps  # noqa: E402
+import version  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PREFIX = Path("~/.local/share/agy-slack-bridge").expanduser()
@@ -88,6 +101,8 @@ ROOT_FILES = ["bridge.py", "requirements.txt", "requirements-gdrive.txt",
 # ディレクトリごと同期するもの(インストール先に残った古いファイルは消す)。
 SYNC_DIRS = ["tools"]
 IGNORED_NAMES = {"__pycache__", ".pytest_cache"}
+ROOT_ONLY = {"chef"}                     # tools/ の直下で、root の場所にだけ置くもの(以前の版の写しは消える)
+INSTALL_COMMAND_ENV = "AGY_INSTALL_COMMAND"      # install.sh が、もう一度実行する方法を入れる
 
 SYSTEMD_UNIT = """\
 # Logs go to the journal:
@@ -125,13 +140,13 @@ def install_file(src: Path, dest: Path) -> bool:
     return True
 
 
-def sync_tree(src: Path, dest: Path) -> list[str]:
+def sync_tree(src: Path, dest: Path, skip: "set[str]" = frozenset()) -> list[str]:
     """src の木を dest に写す。dest にしか無いファイルは消す。変えたパスの一覧を返す。"""
     changed = []
     wanted = set()
     for path in sorted(src.rglob("*")):
         rel = path.relative_to(src)
-        if any(part in IGNORED_NAMES for part in rel.parts) or path.suffix == ".pyc":
+        if any(part in IGNORED_NAMES for part in rel.parts) or rel.parts[0] in skip or path.suffix == ".pyc":
             continue
         if path.is_dir():
             (dest / rel).mkdir(parents=True, exist_ok=True)
@@ -159,8 +174,21 @@ def install_code(prefix: Path) -> None:
         if (REPO_ROOT / name).exists() and install_file(REPO_ROOT / name, prefix / name):
             print(f"  [更新] {name}")
     for d in SYNC_DIRS:
-        for rel in sync_tree(REPO_ROOT / d, prefix / d):
+        for rel in sync_tree(REPO_ROOT / d, prefix / d, ROOT_ONLY):
             print(f"  [更新] {d}/{rel}")
+    write_release(prefix)
+
+
+def write_release(prefix: Path) -> None:
+    """入れた版を、インストール先に書く。"""
+    number = version.current(REPO_ROOT)
+    path = prefix / version.RELEASE_NAME
+    if version.read_release(path) != number:
+        if path.exists():
+            path.unlink()
+        path.write_text(json.dumps({"version": number}) + "\n", encoding="utf-8")
+        os.chmod(path, 0o444)
+    print(f"  [版] {number}")
 
 
 def install_venv(prefix: Path, with_gdrive: bool) -> None:
@@ -276,29 +304,82 @@ def run_initial_setup(prefix: Path, config_dir: Path, runner=subprocess.run) -> 
     _run_setup([*setup_command(prefix, config_dir), "--initial"], runner)
 
 
-def offer_tool_install(config_dir: Path, requested: bool, input_fn) -> None:
-    """Slack の `/agy-setup` から、定義にあるツールを入れられるようにする(管理者権限を使うので、
-    指定されたときか、端末で同意したときだけ)。入れてあれば、レシピと定義を新しくする。"""
-    present = deps.WRAPPER_PATH.exists()
-    if not requested:
-        if input_fn is None:
-            return
-        question = ("Slack から入れるツールの定義とレシピを、新しくしますか? [Y/n]: " if present else
-                    "Slack の /agy-setup から、定義にあるツールを入れられるようにしますか?\n"
-                    "  （専用コマンド 1 つだけを、このユーザーにパスワード無しの sudo で許します） [y/N]: ")
+def install_command(args: "list[str]") -> str:
+    """このインストーラを、`args` を足してもう一度実行するコマンド。"""
+    base = os.environ.get(INSTALL_COMMAND_ENV) or f"python3 {shlex.quote(str(REPO_ROOT / 'tools' / 'install.py'))}"
+    return " ".join([base, *(shlex.quote(a) for a in args)])
+
+
+def _yes(input_fn, question: str, default: bool) -> bool:
+    try:
+        answer = input_fn(question).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return False
+    return answer in (("", "y", "yes") if default else ("y", "yes"))
+
+
+def update_recipes(input_fn, update: bool, replace: bool, keep_args: "list[str]", as_root: bool = False) -> None:
+    """root の場所のレシピ・ツールの定義・専用コマンドが古ければ、更新する。中身を読んで比べて、
+    変わっていなければ管理者権限を使わない。更新しないときは、必ずそのためのコマンドを表示する。"""
+    state = deps.root_state()
+    if state.status == "absent" or (state.status == "current" and not replace):
+        return
+    print("=== レシピとツールの定義(root の場所) ===")
+    what = "、".join(state.changed) or "全部"
+    have = state.installed or "版の記録なし"
+    if state.status == "newer" and not replace:
+        print(f"  [OK] このマシンには、この版({state.offered})より新しいもの({have})があるので、置き換えません。\n"
+              f"  この版のものにする場合:\n     {install_command([*keep_args, '--replace-recipes'])}")
+        return
+    print(f"  変わったもの: {what}（このマシン: {have} → この版: {state.offered}）")
+    print(f"  これは root が持つ {deps.CHEF_ROOT} などにあり、このマシンの全インストールで共有します。\n"
+          "  更新には管理者権限（sudo）を使います。")
+    agreed = update or replace or as_root or (input_fn is not None and _yes(input_fn, "更新しますか? [Y/n]: ", True))
+    if agreed:
         try:
-            answer = input_fn(question).strip().lower()
-        except (KeyboardInterrupt, EOFError):
+            deps.deploy(deps.sudo_prefix())
+            print("  [OK] 更新しました")
             return
-        if answer not in (("", "y", "yes") if present else ("y", "yes")):
-            return
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"  [警告] 更新できませんでした: {exc}")
+    print("  [警告] 古いままです。ツールの追加や直しは反映されません。更新するには:\n"
+          f"     {install_command([*keep_args, '--update-recipes'])}")
+
+
+def offer_tool_install(requested: bool, replace: bool, input_fn, keep_args: "list[str]") -> None:
+    """Slack の `/agy-setup` から、定義にあるツールを入れられるようにする(管理者権限を使うので、
+    指定されたときか、端末で同意したときだけ)。準備してあれば、何もしない。"""
+    if not requested and (input_fn is None or deps.WRAPPER_PATH.exists()):
+        return
+    if deps.WRAPPER_PATH.exists() and not replace and deps.tool_install_enabled() \
+            and deps.root_state().status in ("current", "newer"):
+        print("=== ツールの導入の準備 ===\n  [OK] 準備してあります")
+        return
+    if not requested and not _yes(
+            input_fn, "Slack の /agy-setup から、定義にあるツールを入れられるようにしますか?\n"
+            "  （管理者権限（sudo）で準備し、専用コマンド 1 つだけを、このユーザーにパスワード無しの sudo で許します） [y/N]: ",
+            False):
+        return
     print("=== ツールの導入の準備 ===")
     try:
-        deps.enable_tool_install(getpass.getuser(), config_dir)
+        deps.enable_tool_install(getpass.getuser(), replace=replace)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
-        print(f"  [警告] 準備できませんでした: {exc}")
+        print(f"  [警告] 準備できませんでした: {exc}\n  もう一度試すには:\n"
+              f"     {install_command([*keep_args, '--enable-tool-install'])}")
         return
-    print(f"  [OK] {deps.WRAPPER_PATH} を置きました")
+    print(f"  [OK] {deps.WRAPPER_PATH} を使えるようにしました")
+
+
+def handle_root_area(args, as_root: bool, input_fn, keep_args: "list[str]") -> None:
+    """root の場所のもの(レシピ、ツールの定義、専用コマンド)の更新と、ツールの導入の準備。"""
+    if not deps.has_source():                       # インストール先から実行した(--config-only)
+        if args.enable_tool_install or args.update_recipes or args.replace_recipes:
+            print("  [警告] ここにはレシピがありません。リリースのインストーラ(install.sh)か、チェックアウトから"
+                  "実行してください。")
+        return
+    update_recipes(input_fn, args.update_recipes, args.replace_recipes, ["--no-setup", *keep_args], as_root)
+    if not as_root:
+        offer_tool_install(args.enable_tool_install, args.replace_recipes, input_fn, keep_args)
 
 
 def next_steps(prefix: Path, config_dir: Path, show_code: bool) -> None:
@@ -347,6 +428,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--no-settings", action="store_true")
     ap.add_argument("--no-setup", action="store_true")
     ap.add_argument("--enable-tool-install", action="store_true")
+    ap.add_argument("--update-recipes", action="store_true")
+    ap.add_argument("--replace-recipes", action="store_true")
     args = ap.parse_args(argv)
 
     prefix = args.prefix.expanduser().resolve()
@@ -394,13 +477,21 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         print("=== agy の settings.json・hooks.json・共通ルール ===")
         apply_settings(prefix, config_dir)
 
+    interactive = input_fn is not input or sys.stdin.isatty()
+    ask = input_fn if interactive and not args.no_setup else None
+    keep_args = []                               # もう一度実行するコマンドに引き継ぐ指定
+    if prefix != DEFAULT_PREFIX.resolve():
+        keep_args += ["--prefix", str(prefix)]
+    if config_dir != DEFAULT_CONFIG_DIR.resolve():
+        keep_args += ["--config-dir", str(config_dir)]
+    if args.with_gdrive:
+        keep_args.append("--with-gdrive")
+    if args.with_google_mcp:
+        keep_args.append("--with-google-mcp")
+    handle_root_area(args, as_root, ask, keep_args)
     if as_root and not args.config_only:
         print(f"\n次に、通常ユーザーで `python3 {prefix}/tools/install.py --prefix {prefix} --config-only` を実行してください。")
         return
-    interactive = input_fn is not input or sys.stdin.isatty()
-    ask = input_fn if interactive and not args.no_setup else None
-    if not as_root:
-        offer_tool_install(config_dir, args.enable_tool_install, ask)
     if ask is not None and not skip_config:
         run_initial_setup(prefix, config_dir, runner)
     next_steps(prefix, config_dir, show_code=ask is not None)

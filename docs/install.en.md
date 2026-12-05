@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - A Linux machine with `systemd` user services. See "Supported systems" below.
-- Python 3.10+. `git`, `bubblewrap` and Python's `venv` are installed by `install.py` if missing (supported systems only).
+- `curl`, `tar`, `sha256sum`, Python 3.10+. `git`, `bubblewrap` and Python's `venv` are installed by `install.py` if missing (supported systems only).
 - `agy` (Antigravity CLI) installed and **logged in as the user that runs the bridge**.
 - A Slack workspace and the two tokens of the Slack app you create ([slack-app.en.md](slack-app.en.md)).
 - `bubblewrap` (`bwrap`). The bridge always runs agy inside it and does not run agy without it. Where unprivileged user namespaces are restricted, make sure bwrap can start (`install.py` checks).
@@ -27,9 +27,9 @@
 
 - It uses [Cinc Client](https://cinc.sh/) (the community build of Chef; no license key) in local mode. Version and
   SHA-256 are pinned in `tools/cinc_release.json`; the downloaded package is verified before it is installed. The
-  recipes are in `tools/chef/`.
+  recipes are in `tools/chef/` of the repository.
 - Only this part uses root (`sudo`). Run `install.py` itself as a normal user.
-- Recipes run as root, so they are copied to the root-owned `/opt/agy-slack-bridge-chef` and run from there.
+- Recipes run as root, so they are placed in the root-owned `/opt/agy-slack-bridge-chef` and run from there.
 - Without a terminal nothing is installed. `--install-deps` installs without asking; `--no-deps` neither checks nor
   installs.
 - `agy` is not installed. Install it the official way and log in as the user that runs the bridge.
@@ -44,13 +44,22 @@ per install**: a second install on the same machine (for trials, say) shares the
 | Place | | When |
 |---|---|---|
 | OS packages | `bubblewrap`, `git`, Python's `venv` etc.; Cinc Client (package `cinc`, `/opt/cinc`) | a dependency is missing, or the tool installer is prepared |
-| `/opt/agy-slack-bridge-chef` | root-owned recipes and tool definitions (re-placed each time) | same |
+| `/opt/agy-slack-bridge-chef` | recipes, tool definitions and their version ("Recipes in the root-owned place" below) | same, and when a version with different contents is installed |
 | `/usr/local/sbin/agy-tool-install` | the command that installs tools | `--enable-tool-install` |
 | `/etc/sudoers.d/agy-slack-bridge` | allows that command only, without password, to the bridge's user | `--enable-tool-install` |
 | `/opt/agy-tools`, OS packages | the installed tools | a tool is installed from `/agy-setup` |
 
-Running `--enable-tool-install` from a second install replaces the definitions and recipes in
-`/opt/agy-slack-bridge-chef` with its version (which the first bridge then uses too).
+### Recipes in the root-owned place
+
+Recipes, tool definitions and the dedicated command live only in root-owned places (they are not copied into the
+install location). **Every install on the machine shares them**: updating them from a trial install also changes the
+tool list the production bridge uses.
+
+- The installer reads and compares them, and updates with `sudo`, saying why, **only when something changed**.
+- If you decline, without a terminal, or with `--no-setup`, the old ones stay and a warning shows the command that
+  updates them. `--update-recipes` updates without asking.
+- If the machine has a newer version, it is not replaced. `--replace-recipes` replaces it.
+- The bridge ignores definition fields it does not know (so an older bridge can read newer definitions).
 
 **agy's settings (`~/.gemini`, shared by every agy on the machine)**
 
@@ -67,16 +76,44 @@ changes it).
 
 ## 1. Install
 
+Run this one line **as the user that runs the bridge**:
+
 ```sh
-git clone https://github.com/so5/agy-slack-bridge.git
-cd agy-slack-bridge
-python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh
 ```
 
-This puts the bridge, `tools/` (safety rules, setup script) and a venv in a
-**fixed install location**. The bridge does not run out of your checkout: the parts the
-permission model relies on must live where the agent cannot write (see
-[tools/README.en.md](../tools/README.en.md) for the reasoning).
+Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+```
+
+To read it before running it:
+
+```sh
+curl -fsSLO https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh
+less install.sh
+sh install.sh --with-gdrive
+```
+
+- `install.sh` downloads the archive of its release, checks it against the SHA-256 written in `install.sh`, and runs
+  the `tools/install.py` inside. Only published releases are fetched, never the `master` under development.
+- Questions can be answered on the terminal even when piped.
+- It puts the bridge, `tools/` (safety rules, setup script) and a venv in a **fixed install location**: the parts the
+  permission model relies on must live where the agent cannot write (see
+  [tools/README.en.md](../tools/README.en.md)).
+- The installed version is in `<prefix>/release.json`.
+
+Options of `install.sh` only:
+
+| Option | Meaning |
+|---|---|
+| `--release vX.Y.Z` | install that release |
+| `--branch NAME` | install the current contents of a branch (for trials; no checksum) |
+| `--archive FILE` | install an archive built locally (for trials; `python3 tools/build_release.py` makes it with its `install.sh`) |
+
+Running `python3 tools/install.py` from a checkout does the same (for development). Options written below as
+`install.py --…` can be passed to `install.sh` as they are.
 
 | Option | Meaning |
 |---|---|
@@ -88,7 +125,8 @@ permission model relies on must live where the agent cannot write (see
 | `--no-gitleaks` | neither check nor install gitleaks |
 | `--install-deps` / `--no-deps` | install missing required dependencies without asking / neither check nor install |
 | `--enable-tool-install` | allow installing tools from `/agy-setup` ("Installing tools" in [usage.en.md](usage.en.md); uses `sudo`) |
-| `--no-setup` | ask nothing on the terminal (tool installer, Slack tokens) and show no claim code |
+| `--update-recipes` / `--replace-recipes` | update the root-owned recipes without asking / replace them even if the machine has newer ones ("Recipes in the root-owned place" above) |
+| `--no-setup` | ask nothing on the terminal (tool installer, recipe update, Slack tokens) and show no claim code |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` / shared rules (`~/.gemini/config/rules/`) |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
 | `--no-venv`, `--no-config` | do not create the venv / the config dir |
@@ -117,9 +155,12 @@ The agent runs as your OS user, so a user-owned install dir is protected only by
 A root-owned one is protected more strongly.
 
 ```sh
-sudo python3 tools/install.py --prefix /opt/agy-slack-bridge --with-gdrive
+curl -fsSLO https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh
+sudo sh install.sh --prefix /opt/agy-slack-bridge --with-gdrive
 python3 /opt/agy-slack-bridge/tools/install.py --prefix /opt/agy-slack-bridge --config-only
 ```
+
+To prepare the tool installer too, as your normal user: `sh install.sh --prefix /opt/agy-slack-bridge --config-only --enable-tool-install`.
 
 Run the second line as your normal user (so the config goes to your home, not root's).
 
@@ -133,8 +174,7 @@ done on a terminal as follows.
 <prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [<path-to-project>]
 ```
 
-Interactive; a human runs it from a terminal (the agent must not run it). Answer Y at the end of
-`install.py` to start it directly. It:
+Interactive; a human runs it from a terminal (the agent must not run it).
 
 A project-list menu opens: choose the project to set up, or create a new one. Choosing "Set up everything" in the
 project menu asks the following in order (the settings installing needs are `t` in the list menu). With `--all` it runs everything
@@ -199,12 +239,12 @@ Under systemd:
 ## 6. Upgrade
 
 ```sh
-cd agy-slack-bridge && git pull
-python3 tools/install.py --no-setup [same options]      # the two lines above for a root install
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --no-setup [same options as when installing]      # root install: see above
 systemctl --user restart agy-slack-bridge.service
 ```
 
-Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untouched.
+Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untouched. For a version whose recipes or
+tool definitions changed, a warning shows the command that updates them (without `--no-setup` it asks right away).
 
 ### Updating from an earlier version (before M3.5)
 
@@ -215,7 +255,7 @@ From a version that called agy with `-p` (including the earlier published `maste
    If the Bot token changed, update `env`.
 2. **`config.yaml`:** add `owner: U…` (your user ID) at the top level, and `allowed_bots` for channels with other bots.
    Map channels using `project: default-cli-project` to another project.
-3. `git pull` and run `python3 tools/install.py [same options]` (missing `bubblewrap` and the like are installed after
+3. Run the line of "1. Install" with the same options as before (missing `bubblewrap` and the like are installed after
    asking).
 4. **Run each project's setup again** (`setup_agy_project.py`: new deny rules, the commit check, removal of retired
    hooks and of rule links agy never read).

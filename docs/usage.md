@@ -214,7 +214,7 @@
 
 ### ツールの導入
 
-AI に使わせるツールは、定義(`tools/tool_catalog.json`)にあるものだけを、プロジェクトごとに選んで使えるようにします。
+AI に使わせるツールは、定義(`tools/chef/tool_catalog.json`。マシンでは root が持つ場所のもの)にあるものだけを、プロジェクトごとに選んで使えるようにします。
 
 | ツール | 内容 | OS |
 |---|---|---|
@@ -222,16 +222,17 @@ AI に使わせるツールは、定義(`tools/tool_catalog.json`)にあるも�
 | `text-tools` | ripgrep、zip、sqlite3 | Ubuntu |
 | `playwright` | Playwright、Chromium、WebKit、日本語フォント(`/opt/agy-tools/playwright`) | Ubuntu |
 
-- 準備は端末で: `install.py --enable-tool-install`(端末の質問に y でも)。レシピと定義を root が持つ
-  `/opt/agy-slack-bridge-chef` にコピーし、`/usr/local/sbin/agy-tool-install` を置いて、**このコマンドだけ**を
+- 準備は端末で: インストーラを `--enable-tool-install` 付きで実行します(端末の質問に y でも)。レシピと定義を root が持つ
+  `/opt/agy-slack-bridge-chef` に置き、`/usr/local/sbin/agy-tool-install` を置いて、**このコマンドだけ**を
   ブリッジのユーザーにパスワード無しの `sudo` で許します。コマンドが受け付けるのは、定義にあるツール名 1 つだけです。
+- ブリッジが読むツールの定義は、root の場所のものだけです。そこに無ければ、`/agy-setup` は準備を案内します。
+  対応するツールが増えた版に更新すると、インストーラが root の場所の更新を聞きます([install.md](install.md) の
+  「root の場所のレシピ」)。利用者が作ったレシピや定義は受け付けません。
 - 注意: owner の Slack アカウントやブリッジが乗っ取られると、定義にあるツールは入れられます(任意のコマンドは
   実行できません)。隔離の中の agy は `sudo` を使えません。端末で直接使う agy は、許可を得ればこのコマンドを呼べます。
 - 導入はマシン全体、使えるようにするのは選んだプロジェクトです(`channels.<ID>.tools` と、`.agents/rules/tools.md`)。
   定義が隔離への追加(`ro` / `rw`)を持つ場合は、確認画面に表示してから、そのチャンネルの隔離にだけ足します
   (同梱の 3 つは追加なし)。使うのをやめても、アンインストールはしません。
-- 自分専用のツールは、`<設定ディレクトリ>/tools/catalog.json`(同梱と同じ形)と `tools/cookbooks/agy_local/` に置き、
-  `install.py --enable-tool-install` をもう一度実行します。
 
 ## チャンネルごとの設定(`config.yaml`)
 
