@@ -338,8 +338,9 @@ def test_the_root_wrapper_takes_nothing_but_a_known_tool_name(tmp_path, args):
     assert wrapper.command_for(["ok"], str(tmp_path), "ubuntu")[-1] == "recipe[agy_tools::ok]"
 
 
-def test_enabling_the_tool_installer_allows_only_the_wrapper(tmp_path):
+def test_enabling_the_tool_installer_allows_only_the_wrapper(tmp_path, monkeypatch):
     import deps
+    monkeypatch.setattr(deps, "cinc_installed", lambda *a, **k: True)
     local = tmp_path / "cfg/tools"
     (local / "cookbooks/agy_local").mkdir(parents=True)
     (local / "cookbooks/agy_tools").mkdir()                       # must not replace the bundled one
