@@ -1,0 +1,13 @@
+{
+  "version": "19.4.46",
+  "packages": {
+    "ubuntu-26.04-x86_64": {
+      "url": "https://packages.cinc.sh/files/stable/cinc/19.4.46/ubuntu/26.04/cinc_19.4.46-3_amd64.deb",
+      "sha256": "7c472ed514722a660d796ada98232e7ce3e1d166ad3f1b6a786d12a1cef22c11"
+    },
+    "rocky-10-x86_64": {
+      "url": "https://packages.cinc.sh/files/stable/cinc/19.4.46/rocky/10/cinc-19.4.46-3.rocky10.x86_64.rpm",
+      "sha256": "3fc62e0b8d4070f5cdb040d0635af13ee7bed2b0d9d0c5ab7c12e58989b3b48d"
+    }
+  }
+}

@@ -13,6 +13,7 @@ there** (reasons below).
 | `report.py` | Where the setup operations' result lines go (printed, or collected by the caller) |
 | `agy_settings.py` | Reads and writes agy's machine-wide `settings.json` (deny / trustedWorkspaces only). Shared by install and setup |
 | `bridge_config.py` | Component that rewrites `config.yaml` / `env` while preserving comments |
+| `deps.py` | Checks and installs the required OS dependencies (used by `install.py`). Version and checksums in `cinc_release.json`, recipes in `chef/` |
 | `check_rules.py` | Checks that the shared rules are placed, and that agy reads them (`--ask-agy`) |
 | `agent-safety-rules.md` | Behavioral rules for agents ("get permission before ...": looking into the bridge internals, working around a denial, etc.) |
 | `agy_acp.py` | Client of `agy acp` (Agent Client Protocol), and the conversion of permission requests, MCP settings and model IDs (used by `bridge.py`) |

@@ -41,6 +41,14 @@ def _isolated_agy_settings(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_system_packages(monkeypatch):
+    """No test installs anything on the machine (tests of deps pass their own commands)."""
+    import deps
+    monkeypatch.setattr(deps, "missing", lambda *a, **k: [])
+    monkeypatch.setattr(deps, "ensure", lambda *a, **k: [])
+
+
+@pytest.fixture(autouse=True)
 def _no_downloads(monkeypatch):
     """No test downloads anything (tests of the gitleaks installer pass their own fetch function)."""
     import commit_check

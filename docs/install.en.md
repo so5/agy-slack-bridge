@@ -2,12 +2,37 @@
 
 ## Prerequisites
 
-- A Linux machine (Linux + systemd user services is what has been tested).
-- Python 3.10+ (with `venv`) and `git`.
+- A Linux machine with `systemd` user services. See "Supported systems" below.
+- Python 3.10+. `git`, `bubblewrap` and Python's `venv` are installed by `install.py` if missing (supported systems only).
 - `agy` (Antigravity CLI) installed and **logged in as the user that runs the bridge**.
 - A Slack workspace and the two tokens of the Slack app you create ([slack-app.en.md](slack-app.en.md)).
 - `bubblewrap` (`bwrap`). The bridge always runs agy inside it and does not run agy without it. Where unprivileged user namespaces are restricted, make sure bwrap can start (`install.py` checks).
 - Optional: `playwright` and Chromium to render Mermaid diagrams ("Mermaid diagrams" in [usage.en.md](usage.en.md)).
+
+## Supported systems
+
+**An Ubuntu-family system is recommended.** What is supported for now (x86_64):
+
+| System | Status | Dependencies installed for you |
+|---|---|---|
+| Ubuntu 26.04 | **Recommended.** Run and checked on a real machine | yes |
+| Rocky Linux 10 | Tested (installation and the test suite pass in an LXD container). **Not checked with SELinux enforcing, nor with the real `agy`** | yes |
+| Other Ubuntu releases, other Linux | not checked | no (it tells you what is missing; install it by hand) |
+| Arch, Gentoo, Alpine, macOS | no support planned | no |
+
+## Installing the required dependencies
+
+`install.py` checks for `bubblewrap`, `git` and Python's `venv` (on Ubuntu also the AppArmor profile for `bwrap`) and,
+**only when something is missing**, asks on the terminal and installs it (nothing already there is upgraded).
+
+- It uses [Cinc Client](https://cinc.sh/) (the community build of Chef; no license key) in local mode. Version and
+  SHA-256 are pinned in `tools/cinc_release.json`; the downloaded package is verified before it is installed. The
+  recipes are in `tools/chef/`.
+- Only this part uses root (`sudo`). Run `install.py` itself as a normal user.
+- Recipes run as root, so they are copied to the root-owned `/opt/agy-slack-bridge-chef` and run from there.
+- Without a terminal nothing is installed. `--install-deps` installs without asking; `--no-deps` neither checks nor
+  installs.
+- `agy` is not installed. Install it the official way and log in as the user that runs the bridge.
 
 ## 1. Install
 
@@ -30,6 +55,7 @@ permission model relies on must live where the agent cannot write (see
 | `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-sa-mcp.git`). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
 | `--gitleaks-version X.Y.Z` | install this version of gitleaks, used by the secret check on commits (replaces `~/.local/bin/gitleaks`) |
 | `--no-gitleaks` | neither check nor install gitleaks |
+| `--install-deps` / `--no-deps` | install missing required dependencies without asking / neither check nor install |
 | `--no-setup` | skip the final "run the project setup now?" prompt |
 | `--no-settings` | do not touch agy's `settings.json` / `hooks.json` / shared rules (`~/.gemini/config/rules/`) |
 | `--config-only` | leave the code alone; only set up the config dir and agy's settings |
@@ -163,7 +189,8 @@ To go back, install the previous version again and restart (it ignores `owner` a
 
 1. `systemctl --user disable --now agy-slack-bridge.service` and delete the unit file.
 2. Delete the install dir (`<prefix>`).
-3. Delete the config dir (it holds the tokens and the state DB; keep it if you want them).
+3. Delete the config dir (it holds the tokens and the state DB; keep it if you want them). If `install.py` installed
+   dependencies, also remove `/opt/agy-slack-bridge-chef` and Cinc Client (package `cinc`) if you do not need them.
 4. Remove what the bridge added to agy's settings: the install-dir / config-dir `deny` entries and
    each project's `trustedWorkspaces` in `settings.json`.
 5. The `agent-safety-rules.md` and `tool-usage-rules.md` links in `~/.gemini/config/rules/` (and, in projects not set up again since, links of the same names in `.agents/rules/`), and any bridge-created grants in each project's `permissionGrants`.

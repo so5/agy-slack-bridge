@@ -2,12 +2,36 @@
 
 ## 前提
 
-- Linux マシン（動作確認しているのは Linux + systemd のユーザーサービスです）。
-- Python 3.10 以上（`venv` つき）、`git`。
+- Linux マシン（`systemd` のユーザーサービスが使えるもの）。下の「対応する OS」を見てください。
+- Python 3.10 以上。`git`、`bubblewrap`、Python の `venv` は、足りなければ `install.py` が入れます（対応する OS のみ）。
 - `agy`（Antigravity CLI）がインストール済みで、**ブリッジを動かすユーザーでログイン済み**であること。
 - Slack ワークスペースと、作成した Slack アプリのトークン 2 つ（[slack-app.md](slack-app.md)）。
 - `bubblewrap`（`bwrap`）。ブリッジは agy を必ず bwrap の中で実行し、使えなければ実行しません。非特権のユーザー名前空間を制限している環境では、bwrap が起動できることを確認してください（`install.py` が確かめます）。
 - 任意: Mermaid 図の画像化に `playwright` と Chromium（[usage.md](usage.md) の「Mermaid diagrams」）。
+
+## 対応する OS
+
+**Ubuntu 系を推奨します。** いまのサポートの範囲は次のとおりです（x86_64）。
+
+| OS | 状態 | 依存の自動導入 |
+|---|---|---|
+| Ubuntu 26.04 | **推奨。** 実機で運用して確認している | する |
+| Rocky Linux 10 | テストはする（LXD コンテナで、インストールとテストが通ることを確認）。**SELinux が有効な状態と、実物の `agy` での動作は未確認** | する |
+| ほかの Ubuntu 系、ほかの Linux | 確認していない | しない（足りないものを表示するので、手で入れる） |
+| Arch、Gentoo、Alpine、macOS | 対応の予定はない | しない |
+
+## 必須の依存の導入
+
+`install.py` は、`bubblewrap`、`git`、Python の `venv`（Ubuntu では `bwrap` 用の AppArmor プロファイルも）を確かめ、
+**足りないときだけ**、端末で確かめてから入れます（入っているものの版は上げません）。
+
+- 導入には [Cinc Client](https://cinc.sh/)（Chef の community 版。ライセンスキー不要）をローカルモードで使います。
+  版と SHA-256 は `tools/cinc_release.json` に固定していて、ダウンロードしたパッケージは照合してから入れます。
+  レシピは `tools/chef/` にあります。
+- この部分だけ管理者権限（`sudo`）を使います。`install.py` 全体は、一般ユーザで実行してください。
+- レシピは root で動くので、root が持つ `/opt/agy-slack-bridge-chef` にコピーしてから実行します。
+- 端末でない場合は入れません。聞かずに入れるには `--install-deps`、確認も導入もしないなら `--no-deps`。
+- `agy` は入れません。公式の手順で入れて、ブリッジを動かすユーザーでログインしてください。
 
 ## 1. インストール
 
@@ -29,6 +53,7 @@ python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive]
 | `--with-google-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-mcp`）に入れる。`--google-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-sa-mcp.git`）を指定する。このインストール先と、google-mcp の設定ディレクトリ（既定 `~/.config/google-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
 | `--gitleaks-version X.Y.Z` | 機密情報のコミット検査に使う gitleaks を、この版にする（`~/.local/bin/gitleaks` を置き換える） |
 | `--no-gitleaks` | gitleaks を確認も導入もしない |
+| `--install-deps` / `--no-deps` | 足りない必須の依存を聞かずに入れる / 確認も導入もしない |
 | `--no-setup` | 最後の「続けてセットアップするか」の確認を出さない |
 | `--no-settings` | agy の `settings.json`・`hooks.json`・共通ルール（`~/.gemini/config/rules/`）を書き換えない |
 | `--config-only` | コードには触れず、設定ディレクトリと agy の設定だけ行う |
@@ -159,7 +184,8 @@ systemctl --user restart agy-slack-bridge.service
 
 1. `systemctl --user disable --now agy-slack-bridge.service` と、ユニットファイルの削除。
 2. インストール先（`<prefix>`）の削除。
-3. 設定ディレクトリの削除（トークンと状態 DB が含まれます。残したいなら残す）。
+3. 設定ディレクトリの削除（トークンと状態 DB が含まれます。残したいなら残す）。`install.py` が依存を入れた場合は、
+   `/opt/agy-slack-bridge-chef` と Cinc Client（パッケージ名 `cinc`）も、不要なら削除します。
 4. agy の設定から、ブリッジが足したものを削除: `settings.json` の `deny`（インストール先・設定
    ディレクトリに関するもの）と各プロジェクトの `trustedWorkspaces`。
 5. `~/.gemini/config/rules/` の `agent-safety-rules.md` と `tool-usage-rules.md`（リンク。以前のセットアップのままのプロジェクトは、`.agents/rules/` の同じ名前のリンクも）と、各プロジェクトの

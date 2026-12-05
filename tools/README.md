@@ -13,6 +13,7 @@ Slack ブリッジ経由で動かす agy プロジェクトに共通の、安全
 | `agy_settings.py` | agy の machine-wide な `settings.json` の読み書き(deny / trustedWorkspaces のみ)。install と setup が共有 |
 | `bridge_config.py` | `config.yaml` / `env` を、コメントを残したまま書き換える部品 |
 | `agent-safety-rules.md` | エージェント向けの行動規則(ブリッジ内部を調べる、拒否を別の方法で回避する、などは事前に許可を取る)。`tool-usage-rules.md` とともに `~/.gemini/config/rules/` にリンクされる |
+| `deps.py` | 必須の OS の依存の確認と導入(`install.py` が使う)。版とチェックサムは `cinc_release.json`、レシピは `chef/` |
 | `check_rules.py` | 共通ルールが置かれているか、agy が読んでいるか(`--ask-agy`)を確かめる |
 | `agy_acp.py` | `agy acp`(Agent Client Protocol)のクライアントと、許可の要求・MCP の設定・モデル ID の変換(`bridge.py` が使う) |
 | `access.py` | 利用者の制限(owner だけがいる非公開チャンネルでだけ反応する)の判定 |

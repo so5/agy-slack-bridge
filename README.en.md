@@ -61,8 +61,12 @@ agy always runs inside an OS sandbox (bubblewrap); where that is not available i
 
 ## Setup walkthrough
 
-**You need**: Linux with `systemd --user`, Python 3.10+ (with `venv`), `git`, **`bubblewrap` (`bwrap`)**, **`agy` logged in as the user who
-will run the bridge**, and a Slack workspace where you can create apps.
+**Supported systems**: **an Ubuntu-family system is recommended** (26.04 is what is checked). Rocky Linux 10 is
+tested ("Supported systems" in [docs/install.en.md](docs/install.en.md)).
+
+**You need**: Linux with `systemd --user`, Python 3.10+, **`agy` logged in as the user that runs the bridge**, and a
+Slack workspace where you may create an app. `git`, `bubblewrap` (`bwrap`) and Python's `venv` are installed during
+installation if missing (uses `sudo`).
 
 A human runs the setup from a terminal. The setup screen is in Japanese; each prompt below is quoted as
 shown, with its meaning. `[...]` in a prompt is the default: **Enter keeps it, `-` clears the value**.

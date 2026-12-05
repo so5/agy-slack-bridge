@@ -60,8 +60,12 @@ agy は、必ず OS の隔離（bubblewrap）の中で実行します。使え�
 
 ## セットアップ手順
 
-**必要なもの**: Linux（`systemd --user` が使えるもの）、Python 3.10 以上（`venv` つき）、`git`、
-**ブリッジを動かすユーザーでログイン済みの `agy`**、`bubblewrap`（`bwrap`）、Slack ワークスペース（アプリを作れる権限）。
+**対応する OS**: **Ubuntu 系を推奨**します（確認しているのは 26.04）。Rocky Linux 10 はテストはします
+（[docs/install.md](docs/install.md) の「対応する OS」）。
+
+**必要なもの**: `systemd --user` が使える Linux、Python 3.10 以上、**ブリッジを動かすユーザーでログイン済みの `agy`**、
+Slack ワークスペース（アプリを作れる権限）。`git`、`bubblewrap`（`bwrap`）、Python の `venv` は、足りなければ
+インストール時に入れます（`sudo` を使います）。
 
 セットアップは人間が端末で実行します。質問の `[...]` は既定値で、**Enter でそのまま進み、`-` で値を消せます**。
 再実行すると、現在の値が既定値として表示されます。

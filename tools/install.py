@@ -26,6 +26,9 @@ agy の deny ルールで読み書きを禁じる対象になります。
                      指定が無ければ、すでにある gitleaks は版に関わらず触らず、無いときだけ、端末で確かめて
                      固定の版(tools/gitleaks_release.json)を入れる。ダウンロードはチェックサムを確かめる。
   --no-gitleaks      gitleaks を確認も導入もしない。
+  --no-deps          必須の OS の依存(bubblewrap、git、Python の venv)を確認も導入もしない。
+  --install-deps     足りない依存を、聞かずに入れる(管理者権限を使う)。指定が無ければ、端末で確かめて
+                     から入れる。導入には Cinc Client を使う(tools/deps.py、tools/chef/)。
   --no-venv          venv の作成とパッケージのインストールを行わない。
   --no-config        設定ディレクトリを作らない。
   --config-only      インストール先には触れず、設定ディレクトリと settings.json だけ
@@ -68,6 +71,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_settings  # noqa: E402
 import commit_check  # noqa: E402
+import deps  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PREFIX = Path("~/.local/share/agy-slack-bridge").expanduser()
@@ -302,6 +306,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--google-mcp-src", default=GOOGLE_MCP_SRC_DEFAULT)
     ap.add_argument("--gitleaks-version")
     ap.add_argument("--no-gitleaks", action="store_true")
+    ap.add_argument("--no-deps", action="store_true")
+    ap.add_argument("--install-deps", action="store_true")
     ap.add_argument("--no-venv", action="store_true")
     ap.add_argument("--no-config", action="store_true")
     ap.add_argument("--config-only", action="store_true")
@@ -317,6 +323,13 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         print("  [注意] root で実行しているため、設定ディレクトリは作りません"
               "（通常ユーザーで `install.py --config-only` を実行してください）。")
         skip_config = True
+
+    if not args.config_only and not args.no_deps:
+        print("=== 必須の依存 ===")
+        interactive = input_fn is not input or sys.stdin.isatty()
+        left = deps.ensure(input_fn if interactive else None, args.install_deps)
+        if "Python の venv" in left and not args.no_venv:
+            sys.exit("エラー: Python の venv が無いと、インストールを続けられません。")
 
     if not args.config_only:
         print(f"=== インストール: {prefix} ===")
