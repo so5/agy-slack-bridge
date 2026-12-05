@@ -4,6 +4,8 @@ setup と /agy-setup は隔離の外で動くので、エージェントが置�
 プロジェクトの外(ブリッジの設定など)を読み書きしてしまう。ここでは、プロジェクトの直下から
 1 段ずつ、リンクをたどらずに開く。確かめた後で差し替えられても、たどらない。
 """
+import contextlib
+import contextvars
 import errno
 import os
 import secrets
@@ -13,6 +15,47 @@ from pathlib import Path
 
 class Unsafe(Exception):
     """プロジェクトの中のシンボリックリンクなどで、安全に扱えない。"""
+
+
+_JOURNAL: contextvars.ContextVar = contextvars.ContextVar("safe_files_journal", default=None)
+
+
+@contextlib.contextmanager
+def journal():
+    """この中(呼んだスレッドだけ)の write / remove を記録する。{root: {相対パス: 変更}}。変更は
+    {"before": 最初に書く直前の状態, "after": 最後に書いた状態, "tainted": 間に他の書き換えがあった}。
+    状態は (git のモード, 中身)。無ければ None。"""
+    changes: dict = {}
+    token = _JOURNAL.set(changes)
+    try:
+        yield changes
+    finally:
+        _JOURNAL.reset(token)
+
+
+def _state(dir_fd: int, name: str) -> "tuple[str, bytes] | None":
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        return "120000", os.fsencode(os.readlink(name, dir_fd=dir_fd))
+    if not stat.S_ISREG(info.st_mode):
+        return "?", b""
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd), "rb") as f:
+        return ("100755" if info.st_mode & 0o100 else "100644"), f.read()
+
+
+def _note(root: Path, rel, before, after) -> None:
+    changes = _JOURNAL.get()
+    if changes is None:
+        return
+    entry = changes.setdefault(Path(root), {}).get(Path(rel).as_posix())
+    if entry is None:
+        changes[Path(root)][Path(rel).as_posix()] = {"before": before, "after": after, "tainted": False}
+    else:
+        entry["tainted"] = entry["tainted"] or entry["after"] != before
+        entry["after"] = after
 
 
 def _parts(rel) -> "tuple[str, ...]":
@@ -86,6 +129,7 @@ def write(root: Path, rel, data: "str | bytes", mode: "int | None" = None) -> No
             old = None
         if old is not None and stat.S_ISDIR(old.st_mode):
             raise Unsafe(f"{root / rel} はディレクトリです")
+        before = _state(fd, name) if _JOURNAL.get() is not None else None
         tmp = f".{name}.{secrets.token_hex(6)}.tmp"
         handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd)
         try:
@@ -95,7 +139,9 @@ def write(root: Path, rel, data: "str | bytes", mode: "int | None" = None) -> No
                 if mode is not None:
                     os.fchmod(f.fileno(), mode)
                 f.write(data)
+                executable = os.fstat(f.fileno()).st_mode & 0o100
             os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            _note(root, rel, before, ("100755" if executable else "100644", data))
         except BaseException:
             try:
                 os.unlink(tmp, dir_fd=fd)
@@ -112,7 +158,9 @@ def remove(root: Path, rel) -> None:
     if fd is None:
         return
     try:
+        before = _state(fd, name) if _JOURNAL.get() is not None else None
         os.unlink(name, dir_fd=fd)
+        _note(root, rel, before, None)
     except FileNotFoundError:
         pass
     finally:

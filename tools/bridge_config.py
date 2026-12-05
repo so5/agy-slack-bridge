@@ -2,13 +2,40 @@
 (setup_agy_project.py が使う)。PyYAML の dump で全体を書き直すと、利用者が書いた
 コメントが消えるため、書き換える範囲(`channels:` 配下の 1 エントリ、env の 1 行)だけを
 置き換える。書き換えた結果は必ず読み戻して、意図した内容になっているか確かめる。"""
+import json
 import re
+from pathlib import Path
 
 import yaml
 
+DEFAULT_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
+# インストール先に、そのインストールが使う設定ディレクトリを書いておくファイル。インストール先の道具は、
+# 指定が無ければこれを使う(別の場所に入れた試験用の道具が、本番の設定を読み書きしないように)。
+INSTALL_RECORD = "install.json"
+
+
+def recorded_config_dir(prefix: Path) -> "Path | None":
+    try:
+        value = json.loads((prefix / INSTALL_RECORD).read_text(encoding="utf-8"))["config_dir"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return Path(value) if isinstance(value, str) and Path(value).is_absolute() else None
+
+
+def default_config_dir(prefix: Path) -> Path:
+    return recorded_config_dir(prefix) or DEFAULT_CONFIG_DIR
+
+
+def record_config_dir(prefix: Path, config_dir: Path) -> None:
+    path = prefix / INSTALL_RECORD
+    if path.exists() or path.is_symlink():
+        path.unlink()                                   # 0444 で置くので、書き直す時は消す
+    path.write_text(json.dumps({"config_dir": str(config_dir)}) + "\n", encoding="utf-8")
+    path.chmod(0o444)
+
 # bridge.py が読むチャンネル設定のキー(順序は書き出し順)。
 ENTRY_KEY_ORDER = ["project", "name", "display_name", "icon_emoji", "icon_url",
-                   "model", "effort", "permission_mode", "tools", "sandbox", "watched_config_files", "telemetry"]
+                   "model", "effort", "permission_mode", "auto_commit", "tools", "sandbox", "watched_config_files", "telemetry"]
 
 
 class ConfigEditError(Exception):

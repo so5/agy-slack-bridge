@@ -21,6 +21,9 @@
 # "-<effort>" appended when effort is set. agy's built-in "default-cli-project" cannot be used
 # (it belongs to the web UI).
 #
+# auto_commit (optional): true - setting files /agy-setup changes (.agents/, .gitignore) are committed
+# without asking (only the bridge's own changes). Set for new projects by /agy-setup.
+#
 # permission_mode (optional): "ask" (default) - agy asks with permission buttons, and waits - or
 # "relaxed" - agy runs with --dangerously-skip-permissions; neither prompts nor deny rules apply
 # and the only boundary is the sandbox. agy ALWAYS runs inside bubblewrap in both modes.

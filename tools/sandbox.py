@@ -72,6 +72,22 @@ def _overlaps(a: Path, b: Path) -> bool:
     return _within(a, b) or _within(b, a)
 
 
+def visible(path: "Path | str", home: "Path | None" = None) -> bool:
+    """ホームの下にあるもののうち、設定を足さなくても隔離の中から見えるのは ~/.local/bin だけ。
+    ホームの外は見える(リンクは、たどった先で確かめる)。"""
+    home = Path(os.path.realpath(home or Path.home()))
+    real = Path(os.path.realpath(path))
+    return not _within(real, home) or _within(real, home / ".local" / "bin")
+
+
+def search_path(env_path: "str | None" = None, home: "Path | None" = None) -> str:
+    """隔離の中の PATH: ブリッジの PATH に、~/.local/bin を足したもの(後ろに。システムのものが先)。"""
+    value = env_path if env_path is not None else os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    local = str((home or Path.home()) / ".local" / "bin")
+    parts = [p for p in value.split(os.pathsep) if p]
+    return os.pathsep.join(parts if local in parts else [*parts, local])
+
+
 def _forms(path: Path) -> "set[Path]":
     return {Path(os.path.abspath(path)), Path(os.path.realpath(path))}
 
@@ -237,6 +253,7 @@ def build(root: "Path | None", cfg: "dict | None", *, home: Path, uid: int, pref
             argv += ["--ro-bind-try", str(mounts_webm), str(mounts_webm)]
     for name in UNSET_ENV:
         argv += ["--unsetenv", name]
+    argv += ["--setenv", "PATH", search_path(home=home)]
     argv += ["--unshare-pid", "--die-with-parent", "--chdir", str(chdir)]
     return argv
 

@@ -22,6 +22,12 @@
       "platforms": ["ubuntu"],
       "packages": "Playwright と Chromium・WebKit（/opt/agy-tools/playwright）、ブラウザが使うライブラリ、fonts-noto-cjk",
       "check": {"paths": ["/opt/agy-tools/playwright/python", "/opt/agy-tools/playwright/browsers"]},
+      "alternatives": [
+        {"python_modules": ["playwright"], "env_dirs": ["PLAYWRIGHT_BROWSERS_PATH"],
+         "usage": "このマシンに入っている Playwright を、システムの `python3` で使う（ブラウザは `PLAYWRIGHT_BROWSERS_PATH` にある。`playwright install` はしない）"},
+        {"commands": ["playwright"], "env_dirs": ["PLAYWRIGHT_BROWSERS_PATH"],
+         "usage": "このマシンの `playwright` コマンドを使う（ブラウザは `PLAYWRIGHT_BROWSERS_PATH` にある。`playwright install` はしない）"}
+      ],
       "usage": "Playwright を使うスクリプトは `/opt/agy-tools/playwright/python <スクリプト>` で実行する（ブラウザは導入済み。`playwright install` はしない）"
     }
   }

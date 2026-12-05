@@ -69,7 +69,9 @@ def env(tmp_path, monkeypatch):
             "projectResources": {"resources": [{"folderUri": f"file://{target_dir}"}]}}))
 
     monkeypatch.setattr(setup_core, "register_agy_project", fake_register)
-    monkeypatch.setattr(setup, "fetch_agy_models", lambda *_: [("m1", "Model 1"), ("gemini-x", "Gemini X")])
+    monkeypatch.setattr(setup, "fetch_agy_models", lambda *_: [
+        ("m1-high", "Model 1 (High)"), ("m1-low", "Model 1 (Low)"),
+        ("gemini-x-high", "Gemini X (High)"), ("gemini-x-low", "Gemini X (Low)")])
     return type("Env", (), dict(tmp=tmp_path, gemini=gemini, prefix=prefix, cfg=cfg,
                                 target=target, registered=registered))
 
@@ -263,7 +265,7 @@ def test_channel_mapping_written_with_project_id_and_all_fields(env):
 
 
 def test_channel_prompts_reject_bad_values_then_accept(env):
-    ask = Scripted({"任意の項目": "y", "チャンネル ID": ["nope", "C0TEST123"], "effort": ["extreme", "low"],
+    ask = Scripted({"任意の項目": "y", "チャンネル ID": ["nope", "C0TEST123"], "モデル": "2", "effort": ["extreme", "low"],
                     "アイコン絵文字": ["bad name", "abacus"]})
     run(env, ask)
     e = channels(env)["C0TEST123"]
@@ -492,7 +494,7 @@ def test_configured_project_lists_every_unset_optional_item(env, capsys):
     out = _status(env, capsys)
     assert "[利用可能]" in out and "Slack: C0TEST123" in out
     optional = [l for l in out.splitlines() if "未設定（任意）" in l][0]
-    for item in ("Google（Drive・ドキュメント等）", "認証情報", "表示名", "アイコン", "モデル", "effort"):
+    for item in ("Google（Drive・ドキュメント等）", "認証情報", "表示名", "アイコン", "モデル"):
         assert item in optional
 
 

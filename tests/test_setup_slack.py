@@ -6,6 +6,7 @@ import subprocess
 import pytest
 import yaml
 
+import agy_models
 import agy_settings
 import bridge
 import claim
@@ -23,6 +24,7 @@ ADMIN, WORK, PUBLIC = "C0ADMIN", "C0WORK", "C0PUBLIC"
 class Slack:
     def __init__(self):
         self.posts, self.updates, self.views, self.created, self.invited = [], [], [], [], []
+        self.updated_views = []
         self.members = {ADMIN: [OWNER, SELF], WORK: [OWNER, SELF], PUBLIC: [OWNER, SELF]}
 
     def conversations_info(self, channel):
@@ -50,6 +52,10 @@ class Slack:
 
     def views_open(self, trigger_id, view):
         self.views.append(view)
+        return {"view": {"id": f"V{len(self.views)}"}}
+
+    def views_update(self, view_id, view, hash=None):
+        self.updated_views.append(view)
 
     def said(self, channel):
         return "\n".join(p["text"] for p in self.posts if p["channel"] == channel)
@@ -200,10 +206,10 @@ def test_new_makes_a_channel_a_directory_and_the_mapping(world):
     assert world.slack.created == [("demo", True)] and world.slack.invited == [("C0NEW0", OWNER)]
     assert world.registered == [world.root / "demo"]
     assert world.channels()["C0NEW0"] == {"project": "id-demo", "display_name": "Demo",
-                                          "icon_emoji": ":robot_face:", "effort": "high"}
+                                          "icon_emoji": ":robot_face:", "auto_commit": True}
     assert "C0NEW0" in world.bridge.channel_map
     assert "scratch/" in (world.root / "demo/.gitignore").read_text()
-    assert "対応づけました" in world.slack.said("C0NEW0") and "新しいプロジェクト demo" in world.slack.said(ADMIN)
+    assert f"<@{SELF}> にメンション" in world.slack.said("C0NEW0") and "新しいプロジェクト demo" in world.slack.said(ADMIN)
     assert world.submit(world.menu("new"), name="demo", effort="-")["errors"]["name"]       # exists now
 
 
@@ -358,3 +364,215 @@ def test_the_bridge_registers_the_command_under_its_configured_name(world):
     registered[("command", "/agy-setup-test")](lambda: acked.append(1),
                                                {"user_id": OTHER, "channel_id": ADMIN}, lambda **kw: None)
     assert acked == [1]
+
+
+# --- models ------------------------------------------------------------------------------------
+
+MODELS = [("pro-high", "Pro (High)"), ("pro-low", "Pro (Low)"), ("flash-medium", "Flash Medium"),
+          ("flash-high", "Flash High"), ("orchestrator", "Orchestrator"), ("both", "Both"), ("both-high", "Both (high)")]
+
+
+def _blocks(view):
+    return {b["block_id"]: b for b in view["blocks"] if "block_id" in b}
+
+
+def _choices(block):
+    return [o["value"] for o in block["element"]["options"]]
+
+
+def test_models_are_listed_without_the_effort_suffix():
+    known = agy_models.families(MODELS)
+    assert list(known) == ["pro", "flash", "orchestrator", "both"]
+    assert known["pro"] == {"label": "Pro", "efforts": ["low", "high"], "plain": False}
+    assert known["flash"]["label"] == "Flash" and known["orchestrator"]["efforts"] == [] and known["both"]["plain"]
+    assert agy_models.normalize("pro-high", None, known) == ("pro", "high")
+    assert agy_models.normalize("pro-high", "low", known) == ("pro", "low")
+    assert agy_models.normalize("typed-high", None, known) == ("typed-high", None)
+    assert [agy_models.default_effort(known[m]) for m in known] == ["low", "medium", None, None]
+
+
+def test_the_effort_choices_follow_the_chosen_model(mapped):
+    world = mapped
+    agy_models.save_cache(world.cfg, MODELS)
+    world.setup._write_entry(WORK, model="pro-high")
+    world.bridge.reload_config()
+    blocks = _blocks(world.channel_op(WORK, "look"))
+    assert _choices(blocks["model"]) == ["-", "pro", "flash", "orchestrator", "both"] and blocks["model"]["dispatch_action"]
+    assert blocks["model"]["element"]["initial_option"]["value"] == "pro"
+    assert _choices(blocks["effort:pro"]) == ["low", "high"]
+    assert blocks["effort:pro"]["element"]["initial_option"]["value"] == "high"
+    view = world.channel_op(WORK, "look")
+    for model, efforts in (("flash", ["medium", "high"]), ("both", ["-", "high"]), ("orchestrator", None), ("-", None)):
+        state = {"values": {"model": {"setup_model": {"type": "static_select", "selected_option": {"value": model}}}}}
+        world.setup.handle_model({"user": {"id": OWNER}, "view": {**view, "id": "V1", "hash": "h", "state": state}})
+        shown = _blocks(world.slack.updated_views[-1])
+        extra = [k for k in shown if k.startswith("effort")]
+        assert extra == ([f"effort:{model}"] if efforts else [])
+        assert not efforts or _choices(shown[extra[0]]) == efforts
+    before = len(world.slack.updated_views)
+    world.setup.handle_model({"user": {"id": OTHER}, "view": {**view, "id": "V1", "state": {"values": {}}}})
+    assert len(world.slack.updated_views) == before
+
+    def save(**values):
+        world.submit(world.channel_op(WORK, "look"), display_name="", icon_emoji="", **values)
+        entry = world.channels()[WORK]
+        return entry.get("model"), entry.get("effort")
+    assert save(model="flash", **{"effort:flash": "high"}) == ("flash", "high")
+    assert save(model="flash", **{"effort:pro": "low"}) == ("flash", "medium")      # sent before the field changed
+    assert save(model="orchestrator") == ("orchestrator", None)
+    assert save(model="-", **{"effort:flash": "high"}) == (None, None)
+
+
+def test_the_first_dialog_waits_for_the_model_list(mapped, monkeypatch):
+    world = mapped
+    monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: [])
+    world.setup._write_entry(WORK, model="pro", effort="high")
+    world.bridge.reload_config()
+    pick = world.menu("pick")
+    state = {"values": {k: {"v": {"type": "plain_text_input", "value": v}} for k, v in {"target": WORK, "op": "look"}.items()}}
+    response, job = world.setup.handle_view({"user": {"id": OWNER}, "view": {**pick, "id": "V2", "state": state}})
+    assert "読み込んでいます" in json.dumps(response["view"], ensure_ascii=False) and job
+    monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: MODELS)
+    job()
+    assert "effort:pro" in _blocks(world.slack.updated_views[-1])
+    (world.cfg / agy_models.CACHE_NAME).unlink()
+    world.submit(response["view"], display_name="N", icon_emoji="")                  # sent while still loading
+    entry = world.channels()[WORK]
+    assert (entry["display_name"], entry["model"], entry["effort"]) == ("N", "pro", "high")
+    world.command("new")
+    assert "読み込んでいます" in json.dumps(world.slack.views[-1], ensure_ascii=False)
+
+
+# --- mapping with a new channel, automatic commits -----------------------------------------------
+
+def _git(folder, *args):
+    return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, check=True).stdout
+
+
+def test_mapping_can_make_the_channel_and_a_fresh_repository_commits_by_itself(world):
+    folder = world.tmp / "plain"
+    folder.mkdir()
+    world.project("My Plain.Project", folder)
+    view = world.menu("map")
+    confirm = world.submit(view, project="id-My Plain.Project", how="new", name="")["view"]
+    assert "#my-plain-project" in confirm["blocks"][0]["text"]["text"] and world.slack.created == []
+    world.submit(confirm)
+    assert world.slack.created == [("my-plain-project", True)] and world.slack.invited == [("C0NEW0", OWNER)]
+    assert world.channels()["C0NEW0"] == {"project": "id-My Plain.Project", "auto_commit": True}
+    assert _git(folder, "status", "--porcelain") == "" and not [p for p in world.slack.posts if p.get("blocks")]
+    world.project("日本語", world.tmp / "plain")
+    assert "name" in world.submit(world.menu("map"), project="id-日本語", how="new", name="")["errors"]
+
+
+@pytest.fixture
+def automatic(mapped):
+    world = mapped
+    (world.folder / ".gitignore").write_text("*.pyc\n")
+    _git(world.folder, "add", "-A")
+    _git(world.folder, "commit", "-qm", "start")
+    world.submit(world.channel_op(WORK, "autocommit"), auto="on")
+    assert world.channels()[WORK]["auto_commit"] is True and "permission_mode" not in world.channels()[WORK]
+    world.slack.posts.clear()
+
+    def job(act):
+        world.setup._job("test", lambda: (act(), {"folder": world.folder})[1])()
+    world.job = job
+    world.buttons = lambda: [p for p in world.slack.posts if p.get("blocks")]
+    return world
+
+
+def test_only_the_bridges_change_is_committed(automatic):
+    world, folder = automatic, automatic.folder
+    lines = "".join(f"line {i}\n" for i in range(20))
+    (folder / ".gitignore").write_text(lines)
+    _git(folder, "commit", "-qam", "lines")
+    (folder / ".gitignore").write_text("mine\n" + lines)                       # a person's change, not committed
+    (folder / ".agents/rules").mkdir(parents=True, exist_ok=True)
+    (folder / ".agents/rules/mine.md").write_text("by the agent\n")
+    (folder / "work.txt").write_text("staged by a person\n")
+    _git(folder, "add", "work.txt")
+
+    def act():
+        setup_core.put(folder, ".gitignore", "mine\n" + lines + "ours/\n")
+        setup_core.put(folder, ".agents/rules/tools.md", "tools\n")
+    world.job(act)
+    assert _git(folder, "show", "HEAD:.gitignore") == lines + "ours/\n"
+    assert _git(folder, "show", "HEAD:.agents/rules/tools.md") == "tools\n"
+    assert (folder / ".gitignore").read_text() == "mine\n" + lines + "ours/\n"
+    assert sorted(_git(folder, "status", "--porcelain", "-uall").splitlines()) == \
+        [" M .gitignore", "?? .agents/rules/mine.md", "A  work.txt"]
+    assert not world.buttons() and "[コミット]" in world.slack.said(ADMIN)
+    world.job(lambda: setup_core.drop(folder, ".agents/rules/tools.md"))
+    assert "tools.md" not in _git(folder, "ls-tree", "-r", "--name-only", "HEAD")
+
+
+def test_what_cannot_be_separated_gets_the_button(automatic):
+    world, folder = automatic, automatic.folder
+    (folder / ".gitignore").write_text("changed by a person\n")                 # the same place
+    (folder / ".agents/rules").mkdir(parents=True, exist_ok=True)
+    (folder / ".agents/rules/other.md").write_text("not ours\n")
+    head = _git(folder, "rev-parse", "HEAD")
+    world.job(lambda: setup_core.put(folder, ".gitignore", "changed by the bridge\n"))
+    assert _git(folder, "rev-parse", "HEAD") == head
+    post, = world.buttons()
+    value = post["blocks"][-1]["elements"][0]["value"]
+    assert json.loads(value)["paths"] == [".gitignore"]
+    world.setup.handle_commit({"channel": {"id": ADMIN}, "user": {"id": OWNER}, "actions": [{"value": value}]})()
+    assert _git(folder, "status", "--porcelain", "-uall").splitlines() == ["?? .agents/rules/other.md"]
+
+
+def test_a_failing_commit_hook_still_stops_the_automatic_commit(automatic):
+    world, folder = automatic, automatic.folder
+    hook = folder / ".git/hooks/pre-commit"
+    hook.unlink(missing_ok=True)
+    hook.write_text("#!/bin/sh\ngit diff --cached --name-only > .git/checked\nexit 1\n")
+    hook.chmod(0o755)
+    head = _git(folder, "rev-parse", "HEAD")
+    world.job(lambda: setup_core.put(folder, ".agents/rules/tools.md", "tools\n"))
+    assert _git(folder, "rev-parse", "HEAD") == head and len(world.buttons()) == 1
+    assert (folder / ".git/checked").read_text() == ".agents/rules/tools.md\n"
+    assert not list((folder / ".git").glob("agy-bridge-index.*"))
+
+
+# --- finding tools that are already there --------------------------------------------------------
+
+def test_a_tool_that_is_already_usable_counts_as_installed(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    local, hidden, system = home / ".local/bin", home / "venv/bin", tmp_path / "system"
+    for directory in (local, hidden, system):
+        directory.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{hidden}:{system}")
+
+    def make(directory, name, shebang="#!/bin/sh"):
+        (directory / name).write_text(shebang + "\n")
+        (directory / name).chmod(0o755)
+    make(system, "insystem")
+    make(local, "inlocal")
+    make(hidden, "inhome")
+    make(local, "pointing", f"#!{hidden}/python")
+    (local / "linked").symlink_to(hidden / "inhome")
+    found = {n: tool_catalog.usable(n) for n in ("insystem", "inlocal", "inhome", "pointing", "linked", "absent")}
+    assert found == {"insystem": True, "inlocal": True, "inhome": False, "pointing": False, "linked": False,
+                     "absent": False}
+
+
+def test_playwright_installed_elsewhere_needs_browsers_the_sandbox_can_see(tmp_path, monkeypatch):
+    entry = tool_catalog.read(tool_catalog.deps.CHEF_SOURCE / "tool_catalog.json")["playwright"]
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    entry = {**entry, "check": {"paths": [str(tmp_path / "no-recipe")]}}
+    ok = lambda *a, **k: subprocess.CompletedProcess(a, 0)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    assert tool_catalog.found_usage(entry, run=ok) is None
+    for directory, usable in ((tmp_path / "home/.cache/ms-playwright", False), (tmp_path / "browsers", True)):
+        directory.mkdir(parents=True)
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(directory))
+        usage = tool_catalog.found_usage(entry, run=ok)
+        assert bool(usage) is usable
+    assert "システム" in usage and "agy-tools" not in usage
+
+
+def test_a_failed_install_shows_only_the_reason():
+    output = "\n".join(["noise"] * 40 + ["ERROR: apt_package[x] had an error", "E: Unable to locate package x"] + ["more"] * 9)
+    assert tool_catalog.failure_excerpt(output) == "ERROR: apt_package[x] had an error\nE: Unable to locate package x"
+    assert tool_catalog.failure_excerpt("a\nb") == "a\nb"

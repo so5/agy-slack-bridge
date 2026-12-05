@@ -74,7 +74,19 @@ Changing the Calendar/Mail write permission changes the permissions of every pro
 install (the confirmation lists them). An install with `--no-settings` leaves `~/.gemini` alone (project setup still
 changes it).
 
-## 1. Install
+## The order
+
+**1. Create the Slack app → 2. Install → 3. Start → 4. Register and set up from Slack.** Setting up a project on the
+machine (5) is only for registering credentials and the like, or for doing without Slack.
+
+## 1. Create the Slack app
+
+Following [slack-app.en.md](slack-app.en.md):
+
+1. Create the app from the bundled manifest and note the App token (`xapp-…`) and the Bot token (`xoxb-…`).
+2. Create a private channel with just you and the bot, to be the **management channel**, and `/invite` the bot there.
+
+## 2. Install
 
 Run this one line **as the user that runs the bridge**:
 
@@ -103,6 +115,9 @@ sh install.sh --with-gdrive
   permission model relies on must live where the agent cannot write (see
   [tools/README.en.md](../tools/README.en.md)).
 - The installed version is in `<prefix>/release.json`.
+- The config directory it uses is in `<prefix>/install.json`. The tools in the install directory (`setup_agy_project.py`,
+  `check_channels.py`) and a reinstall without `--config-dir` use the recorded one (so that the tools of a trial install
+  elsewhere do not touch the production config).
 
 Options of `install.sh` only:
 
@@ -164,35 +179,6 @@ To prepare the tool installer too, as your normal user: `sh install.sh --prefix 
 
 Run the second line as your normal user (so the config goes to your home, not root's).
 
-## 2. Set up a project
-
-**Normally this is done from Slack, with `/agy-setup` in the management channel, after starting the bridge** ("Setting up
-from Slack" in [usage.en.md](usage.en.md)). Registering credentials and Google keys / tokens, or doing without Slack, is
-done on a terminal as follows.
-
-```sh
-<prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [<path-to-project>]
-```
-
-Interactive; a human runs it from a terminal (the agent must not run it).
-
-A project-list menu opens: choose the project to set up, or create a new one. Choosing "Set up everything" in the
-project menu asks the following in order (the settings installing needs are `t` in the list menu). With `--all` it runs everything
-in order without showing the menu.
-
-1. Picks the target (choose from the projects agy already knows, or enter a new directory path).
-   A directory that is not a git repository gets `git init` (git is mandatory), and the files setup created (`.agents/`, `.gitignore`) are committed there. An existing repository is never committed to without asking: if files are uncommitted it asks whether to commit them (default Yes; only those files are committed; on No it prints the command to run later). If a `.gitignore` exists, `scratch/` and `inbox/` (where Slack attachments are saved) are added to it (left alone if already mentioned).
-2. Registers it with agy (`agy --new-project`, one model call) if needed.
-3. Sets up the shared rules and trustedWorkspaces. The shared rules are placed in `~/.gemini/config/rules/` if missing, and links an earlier setup put in the project's `.agents/rules/` (agy does not read them) are removed. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
-   It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
-4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
-5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
-6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
-   server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
-
-It is idempotent: the current values are the defaults (Enter keeps, `-` clears), so changing or
-repairing a setup is the same command. Details in [tools/README.en.md](../tools/README.en.md).
-
 ## 3. Start
 
 ```sh
@@ -221,7 +207,43 @@ Under systemd:
 - If a credential command (`aws`, `op`, ...) lives outside `PATH`, write its absolute path or add
   `Environment=PATH=...` to the unit.
 
-## 4. Check that it works
+## 4. Register and set up from Slack
+
+1. In the management channel, run the `/agy-setup claim <code>` shown at the end of the installation. Whoever runs it
+   becomes the **owner** (the one person who may instruct the bridge), and that channel the management channel. If the
+   code expired, make a new one with `<prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py --claim-code`.
+2. Run `/agy-setup` there to get a project ready (a new one, or mapping an agy project you already have; both can
+   create the channel. "Setting up from Slack" in [usage.en.md](usage.en.md)).
+
+## 5. Setting up a project on the machine (credentials, or without Slack)
+
+**Normally this is done from Slack, as in 4 above.** Registering credentials and Google keys / tokens, or doing without
+Slack, is done on a terminal as follows.
+
+```sh
+<prefix>/.venv/bin/python <prefix>/tools/setup_agy_project.py [<path-to-project>]
+```
+
+Interactive; a human runs it from a terminal (the agent must not run it).
+
+A project-list menu opens: choose the project to set up, or create a new one. Choosing "Set up everything" in the
+project menu asks the following in order (the settings installing needs are `t` in the list menu). With `--all` it runs everything
+in order without showing the menu.
+
+1. Picks the target (choose from the projects agy already knows, or enter a new directory path).
+   A directory that is not a git repository gets `git init` (git is mandatory), and the files setup created (`.agents/`, `.gitignore`) are committed there. An existing repository is never committed to without asking: if files are uncommitted it asks whether to commit them (default Yes; only those files are committed; on No it prints the command to run later). If a `.gitignore` exists, `scratch/` and `inbox/` (where Slack attachments are saved) are added to it (left alone if already mentioned).
+2. Registers it with agy (`agy --new-project`, one model call) if needed.
+3. Sets up the shared rules and trustedWorkspaces. The shared rules are placed in `~/.gemini/config/rules/` if missing, and links an earlier setup put in the project's `.agents/rules/` (agy does not read them) are removed. It also adds deny rules against writing the project's `.agents/mcp_config.json` and `.agents/hooks.json` (MCP server and hook configuration), even when the files do not exist yet: if the agent could write them, a command would start in the next session without approval. Existing projects pick this up when setup is run again.
+   It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
+4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
+5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
+6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
+   server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
+
+It is idempotent: the current values are the defaults (Enter keeps, `-` clears), so changing or
+repairing a setup is the same command. Details in [tools/README.en.md](../tools/README.en.md).
+
+## 6. Check that it works
 
 1. In a channel the bot was invited to, **mention** it: `@agy hello`. A new top-level message
    needs the mention.
@@ -229,14 +251,14 @@ Under systemd:
 3. When agy asks for permission with buttons, answer as described under "Tool permissions" in [usage.en.md](usage.en.md).
    Expect many of them at first.
 
-## 5. Day-to-day
+## 7. Day-to-day
 
 - Changes to `config.yaml` apply without a restart. Restart after changing `env` or `setup_command`:
   `systemctl --user restart agy-slack-bridge.service`
 - Adding a project: `/agy-setup` in the management channel (or run `setup_agy_project.py` again).
 - Permission buttons work in Slack. To change models or permanent grants, edit `config.yaml` and the project's permission file ([usage.en.md](usage.en.md)).
 
-## 6. Upgrade
+## 8. Upgrade
 
 ```sh
 curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --no-setup [same options as when installing]      # root install: see above
@@ -255,7 +277,7 @@ From a version that called agy with `-p` (including the earlier published `maste
    If the Bot token changed, update `env`.
 2. **`config.yaml`:** add `owner: U…` (your user ID) at the top level, and `allowed_bots` for channels with other bots.
    Map channels using `project: default-cli-project` to another project.
-3. Run the line of "1. Install" with the same options as before (missing `bubblewrap` and the like are installed after
+3. Run the line of "2. Install" with the same options as before (missing `bubblewrap` and the like are installed after
    asking).
 4. **Run each project's setup again** (`setup_agy_project.py`: new deny rules, the commit check, removal of retired
    hooks and of rule links agy never read).
@@ -278,7 +300,7 @@ version has not been checked.
 
 From an intermediate M3.5 version (owner already set), do steps 1, 3, 4 and 6.
 
-## 7. Uninstall
+## 9. Uninstall
 
 1. `systemctl --user disable --now agy-slack-bridge.service` and delete the unit file.
 2. Delete the install dir (`<prefix>`).

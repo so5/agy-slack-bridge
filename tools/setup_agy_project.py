@@ -29,7 +29,8 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
                            まだのものだけを聞く(install.py が呼ぶ)。
     --prefix DIR           インストール先(既定: このスクリプトの2つ上)。
     --bridge-config-dir DIR
-                           ブリッジの設定ディレクトリ(既定: ~/.config/agy-slack-bridge)。
+                           ブリッジの設定ディレクトリ(既定: インストール先に記録されたもの。無ければ
+                           ~/.config/agy-slack-bridge)。
 
 このコマンドが行うこと:
   1. 対象ディレクトリの用意(無ければ作成。git 管理は必須なので、git リポジトリでなければ
@@ -521,8 +522,9 @@ def _set_or_pop(entry: dict, key: str, value) -> None:
 
 
 def configure_channel(ask: Prompter, config_path: Path, project_id: str, project_name: str,
-                      options: "str | bool | None" = None) -> None:
-    """options: None = 任意の項目を設定するか聞く（y なら全グループ）/ False = 任意の項目は聞かない /
+                      options: "str | bool | None" = None, inited: bool = False) -> None:
+    """`inited`: このセットアップが `git init` したプロジェクト(設定のファイルを自動でコミットする)。
+    options: None = 任意の項目を設定するか聞く（y なら全グループ）/ False = 任意の項目は聞かない /
     CHANNEL_GROUPS のキー = そのグループだけを、対応づけ済みのチャンネルに設定する。"""
     if not config_path.exists():
         print(f"  [スキップ] 設定ファイル {config_path} がないので、設定できません。先に install.py を実行してください")
@@ -549,6 +551,8 @@ def configure_channel(ask: Prompter, config_path: Path, project_id: str, project
                           default=False):
             return
     entry["project"] = project_id
+    if inited:
+        entry.setdefault("auto_commit", True)
     if isinstance(options, str):
         CHANNEL_GROUPS[options][0](ask, entry, config_path.parent)
     elif options is None and ask.yes_no(
@@ -575,7 +579,7 @@ def fetch_agy_models(config_dir: Path) -> "list[tuple[str, str]]":
 
 
 def ask_model(ask: Prompter, current: "str | None", config_dir: Path) -> "str | None":
-    """agy のモデル一覧から選ばせる。None は「指定しない」。一覧を取れないときは ID を直接入力。"""
+    """agy のモデル一覧(effort を除いたもの)から選ばせる。None は「指定しない」。一覧を取れないときは ID を直接入力。"""
     if _models_prefetch is not None and _models_prefetch.is_alive():
         print("  agy のモデル一覧を取得しています...")
         _models_prefetch.join()
@@ -583,8 +587,9 @@ def ask_model(ask: Prompter, current: "str | None", config_dir: Path) -> "str | 
     if not models:
         print("  [警告] モデル一覧を取得できませんでした。ID を直接入力してください")
         return ask.text("モデル ID", default=current)
-    options = [(str(i), f"{mid}  {label}") for i, (mid, label) in enumerate(models, 1)]
-    ids = [mid for mid, _ in models]
+    known = agy_models.families(models)
+    ids = list(known)
+    options = [(str(i), f"{mid}  {known[mid]['label']}") for i, mid in enumerate(ids, 1)]
     if current and current not in ids:
         options.append(("c", f"現在の設定のまま（{current}）"))
     options.append(("-", "指定しない（agy の既定）"))
@@ -608,10 +613,28 @@ def _ask_appearance(ask: Prompter, entry: dict, config_dir: Path) -> None:
                                                 validate=_validate_url))
 
 
+def ask_effort(ask: Prompter, family: dict, current: "str | None") -> "str | None":
+    """そのモデルにある effort から選ばせる。無いモデルは聞かない。"""
+    if not family["efforts"]:
+        return None
+    options = [(e, e) for e in family["efforts"]] + ([("-", "指定しない")] if family["plain"] else [])
+    default = current if current in family["efforts"] else (agy_models.default_effort(family) or "-")
+    key = choose(ask, "effort", options, default, prompt="effort")
+    return None if key in (None, "-") else key
+
+
 def _ask_model_effort(ask: Prompter, entry: dict, config_dir: Path) -> None:
-    _set_or_pop(entry, "model", ask_model(ask, entry.get("model"), config_dir))
-    _set_or_pop(entry, "effort", ask.text(f"effort（{' / '.join(EFFORTS)}）", default=entry.get("effort"),
-                                          validate=_validate_effort))
+    known = agy_models.families(fetch_agy_models(config_dir))
+    current, effort = agy_models.normalize(entry.get("model"), entry.get("effort"), known)
+    model = ask_model(ask, current, config_dir)
+    _set_or_pop(entry, "model", model)
+    if model is None:                              # agy の既定のモデル: effort も指定しない
+        entry.pop("effort", None)
+    elif model in known:
+        _set_or_pop(entry, "effort", ask_effort(ask, known[model], effort))
+    else:                                          # 一覧に無い(直接入力した)モデル
+        _set_or_pop(entry, "effort", ask.text(f"effort（{' / '.join(EFFORTS)}）", default=effort,
+                                              validate=_validate_effort))
 
 
 # 任意項目のグループ: メニューの項目 4〜5。(質問する関数, 設定済みと見なすキー)
@@ -1051,7 +1074,8 @@ class Session:
         names = {"appearance": ("チャンネルの見た目", "4)"), "model": ("チャンネルのモデル", "5)")}
         name, key = names.get(options, ("Slack チャンネルの設定", "3)"))
         with operation(name, redo=f"プロジェクトのメニューの {key}"):
-            configure_channel(self.ask, self.config_dir / "config.yaml", self.project_id, self.project_name, options)
+            configure_channel(self.ask, self.config_dir / "config.yaml", self.project_id, self.project_name, options,
+                              inited=self.git_inited)
 
     @operation_method("インストール時の設定", redo="プロジェクトの一覧の t)")
     def tokens(self) -> None:
@@ -1261,13 +1285,17 @@ def main(argv: "list[str] | None" = None, ask: "Prompter | None" = None) -> None
     ap.add_argument("target", nargs="?", help="セットアップするプロジェクトのディレクトリ"
                     "（省略すると、登録済みのプロジェクトから選ぶか、パスを入力する）")
     ap.add_argument("--prefix", type=Path, default=HERE.parent)
-    ap.add_argument("--bridge-config-dir", type=Path, default=DEFAULT_BRIDGE_CONFIG_DIR)
+    ap.add_argument("--bridge-config-dir", type=Path,
+                    help="省略すると、インストール先に記録された設定ディレクトリ")
     ap.add_argument("--all", action="store_true", help="メニューを出さず、全部の段階を順に実行して終わる")
     ap.add_argument("--initial", action="store_true",
                     help="インストール時に要る設定（Slack のトークン）が、まだなら聞いて終わる")
     ap.add_argument("--claim-code", action="store_true",
                     help="owner と管理チャンネルを Slack から登録するためのコードを発行して終わる")
     args = ap.parse_args(argv)
+    if args.bridge_config_dir is None:
+        args.bridge_config_dir = bridge_config.default_config_dir(args.prefix.expanduser())
+    print(f"設定ディレクトリ: {args.bridge_config_dir.expanduser()}")
 
     if args.claim_code:
         config_dir = args.bridge_config_dir.expanduser().resolve()

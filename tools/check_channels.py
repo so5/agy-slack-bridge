@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import access  # noqa: E402
 import bridge_config  # noqa: E402
 
-DEFAULT_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
 
 
 def check(client, cfg: dict, owner: "str | None" = None, out=print) -> bool:
@@ -40,12 +39,14 @@ def check(client, cfg: dict, owner: "str | None" = None, out=print) -> bool:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bridge-config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
+    ap.add_argument("--bridge-config-dir", type=Path,
+                    default=bridge_config.default_config_dir(Path(__file__).resolve().parent.parent))
     ap.add_argument("--owner", help="config.yaml に owner を書く前に確かめるとき")
     args = ap.parse_args(argv)
     import yaml
     from slack_sdk import WebClient
     directory = args.bridge_config_dir.expanduser()
+    print(f"設定ディレクトリ: {directory}")
     cfg = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8")) or {}
     token = bridge_config.get_env_value((directory / "env").read_text(encoding="utf-8"), "SLACK_BOT_TOKEN")
     if not token:

@@ -1469,6 +1469,9 @@ class ThreadRun:
             if status == "failed" and call_id not in self.denied_calls:
                 output = update.get("rawOutput")
                 reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""
+                if update.get("name") == "read_file" and reason.strip() == "file does not exist":
+                    log.info("agy tried to read a file that is not there: %s", self._mask(str(update.get("title"))))
+                    return      # looking around, not something that went wrong
                 if self.stopped and "deny rule" not in reason.lower():
                     return      # cut off by the stop: not something that went wrong
                 self.failures[call_id] = (update, reason.split("\nDo not attempt to circumvent")[0].strip()[:500])
@@ -2319,6 +2322,7 @@ def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
     """`/agy-setup` (tools/setup_slack.py): Slack is answered at once, the work runs in its own thread."""
     setup = setup_slack.SetupCommands(bridge, app.client, Path(__file__).resolve().parent,
                                       CONFIG_PATH.resolve().parent, AGY_BIN)
+    setup.prefetch_models()
 
     def later(job) -> None:
         if job:
@@ -2334,6 +2338,11 @@ def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
         response, job = setup.handle_view(body)
         ack(**response)
         later(job)
+
+    @app.action(setup_slack.MODEL_ACTION)
+    def handle_model(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(lambda: setup.handle_model(body))
 
     @app.action("setup_commit")
     def handle_commit(ack, body):  # noqa: ANN001 - Bolt signature

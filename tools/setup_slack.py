@@ -26,6 +26,8 @@ import tool_catalog
 log = logging.getLogger("agy-slack-bridge")
 
 PREFIX = "setup_"
+MODEL_ACTION = "setup_model"    # モデルの選び直し(画面の中の操作)
+LOADING = "models_loading"
 NONE = "-"                      # 「使わない」「指定しない」の選択肢
 MAX_OPTIONS = 100
 MODELS_TTL_SEC = 3600
@@ -36,7 +38,8 @@ MENU = (("status", "状態を見る"), ("new", "新しいプロジェクトを�
 CHANNEL_MENU = (("look", "見た目とモデル"), ("drive", "Google Drive・ドキュメント等（google-mcp）"),
                 ("google", "Google カレンダー・メール"), ("write", "Google カレンダー・メールの書き込みの許可"),
                 ("cred", "認証情報のプロファイル"), ("env", "プロジェクトの .env（参照などの追記）"),
-                ("mode", "権限の確認（ask / relaxed）"), ("tools", "ツールの導入と利用"),
+                ("mode", "権限の確認（ask / relaxed）"), ("autocommit", "設定ファイルの自動コミット"),
+                ("tools", "ツールの導入と利用"),
                 ("refresh", "ルールやフックを置き直す"), ("unmap", "対応づけを外す"))
 
 
@@ -94,7 +97,7 @@ def _values(view: dict) -> dict:
     """block_id -> 入力された値(選択なら value。未入力は空文字)。"""
     out = {}
     for block, actions in ((view.get("state") or {}).get("values") or {}).items():
-        v = actions.get("v") or {}
+        v = next(iter(actions.values()), None) or {}
         if v.get("type") == "static_select" or "selected_option" in v:
             out[block] = (v.get("selected_option") or {}).get("value", "")
         elif v.get("type") == "conversations_select" or "selected_conversation" in v:
@@ -102,6 +105,10 @@ def _values(view: dict) -> dict:
         else:
             out[block] = (v.get("value") or "").strip()
     return out
+
+
+def _loading(view: dict) -> bool:
+    return any(b.get("block_id") == LOADING for b in view.get("blocks") or [])
 
 
 # --- 次の動き ----------------------------------------------------------------------------
@@ -132,6 +139,11 @@ class SetupCommands:
         self._busy = threading.Lock()           # 設定の処理は、1 つずつ
         self._names: dict = {}                  # channel -> #name(画面は 3 秒以内に出す)
 
+    def prefetch_models(self) -> None:
+        """モデルの一覧を、最初の画面に間に合うように取っておく(裏で)。"""
+        threading.Thread(target=agy_models.get_models, args=(self.config_dir, self.agy_bin, MODELS_TTL_SEC),
+                         daemon=True).start()
+
     @property
     def command_name(self) -> str:
         return self.host.setup_command
@@ -157,14 +169,17 @@ class SetupCommands:
         if not self.host.allowed(channel, user, "a setup command"):
             respond("このチャンネルは使えません（owner とボットだけの非公開チャンネルにしてください）。")
             return None
-        threading.Thread(target=agy_models.get_models, args=(self.config_dir, self.agy_bin, MODELS_TTL_SEC),
-                         daemon=True).start()
+        self.prefetch_models()
         state = {"admin": channel}
         views = {"": self._menu_view, "new": self._new_view, "status": self._status_view}
         if sub not in views:
             respond(f"使い方: `{self.command_name}`（メニュー）、`{self.command_name} new`、`{self.command_name} status`")
             return None
-        self.client.views_open(trigger_id=payload.get("trigger_id"), view=views[sub](state))
+        view = views[sub](state)
+        opened = self.client.views_open(trigger_id=payload.get("trigger_id"), view=view)
+        if _loading(view):
+            view_id = ((opened or {}).get("view") or {}).get("id")
+            return lambda: self._fill_models(view_id, view)
         return None
 
     def _private_problem(self, user: str, channel: str) -> "str | None":
@@ -218,16 +233,23 @@ class SetupCommands:
             with self._busy, report.capture() as lines:
                 failed = None
                 result = {}
-                try:
-                    result = work() or {}
-                except core.SetupError as exc:
-                    failed = str(exc)
-                except Exception:
-                    log.exception("setup from Slack failed: %s", title)
-                    failed = "想定外のエラーです。ブリッジのログを確認してください。"
+                offers: dict = {}               # 「コミットする」を出す folder -> パス(None は全部)
+                with safe_files.journal() as changes:
+                    try:
+                        result = work() or {}
+                    except core.SetupError as exc:
+                        failed = str(exc)
+                    except Exception:
+                        log.exception("setup from Slack failed: %s", title)
+                        failed = "想定外のエラーです。ブリッジのログを確認してください。"
                 self.host.reload_config()
                 target = result.get("folder", folder) if isinstance(result, dict) else folder
-                pending = core.uncommitted(target) if target and not failed else []
+                if not failed:
+                    try:
+                        offers = self._commits(target, changes)
+                    except Exception:
+                        log.exception("committing after a setup job failed: %s", title)
+                        report.report("  [警告] コミットの処理に失敗しました。ブリッジのログを確認してください")
             body = "\n".join(l for l in lines if l.strip())
             body = cred_profiles.mask(body, cred_profiles.all_secrets(str(self.config_dir)))
             head = f":x: {title}: {failed}" if failed else f":gear: {title}"
@@ -240,15 +262,41 @@ class SetupCommands:
             for channel, text in {**(notify or {}), **(result.get("notify", {}) if isinstance(result, dict) else {})}.items():
                 if channel != where:
                     self._post(channel, f":gear: 設定が変わりました: {text}")
-            if pending:
-                self._offer_commit(where, target, pending)
+            for where_folder, paths in offers.items():
+                self._offer_commit(where, where_folder, paths)
         return run
 
-    def _offer_commit(self, channel: str, folder: Path, paths: "list[str]") -> None:
-        status = core.project_git(folder, "status", "--porcelain", "--", *paths).stdout.strip()
-        text = f"`{folder}` に、コミットしていない設定のファイルがあります:\n```{status[:2000]}```"
+    def _auto_commit_folders(self) -> "set[Path]":
+        """設定のファイルを自動でコミットするプロジェクトのディレクトリ。"""
+        wanted = {e.get("project") for e in self.host.channel_map.values() if e.get("auto_commit") is True}
+        return {Path(os.path.realpath(p["folder"])) for p in core.list_agy_projects() if p["id"] in wanted and p["folder"]}
+
+    def _commits(self, target: "Path | None", changes: dict) -> dict:
+        """処理の後のコミット。自動のプロジェクトは、ブリッジの変更だけをコミットし、できなかった分だけ
+        ボタンを出す。それ以外は、未コミットがあればボタンを出す。"""
+        offers: dict = {}
+        automatic = self._auto_commit_folders()
+        core.use_install(self.prefix, self.config_dir)
+        for folder, changed in changes.items():
+            if Path(os.path.realpath(folder)) in automatic:
+                left = core.commit_own(folder, changed)
+                if left:
+                    offers[folder] = left
+        if target and Path(os.path.realpath(target)) not in automatic and core.uncommitted(target):
+            offers[target] = None
+        return offers
+
+    def _offer_commit(self, channel: str, folder: Path, only: "list[str] | None" = None) -> None:
+        paths = only or core.uncommitted(folder)
+        status = core.project_git(folder, "status", "--porcelain", "--", *paths).stdout.rstrip()
+        why = "自動ではコミットできなかった設定のファイルがあります（ほかの変更と切り分けられません）" if only \
+            else "コミットしていない設定のファイルがあります"
+        text = f"`{folder}` に、{why}:\n```{status[:2000]}```"
+        value = {"folder": str(folder)}
+        if only and len(json.dumps({**value, "paths": only})) <= 2000:
+            value["paths"] = only
         button = {"type": "button", "action_id": "setup_commit", "style": "primary",
-                  "text": _plain("コミットする"), "value": json.dumps({"folder": str(folder)})}
+                  "text": _plain("コミットする"), "value": json.dumps(value)}
         self._post(channel, text, _section(text) + [{"type": "actions", "elements": [button]}])
 
     def handle_commit(self, body: dict):
@@ -258,8 +306,9 @@ class SetupCommands:
         if channel != self.host.admin_channel or not self.host.allowed(channel, user, "a setup button"):
             return None
         try:
-            folder = Path(json.loads(body["actions"][0]["value"])["folder"])
-        except (KeyError, IndexError, TypeError, ValueError):
+            value = json.loads(body["actions"][0]["value"])
+            folder, only = Path(value["folder"]), value.get("paths")
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             return None
         ts = (body.get("message") or {}).get("ts")
         if ts:
@@ -270,6 +319,10 @@ class SetupCommands:
                 raise core.SetupError(f"登録されたプロジェクトのディレクトリではありません: {folder}")
             core.use_install(self.prefix, self.config_dir)
             paths = core.uncommitted(folder)
+            if only:                                 # 示したファイルだけ
+                paths = [p for p in only if isinstance(p, str) and p.split("/")[0] in core.GENERATED_PATHS
+                         and ".." not in Path(p).parts
+                         and core.project_git(folder, "status", "--porcelain", "--", p).stdout.strip()]
             if not paths:
                 report.report("  [OK] コミットするものはありません")
             else:
@@ -294,7 +347,12 @@ class SetupCommands:
         if channel is not None and channel not in self.host.channel_map:
             return CLOSE
         try:
-            return handler(state, _values(view))
+            response, job = handler(state, _values(view))
+            shown = response.get("view")
+            if job is None and shown and _loading(shown):
+                view_id = view.get("id")
+                job = lambda: self._fill_models(view_id, shown)  # noqa: E731
+            return response, job
         except core.SetupError as exc:
             return show(_view("done", "できません", _section(str(exc)), state, submit=None))
         except Exception:
@@ -374,6 +432,7 @@ class SetupCommands:
             lines.append(f"\n*<#{channel}>* — " + (f"{record['name']} (`{folder}`)" if record else
                                                   f"未登録のプロジェクト {entry.get('project')}"))
             facts = [f"権限: {entry.get('permission_mode', 'ask')}",
+                     f"自動コミット: {'オン' if entry.get('auto_commit') is True else 'オフ'}",
                      f"モデル: {entry.get('model', '既定')}" + (f" / {entry['effort']}" if entry.get("effort") else "")]
             if record and folder:
                 facts += [f"Drive: {google_mcp_setup.current_profile(folder) or 'なし'}",
@@ -394,23 +453,42 @@ class SetupCommands:
     def _status_view(self, state):
         return _view("done", "状態", _section(self.status_text()), state, submit=None)
 
-    # --- 新規 ---
-    def _look_blocks(self, entry: dict) -> list:
+    # --- 見た目とモデル ---
+    def _look_blocks(self, entry: dict, loading: bool = True) -> list:
+        """`loading`: モデルの一覧がまだ無ければ、取得中と表示する(後で画面を差し替える)。"""
+        blocks = [_text("display_name", "表示名（任意）", entry.get("display_name"), optional=True,
+                        hint="投稿の見た目だけです。話しかける相手（メンション先）はボットのままです。"),
+                  _text("icon_emoji", "アイコン絵文字（任意。英語の名前）", entry.get("icon_emoji"), optional=True)]
         _, models = agy_models.load_cache(self.config_dir)
-        current = entry.get("model")
-        if models and current and current not in [m for m, _ in models]:
-            models = [(current, current), *models]          # keep what is set, even if agy no longer lists it
-        model = (_select("model", "モデル", [(NONE, "指定しない（agy の既定）"), *models], entry.get("model") or NONE)
-                 if models else _text("model", "モデル（任意）", entry.get("model"), optional=True))
-        efforts = [(NONE, "指定しない"), *((e, e) for e in core.EFFORTS)]
-        return [_text("display_name", "表示名（任意）", entry.get("display_name"), optional=True),
-                _text("icon_emoji", "アイコン絵文字（任意。英語の名前）", entry.get("icon_emoji"), optional=True),
-                model, _select("effort", "effort", efforts, entry.get("effort") or NONE)]
+        if not models and loading:
+            return blocks + [{"type": "section", "block_id": LOADING, "text": {
+                "type": "mrkdwn", "text": ":hourglass_flowing_sand: モデルの一覧を読み込んでいます…"}}]
+        if not models:                       # 取得できなかった
+            efforts = [(NONE, "指定しない"), *((e, e) for e in core.EFFORTS)]
+            return blocks + [_text("model", "モデル（任意。一覧を取得できないので ID を入力）", entry.get("model"), optional=True),
+                             _select("effort", "effort", efforts, entry.get("effort") or NONE)]
+        known = agy_models.families(models)
+        model, effort = agy_models.normalize(entry.get("model"), entry.get("effort"), known)
+        if model and model not in known:          # agy の一覧に無くても、今の設定は残せる
+            known = {model: {"label": model, "efforts": list(core.EFFORTS), "plain": True}, **known}
+        options = [(NONE, "指定しない（agy の既定）"), *((m, f["label"]) for m, f in known.items())]
+        select = _select("model", "モデル", options, model or NONE)
+        select["dispatch_action"] = True          # 選び直すと、effort の欄を差し替える
+        select["element"]["action_id"] = MODEL_ACTION
+        blocks.append(select)
+        family = known.get(model) if model else None
+        if family and family["efforts"]:
+            choices = ([(NONE, "指定しない")] if family["plain"] else []) + [(e, e) for e in family["efforts"]]
+            current = effort if effort in family["efforts"] else (agy_models.default_effort(family) or NONE)
+            # モデルごとに別の欄にする(Slack は、同じ欄の入力を引き継ぐ)
+            blocks.append(_select(f"effort:{model}"[:255], "effort", choices, current))
+        return blocks
 
-    @staticmethod
-    def _look_values(values: dict) -> "tuple[dict, dict]":
-        """(エントリに反映する値, 入力の誤り)。空欄と「指定しない」は None。"""
-        out = {k: (values.get(k) or "").strip() or None for k in ("display_name", "icon_emoji", "model", "effort")}
+    def _look_values(self, values: dict) -> "tuple[dict, dict]":
+        """(エントリに反映する値, 入力の誤り)。空欄と「指定しない」は None。モデルの欄がまだ無い画面
+        (読み込み中)からの送信では、model と effort は含めない(今の設定のまま)。"""
+        keys = ["display_name", "icon_emoji"] + (["model"] if "model" in values else [])
+        out = {k: (values.get(k) or "").strip() or None for k in keys}
         out = {k: None if v == NONE else v for k, v in out.items()}
         bad = {}
         if out["display_name"] and len(out["display_name"]) > 80:
@@ -420,14 +498,75 @@ class SetupCommands:
                 bad["icon_emoji"] = "絵文字の英語の名前（例 robot_face）を入力してください"
             else:
                 out["icon_emoji"] = f":{out['icon_emoji'].strip(':')}:"
-        if out["model"] and not re.fullmatch(r"[A-Za-z0-9._ ()/-]{1,80}", out["model"]):
+        if "model" not in out:
+            return out, bad
+        model = out["model"]
+        if model and not re.fullmatch(r"[A-Za-z0-9._ ()/-]{1,80}", model):
             bad["model"] = "モデル ID の形ではありません"
+        known = agy_models.families(agy_models.load_cache(self.config_dir)[1])
+        effort = values.get(f"effort:{model}"[:255], values.get("effort") if model not in known else None)
+        effort = None if effort in (None, "", NONE) or not model else effort
+        family = known.get(model)
+        if family:
+            if effort not in family["efforts"]:    # 欄の差し替えより先に送信された場合を含む
+                effort = agy_models.default_effort(family)
+        elif effort not in (None, *core.EFFORTS):
+            effort = None
+        out["effort"] = effort
         return out, bad
 
-    def _new_view(self, state):
+    def _fill_models(self, view_id: str, shown: dict) -> None:
+        """読み込み中の画面に、モデルの欄を入れる。"""
+        agy_models.get_models(self.config_dir, self.agy_bin, MODELS_TTL_SEC)
+        state = json.loads(shown["private_metadata"])
+        name = shown["callback_id"][len(PREFIX):]
+        entry = {} if name == "new" else self._entry(state["channel"])
+        self._update_view(view_id, self._form(name, state, entry, loading=False))
+
+    def _update_view(self, view_id: str, view: dict, hash_: "str | None" = None) -> None:
+        try:
+            self.client.views_update(view_id=view_id, view=view, **({"hash": hash_} if hash_ else {}))
+        except Exception:
+            log.warning("could not update a setup dialog (closed meanwhile?)", exc_info=True)
+
+    def handle_model(self, body: dict) -> None:
+        """モデルの選び直し: effort の欄を、そのモデルのものにする。"""
+        self.host.reload_config()
+        view, user = body.get("view") or {}, (body.get("user") or {}).get("id")
+        try:
+            state = json.loads(view.get("private_metadata") or "{}")
+            name = view["callback_id"][len(PREFIX):]
+            view_id = view["id"]
+        except (KeyError, ValueError):
+            return
+        if name not in ("new", "look") or state.get("admin") != self.host.admin_channel \
+                or not self.host.allowed(state.get("admin"), user, "a setup dialog"):
+            return
+        if name == "look" and state.get("channel") not in self.host.channel_map:
+            return
+        values = _values(view)
+        model = values.get("model")
+        model = None if model in (None, "", NONE) else model
+        entry = {"display_name": values.get("display_name"), "icon_emoji": values.get("icon_emoji"), "model": model}
+        if name == "look":
+            saved = self._entry(state["channel"])
+            known = agy_models.families(agy_models.load_cache(self.config_dir)[1])
+            old, effort = agy_models.normalize(saved.get("model"), saved.get("effort"), known)
+            if old == model:
+                entry["effort"] = effort
+        self._update_view(view_id, self._form(name, state, entry, loading=False), view.get("hash"))
+
+    def _form(self, name: str, state: dict, entry: dict, loading: bool = True) -> dict:
+        """モデルの欄がある画面(新規 / 見た目とモデル)。"""
+        if name == "look":
+            return _view("look", "見た目とモデル", self._look_blocks(entry, loading), state, submit="保存")
         blocks = [_text("name", "名前（チャンネル名・ディレクトリ名・プロジェクト名）",
                         hint="英小文字・数字・- _ 。非公開チャンネルを作って招待します。")]
-        return _view("new", "新しいプロジェクト", blocks + self._look_blocks({}), state, submit="作る")
+        return _view("new", "新しいプロジェクト", blocks + self._look_blocks(entry, loading), state, submit="作る")
+
+    # --- 新規 ---
+    def _new_view(self, state):
+        return self._form("new", state, {})
 
     def _submit_new(self, state, values):
         name = values.get("name", "")
@@ -443,6 +582,19 @@ class SetupCommands:
         problem = core.new_project_problem(name, self.config_path)
         if problem:
             raise core.SetupError(problem)
+
+        def make(channel):
+            target = core.create_project(self.config_path, name, self.prefix)
+            project = core.open_project(self.prefix, self.config_dir, target)
+            core.place_files(SlackConfirm(), project, self.prefix, self.config_dir)
+            core.write_channel(self.config_path, channel, {"project": project.id, "auto_commit": True,
+                                                           **{k: v for k, v in look.items() if v}})
+            return project
+        channel, project = self._in_new_channel(name, make)
+        return {"folder": project.folder, "notify": {channel: self._mapped_notice(project.name)}}
+
+    def _in_new_channel(self, name: str, act) -> tuple:
+        """非公開チャンネルを作って owner を招待し、`act(チャンネル)` をする。(チャンネル, act の戻り値)。"""
         try:
             channel = self.client.conversations_create(name=name, is_private=True)["channel"]["id"]
         except Exception as exc:
@@ -450,17 +602,14 @@ class SetupCommands:
         report.report(f"  [作成] 非公開チャンネル #{name}")
         try:
             self.client.conversations_invite(channel=channel, users=self.host.owner)
-            target = core.create_project(self.config_path, name, self.prefix)
-            project = core.open_project(self.prefix, self.config_dir, target)
-            core.place_files(SlackConfirm(), project, self.prefix, self.config_dir)
-            core.write_channel(self.config_path, channel,
-                               {"project": project.id, **{k: v for k, v in look.items() if v}})
+            return channel, act(channel)
         except Exception:
             report.report(f"  [注意] 途中で止まりました。作ったチャンネル #{name} は残っています")
             raise
-        return {"folder": project.folder,
-                "notify": {channel: f"このチャンネルは、プロジェクト「{project.name}」に対応づけました。"
-                                    "メンションして話しかけてください。"}}
+
+    def _mapped_notice(self, project_name: str) -> str:
+        return (f"このチャンネルは、プロジェクト「{project_name}」に対応づけました。"
+                f"<@{self.host.self_user_id}> にメンションして話しかけてください。")
 
     # --- 既存の対応づけ ---
     def _map_view(self, state):
@@ -468,54 +617,79 @@ class SetupCommands:
                     if p["folder"] and p["id"] != "default-cli-project"]
         if not projects:
             return _view("done", "対応づけ", _section("agy に登録されたプロジェクトがありません。"), state, submit=None)
-        channel = {"type": "input", "block_id": "target", "label": _plain("チャンネル（先にボットを招待してください）"),
+        how = _select("how", "チャンネル", [("new", "新しい非公開チャンネルを作る"), ("existing", "既にあるチャンネルを選ぶ")],
+                      "new")
+        name = _text("name", "新しいチャンネルの名前（作る場合）", optional=True,
+                     hint="空欄なら、プロジェクト名から付けます。英小文字・数字・- _")
+        channel = {"type": "input", "block_id": "target", "optional": True,
+                   "label": _plain("既にあるチャンネル（選ぶ場合。先にボットを招待してください）", 2000),
                    "element": {"type": "conversations_select", "action_id": "v",
                                "filter": {"include": ["private"]}}}
-        return _view("map", "対応づけ", [channel, _select("project", "プロジェクト", projects)], state)
+        return _view("map", "対応づけ", [_select("project", "プロジェクト", projects), how, name, channel], state)
 
     def _submit_map(self, state, values):
         target, project_id = values.get("target"), values.get("project")
-        if not target or target == self.host.admin_channel:
-            return errors(target="管理チャンネル以外の非公開チャンネルを選んでください")
-        problem = self._private_problem(self.host.owner, target)
-        if problem:
-            return errors(target=f"使えません。ボットを招待して、他の人がいないことを確かめてください（{problem}）"[:150])
+        how = values.get("how") or ("existing" if target else "new")
         record = next((p for p in core.list_agy_projects() if p["id"] == project_id), None)
         if record is None:
             return errors(project="プロジェクトがありません")
         problem = core.folder_problem(record["folder"], self.prefix, self.config_dir)
         if problem:
             return errors(project=problem[:150])
+        placing = "ディレクトリに、ルールの設定、`.gitignore` の追記、コミット検査のフックを置きます" \
+                  "（git でなければ `git init` し、設定ファイルは自動でコミットします）。"
+        project = f"プロジェクト「{record['name']}」(`{record['folder']}`)"
+        if how == "new":
+            name = values.get("name") or core.channel_name_for(record["name"])
+            if not name or not core.NEW_NAME_RE.match(name):
+                return errors(name="チャンネル名を、英小文字・数字・- _ で入力してください")
+            state = {**state, "op": "map", "name": name, "project": project_id}
+            return show(self._confirm_view(state, f"非公開チャンネル #{name} を作って招待し、{project} に対応づけます。\n{placing}"))
+        if not target or target == self.host.admin_channel:
+            return errors(target="管理チャンネル以外の非公開チャンネルを選んでください")
+        problem = self._private_problem(self.host.owner, target)
+        if problem:
+            return errors(target=f"使えません。ボットを招待して、他の人がいないことを確かめてください（{problem}）"[:150])
         state = {**state, "op": "map", "target": target, "project": project_id}
         old = self.host.channel_map.get(target)
-        text = f"<#{target}> を、プロジェクト「{record['name']}」(`{record['folder']}`) に対応づけます。\n" \
-               "ディレクトリに、ルールの設定、`.gitignore` の追記、コミット検査のフックを置きます" \
-               "（git でなければ `git init`）。"
+        text = f"<#{target}> を、{project} に対応づけます。\n{placing}"
         if old:
             text += f"\n:warning: このチャンネルは、いま別のプロジェクト（{old.get('project')}）に対応づいています。"
         return show(self._confirm_view(state, text))
 
     def _do_map(self, state):
-        target, project_id = state["target"], state["project"]
+        target, project_id, name = state.get("target"), state["project"], state.get("name")
 
-        def work():
+        def checked():
             record = next((p for p in core.list_agy_projects() if p["id"] == project_id), None)
-            if record is None or target == self.host.admin_channel:
+            if record is None or (target is not None and target == self.host.admin_channel):
                 raise core.SetupError("対応づけられません")
-            problem = (core.folder_problem(record["folder"], self.prefix, self.config_dir)
-                       or self._private_problem(self.host.owner, target))
+            problem = core.folder_problem(record["folder"], self.prefix, self.config_dir) \
+                or (self._private_problem(self.host.owner, target) if target else None)
             if problem:
                 raise core.SetupError(problem)
+            return record
+
+        def attach(channel, record):
             project = core.open_project(self.prefix, self.config_dir, record["folder"], record)
             core.place_files(SlackConfirm(), project, self.prefix, self.config_dir)
-            old = self._entry(target)
+            old = self._entry(channel)
             kept = {k: v for k, v in old.items() if k in ("display_name", "icon_emoji", "icon_url", "model", "effort")}
             # 権限を緩める設定やツールは、別のプロジェクトに引き継がない
             if old.get("project") == project_id:
                 kept = old
-            core.write_channel(self.config_path, target, {**kept, "project": project_id})
-            return {"folder": project.folder,
-                    "notify": {target: f"このチャンネルは、プロジェクト「{project.name}」に対応づけました。"}}
+            if project.git_inited:
+                kept = {**kept, "auto_commit": True}
+            core.write_channel(self.config_path, channel, {**kept, "project": project_id})
+            return project
+
+        def work():
+            record = checked()
+            if target:
+                channel, project = target, attach(target, record)
+            else:
+                channel, project = self._in_new_channel(name, lambda c: attach(c, record))
+            return {"folder": project.folder, "notify": {channel: self._mapped_notice(project.name)}}
         return self._job("対応づけ", work)
 
     # --- 確認 ---
@@ -542,17 +716,18 @@ class SetupCommands:
         return show(view({**state, "channel": channel})) if view else errors(op="選んでください")
 
     def _look_view(self, state):
-        return _view("look", "見た目とモデル", self._look_blocks(self._entry(state["channel"])), state, submit="保存")
+        return self._form("look", state, self._entry(state["channel"]))
 
     def _submit_look(self, state, values):
         look, bad = self._look_values(values)
         if bad:
             return errors(**bad)
         channel = state["channel"]
+        model, effort = (look.get("model"), look.get("effort")) if "model" in look \
+            else (self._entry(channel).get("model"), self._entry(channel).get("effort"))
         return start(self._job(f"見た目とモデル（{self._channel_name(channel)}）",
                                lambda: self._write_entry(channel, **look),
-                               notify={channel: f"モデル: {look['model'] or '既定'}"
-                                                + (f" / {look['effort']}" if look["effort"] else "")}))
+                               notify={channel: f"モデル: {model or '既定'}" + (f" / {effort}" if effort else "")}))
 
     def _drive_view(self, state):
         current = google_mcp_setup.current_profile(self._folder(state["channel"]))
@@ -705,6 +880,21 @@ class SetupCommands:
                          lambda: self._write_entry(channel, permission_mode=mode),
                          notify={channel: f"権限の確認は {mode} になりました（次の実行から）"})
 
+    def _autocommit_view(self, state):
+        current = "on" if self._entry(state["channel"]).get("auto_commit") is True else "off"
+        options = [("on", "自動: ブリッジが変えた分は、確認せずにコミットする"), ("off", "確認: ボタンを押すまでコミットしない")]
+        blocks = _section("`/agy-setup` で設定ファイル（`.agents/`、`.gitignore`）を変えた時の扱いです。"
+                          "ほかの人やエージェントの変更は、自動ではコミットしません。権限の確認（ask / relaxed）とは別の設定です。")
+        return _view("autocommit", "自動コミット", blocks + [_select("auto", "コミット", options, current)], state,
+                     submit="保存")
+
+    def _submit_autocommit(self, state, values):
+        choice, channel = values.get("auto"), state["channel"]
+        if choice not in ("on", "off"):
+            return errors(auto="選んでください")
+        return start(self._job(f"自動コミットを {'オン' if choice == 'on' else 'オフ'} に（{self._channel_name(channel)}）",
+                               lambda: self._write_entry(channel, auto_commit=choice == "on")))
+
     def _refresh_view(self, state):
         folder = self._folder(state["channel"])
         return self._confirm_view({**state, "op": "refresh"}, f"`{folder}` のルールの設定、`.gitignore`、フックを置き直します。")
@@ -775,11 +965,13 @@ class SetupCommands:
             if entry is None or not tool_catalog.supported(entry):
                 raise core.SetupError(f"使えないツールです: {name}")
             if action == "add" and not tool_catalog.installed(entry):
-                report.report(f"  [導入] {name} を導入します（数分かかることがあります）")
-                ok, tail = tool_catalog.install(name)
-                report.report(tail)
+                ok, output = tool_catalog.install(name)
+                log.info("installing the tool %s (ok=%s):\n%s", name, ok, output)
                 if not ok or not tool_catalog.installed(entry):
-                    raise core.SetupError(f"{name} を導入できませんでした")
+                    report.report(tool_catalog.failure_excerpt(output) or "（出力はありません）")
+                    why = "" if not ok else "（導入の処理は終わりましたが、使える状態になっていません）"
+                    raise core.SetupError(f"{name} を導入できませんでした{why}。詳しくはブリッジのログを見てください")
+                report.report(f"  [導入] {name} を導入しました（パッケージ: {entry.get('packages', name)}）")
             used = [t for t in self._entry(channel).get("tools") or [] if t != name]
             if action == "add":
                 used.append(name)

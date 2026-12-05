@@ -120,6 +120,12 @@ class Session:
                         "Do not attempt to circumvent", **call)
             self.say("失敗した")
             self.end(prompt_id)
+        elif word == "peek":                      # looking for files that may not be there
+            for i, (name, why) in enumerate((("AGENTS.md", "file does not exist"), ("secret", "permission denied"))):
+                self.update(sessionUpdate="tool_call_update", status="failed", name="read_file", kind="read",
+                            toolCallId=f"call_peek{i}", title=f"File {name}", rawInput={"Path": name}, rawOutput=why)
+            self.say("読んだ")
+            self.end(prompt_id)
         elif word == "text":
             self.say(rest)
             self.end(prompt_id)

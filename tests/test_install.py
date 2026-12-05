@@ -1,11 +1,13 @@
+import json
 import os
 import stat
-
-import json
+import subprocess
+import sys
 
 import pytest
 
 import agy_settings
+import bridge_config
 import install
 
 
@@ -279,3 +281,16 @@ def test_with_google_mcp_flag_installs_into_google_mcp_home(dirs, monkeypatch):
     seen.clear()
     run(dirs)
     assert seen == []
+
+
+def test_the_install_records_its_config_dir_and_its_tools_use_it(tmp_path, capsys):
+    prefix, cfg = tmp_path / "trial", tmp_path / "trial-cfg"
+    install.main(["--prefix", str(prefix), "--config-dir", str(cfg), "--no-venv", "--no-setup"])
+    assert bridge_config.default_config_dir(prefix) == cfg.resolve()
+    install.main(["--prefix", str(prefix), "--no-venv", "--no-setup"])              # again, without --config-dir
+    assert bridge_config.default_config_dir(prefix) == cfg.resolve()
+    assert str(cfg.resolve() / "config.yaml") in capsys.readouterr().out
+    run = subprocess.run([sys.executable, str(prefix / "tools" / "setup_agy_project.py"), "--claim-code"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert f"設定ディレクトリ: {cfg.resolve()}" in run.stdout and (cfg / "claim.json").exists()
+    assert bridge_config.default_config_dir(tmp_path / "elsewhere") == bridge_config.DEFAULT_CONFIG_DIR

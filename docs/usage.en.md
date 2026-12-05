@@ -207,8 +207,9 @@ owner alone to use the management channel.
 | Can do | |
 |---|---|
 | New project | creates a private channel and invites you, creates a **new directory** under the projects directory (`projects_root`), registers it with agy and maps them. An existing directory is never used |
-| Map an existing project | maps a project registered with agy to a private channel the bot was invited to (with a confirmation) |
-| Appearance and model | display name, icon emoji, model, effort |
+| Map an existing project | maps a project registered with agy to a private channel (with a confirmation). The channel is newly created with you invited (named after the project if left empty), or one the bot was already invited to |
+| Appearance and model | display name (only how posts look; you still mention the bot), icon emoji, model, effort. Model and effort are separate fields; effort offers only what the model has (no field for a model without any, or "unspecified") |
+| Automatic commits of setting files | see "Committing the setting files" below |
 | Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine |
 | Calendar/Mail write permission | ask every time / permanent permission, confirmed with the list of projects affected |
 | `.env` | add or delete references (`op://…`) and non-secret values. Token-like values and names such as `PATH` are refused. Never committed; added to `.gitignore` |
@@ -216,7 +217,6 @@ owner alone to use the management channel.
 | Tools | see "Installing tools" below |
 | Others | re-place rules and hooks, remove a mapping, change the projects directory |
 
-- Nothing is committed into an existing repository unasked: uncommitted files are listed with a "コミットする" button.
 - What would need a confirmation to replace something (a hand-written file, say) is not done from Slack, only
   recorded. Do it from a terminal.
 - `sandbox` cannot be changed from Slack (status shows it). Lists of permanent grants are not managed there.
@@ -226,6 +226,18 @@ owner alone to use the management channel.
   runs git inside the sandbox.
 - The command name can be changed with `setup_command` in `config.yaml` (name it the same in the manifest, and
   restart). For a second app in the same workspace, make its manifest with `tools/manifest.py --command /agy-setup-test`.
+
+### Committing the setting files
+
+`/agy-setup` changes a project's setting files (`.agents/`, `.gitignore`). How they are committed is the channel's
+`auto_commit` (switched with "設定ファイルの自動コミット" in `/agy-setup`; independent of `permission_mode`).
+
+- **Off (the default for an existing git repository):** nothing is committed unasked: uncommitted files are listed with a
+  "コミットする" button.
+- **On (the default for a new project, and for one that got `git init` while being mapped):** **only what the bridge
+  changed in that operation** is committed, without asking. A person's or the agent's earlier uncommitted changes stay in
+  the working tree. The button is offered when the same place was changed, a change is staged, the file was made by a
+  person and is untracked, a merge is in progress, or the check before commits stops it.
 
 ### Installing tools
 
@@ -241,6 +253,14 @@ Tools for the agent are only those defined in `tools/chef/tool_catalog.json` (on
   definitions are placed in the root-owned `/opt/agy-slack-bridge-chef`, `/usr/local/sbin/agy-tool-install` is placed,
   and **only that command** is allowed to the bridge's user with passwordless `sudo`. It accepts one tool name from the
   definitions.
+- **A tool that is already usable counts as installed.** Even without the recipe, a command in a system place
+  (`/usr/bin`, `/usr/local/bin`, ...) or in `~/.local/bin` is used as it is (`~/.local/bin` is added at the end of the
+  `PATH` inside the sandbox). Other places in the home (`pipx`, `nvm`, a project's `venv`, links into them) are not
+  visible inside the sandbox and do not count. Playwright counts when the system `python3` can import it or there is a
+  `playwright` command, and the bridge's environment variable `PLAYWRIGHT_BROWSERS_PATH` (the `env` file) points at
+  browsers outside the home.
+- An installation posts one line on success and the few lines showing the cause on failure; all of it is in the
+  bridge's log.
 - The bridge reads tool definitions only from the root-owned place; if there are none, `/agy-setup` says how to prepare.
   Updating to a version with more tools, the installer asks to update that place ("Recipes in the root-owned place" in
   [install.en.md](install.en.md)). Recipes or definitions made by users are not accepted.
@@ -267,6 +287,7 @@ Changes apply without a restart (a file with a mistake is logged and the previou
   Give `icon_emoji` as the **English name**, e.g. `":test_tube:"`. A Japanese name such as
   `:試験管:` is converted in Slack's message box, but not in the bridge's posts (made through
   the API), which then show the literal text `:試験管:`.
+- `auto_commit`: with `true`, setting files changed by `/agy-setup` are committed automatically (see above).
 - `model` / `effort`: the model of the conversation. agy is given a model ID; with `effort` it is
   `<model>-<effort>` (without `model`, the effort of the conversation's current model changes). A combination that
   does not exist is reported with the available IDs, and nothing runs on another model.

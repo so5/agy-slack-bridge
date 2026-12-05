@@ -86,6 +86,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_settings  # noqa: E402
+import bridge_config  # noqa: E402
 import claim  # noqa: E402
 import commit_check  # noqa: E402
 import deps  # noqa: E402
@@ -382,6 +383,9 @@ def handle_root_area(args, as_root: bool, input_fn, keep_args: "list[str]") -> N
         offer_tool_install(args.enable_tool_install, args.replace_recipes, input_fn, keep_args)
 
 
+ADMIN_CHANNEL_HOWTO = "（自分とボットだけの非公開チャンネル。まだ無ければ作り、そこで /invite してボットを招待します）"
+
+
 def next_steps(prefix: Path, config_dir: Path, show_code: bool) -> None:
     """インストールの後にすること。"""
     unit = prefix / "systemd" / "agy-slack-bridge.service"
@@ -397,15 +401,15 @@ def next_steps(prefix: Path, config_dir: Path, show_code: bool) -> None:
         pass
     command = (re.search(r"^setup_command\s*:\s*[\"']?(/[a-z0-9_-]+)", text, re.M) or [None, "/agy-setup"])[1]
     if not re.search(r"^owner\s*:\s*[\"']?[UW][A-Z0-9]", text, re.M):
-        print("2. Slack で、自分とボットだけの非公開チャンネル（管理チャンネル）を作ります。")
+        where = f"2. Slack の管理チャンネル{ADMIN_CHANNEL_HOWTO}で、"
         if show_code and text:
-            print(f"3. そのチャンネルで、次を実行します（{claim.TTL_SEC // 60} 分有効）:\n\n"
+            print(f"{where}次を実行します（{claim.TTL_SEC // 60} 分有効）:\n\n"
                   f"     {command} claim {claim.create(config_dir)}\n")
         else:
-            print("3. コードを発行して、そのチャンネルで claim します:\n     "
+            print(f"{where}claim します。コードは次で発行します:\n     "
                   + " ".join(setup_command(prefix, config_dir)) + " --claim-code")
     elif not re.search(r"^admin_channel\s*:", text, re.M):
-        print(f"2. 管理チャンネルにする非公開チャンネル（自分とボットだけ）で、{command} を実行します。")
+        print(f"2. 管理チャンネルにするチャンネル{ADMIN_CHANNEL_HOWTO}で、{command} を実行します。")
     else:
         print(f"2. 設定は、管理チャンネルの {command} で行います。")
     print("端末で設定する場合:\n     " + " ".join(setup_command(prefix, config_dir)))
@@ -433,7 +437,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     args = ap.parse_args(argv)
 
     prefix = args.prefix.expanduser().resolve()
-    config_dir = (args.config_dir or DEFAULT_CONFIG_DIR).expanduser().resolve()
+    recorded = bridge_config.recorded_config_dir(prefix)     # 指定が無ければ、このインストール先の前回のもの
+    config_dir = (args.config_dir or recorded or DEFAULT_CONFIG_DIR).expanduser().resolve()
     as_root = hasattr(os, "geteuid") and os.geteuid() == 0
     skip_config = args.no_config
     if as_root and args.config_dir is None and not args.config_only:
@@ -470,6 +475,12 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     if not skip_config:
         print(f"=== 設定ディレクトリ: {config_dir} ===")
         create_config(prefix, config_dir)
+        try:
+            bridge_config.record_config_dir(prefix, config_dir)
+        except OSError:                          # root が持つインストール先に、通常ユーザーで --config-only
+            if config_dir != DEFAULT_CONFIG_DIR.resolve():
+                print(f"  [警告] {prefix} に設定ディレクトリを記録できません。インストール先の道具には、"
+                      f"--bridge-config-dir {config_dir} を付けてください")
 
     if as_root and not args.config_only:
         print("  [注意] root で実行しているため、settings.json は書き換えません。")

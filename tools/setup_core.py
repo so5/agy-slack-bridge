@@ -7,9 +7,11 @@
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import access  # noqa: E402
+import agy_models  # noqa: E402
 import agy_settings  # noqa: E402
 import bridge_config  # noqa: E402
 import commit_check  # noqa: E402
@@ -53,7 +56,7 @@ _CHANNEL_ID_RE = re.compile(r"^[CG][A-Z0-9]{5,}$")
 # Slack の API（icon_emoji）は英語の名前だけ通す。日本語の名前（:試験管: など）は、メッセージの入力欄では
 # クライアントが変換してくれるが、API では変換されず、文字のまま表示される。
 _EMOJI_RE = re.compile(r"^:?[a-z0-9_+\-]+:?$")
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = agy_models.EFFORTS
 # プロジェクトのルールは .agents/rules/*.md に置く(AGENTS.md は、エージェントが自由に
 # 編集できるように、触らない)。agy は frontmatter(`trigger: always_on` など)の無い
 # ルールファイルを、エラーも出さずに無視する(実機で確認済み)。
@@ -115,13 +118,21 @@ def sandbox_git(cmd: "list[str]", root: Path) -> "list[str]":
                         state_db=_INSTALL["config_dir"] / "state.sqlite3")
 
 
-def project_git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    """`root` のリポジトリで、隔離の中の git を実行する。隔離を用意できなければ実行しない(失敗を返す)。"""
+def project_git(root: Path, *args: str, data: "bytes | None" = None, binary: bool = False,
+                env: "dict | None" = None) -> subprocess.CompletedProcess:
+    """`root` のリポジトリで、隔離の中の git を実行する。隔離を用意できなければ実行しない(失敗を返す)。
+    `data` は標準入力。`data` を渡すか `binary` なら、標準出力はバイト列のまま返す。`env` は足す環境変数。"""
     cmd = ["git", "-C", str(root), *args]
+    text = data is None and not binary
     try:
-        return subprocess.run(sandbox_git(cmd, root), capture_output=True, text=True, timeout=120)
+        done = subprocess.run(sandbox_git(cmd, root), capture_output=True, input=data,
+                              env={**os.environ, **env} if env else None, timeout=120)
     except (sandbox.SandboxError, OSError, subprocess.TimeoutExpired) as exc:
-        return subprocess.CompletedProcess(cmd, 126, "", f"隔離の中で git を実行できません: {exc}")
+        message = f"隔離の中で git を実行できません: {exc}"
+        return subprocess.CompletedProcess(cmd, 126, "" if text else b"", message)
+    errors = done.stderr.decode("utf-8", errors="replace")
+    out = done.stdout.decode("utf-8", errors="replace") if text else done.stdout
+    return subprocess.CompletedProcess(cmd, done.returncode, out, errors)
 
 
 def put(root: Path, rel, text: "str | bytes") -> None:
@@ -346,6 +357,121 @@ def commit_generated(target_dir: Path, paths: "list[str]") -> bool:
     report(f"  [警告] コミットできませんでした{'（' + reason[-1] + '）' if reason else ''}。"
           f"自分でコミットする場合は、次を実行してください:\n    {cmd}")
     return False
+
+
+_GIT_BUSY = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+
+
+def _blob_id(root: Path, rel: str, state: "tuple[str, bytes]", write: bool = False) -> "str | None":
+    args = ["hash-object", "--stdin"]
+    if state[0] != "120000":
+        args.append(f"--path={rel}")             # 改行の変換などを、コミットする時と同じにする
+    if write:
+        args.append("-w")
+    done = project_git(root, *args, data=state[1])
+    return done.stdout.decode().strip() if done.returncode == 0 else None
+
+
+def _merge(base: bytes, ours: bytes, theirs: bytes) -> "bytes | None":
+    """`ours` に、`base` から `theirs` への変更を当てたもの。同じ箇所を変えていれば None。"""
+    with tempfile.TemporaryDirectory(prefix="agy-merge-") as tmp:
+        names = []
+        for name, content in (("ours", ours), ("base", base), ("theirs", theirs)):
+            path = Path(tmp) / name
+            path.write_bytes(content)
+            names.append(str(path))
+        done = subprocess.run(["git", "merge-file", "-p", *names], cwd=tmp, capture_output=True, timeout=60)
+    return done.stdout if done.returncode == 0 else None
+
+
+def _own_content(root: Path, rel: str, change: dict, has_head: bool) -> "tuple[str, object]":
+    """このファイルでコミットする内容。("skip", None): コミットするものが無い / ("left", None):
+    ブリッジの変更だけを切り分けられない / ("commit", 状態)。"""
+    before, after = change["before"], change["after"]
+    if before == after:
+        return "skip", None
+    if project_git(root, "check-ignore", "-q", "--", rel).returncode == 0:
+        return "skip", None
+    head = None                                      # (モード, blob の ID)
+    if has_head:
+        listed = project_git(root, "ls-tree", "HEAD", "--", rel)
+        if listed.returncode != 0:
+            return "left", None
+        if listed.stdout.strip():
+            mode, _, oid = listed.stdout.split("\t")[0].split()
+            head = (mode, oid)
+
+    def same(state) -> bool:
+        if state is None or head is None:
+            return state is None and head is None
+        return state[0] == head[0] and _blob_id(root, rel, state) == head[1]
+
+    if change["tainted"] or "?" in (before and before[0], after and after[0]):
+        return "left", None
+    if same(after):
+        return "skip", None
+    if project_git(root, "diff", "--cached", "--quiet", "--", rel).returncode != 0:
+        return "left", None                          # 人がステージした変更がある
+    if same(before):
+        return "commit", after                       # 直前は、コミットと同じ
+    if head is None or before is None or after is None or "120000" in (head[0], before[0], after[0]):
+        return "left", None
+    committed = project_git(root, "cat-file", "blob", head[1], binary=True)
+    if committed.returncode != 0:
+        return "left", None
+    merged = _merge(before[1], committed.stdout, after[1])
+    if merged is None:
+        return "left", None
+    return ("skip", None) if merged == committed.stdout else ("commit", (head[0], merged))
+
+
+def commit_own(target_dir: Path, changes: dict) -> "list[str]":
+    """`changes`(safe_files.journal の、このディレクトリの分)のうち、設定のファイルへのブリッジ自身の
+    変更だけをコミットする。元からある未コミットの変更は、作業中のまま残す。切り分けられなかった・
+    コミットできなかったパスを返す。"""
+    wanted = {rel: c for rel, c in changes.items() if rel.split("/")[0] in GENERATED_PATHS}
+    git = target_dir / ".git"
+    if not wanted or not git.exists():
+        return []
+    if git.is_symlink() or not git.is_dir() or any((git / name).exists() for name in _GIT_BUSY):
+        return sorted(wanted)
+    has_head = project_git(target_dir, "rev-parse", "-q", "--verify", "HEAD").returncode == 0
+    ready, left = {}, []
+    for rel in sorted(wanted):
+        verdict, state = _own_content(target_dir, rel, wanted[rel], has_head)
+        if verdict == "commit":
+            ready[rel] = state
+        elif verdict == "left":
+            left.append(rel)
+    if not ready:
+        return left
+    # 別の index で組み立てて、ふつうにコミットする(コミット前のフックは、そのまま働く)
+    index = git / f"agy-bridge-index.{secrets.token_hex(6)}"
+    env = {"GIT_INDEX_FILE": str(index)}
+    try:
+        done = project_git(target_dir, "read-tree", "HEAD" if has_head else "--empty", env=env)
+        for rel, state in ready.items():
+            if done.returncode != 0:
+                break
+            if state is None:
+                done = project_git(target_dir, "update-index", "--force-remove", "--", rel, env=env)
+                continue
+            oid = _blob_id(target_dir, rel, state, write=True)
+            if oid is None:
+                done = subprocess.CompletedProcess([], 1, "", f"{rel} を登録できません")
+                continue
+            done = project_git(target_dir, "update-index", "--add", "--cacheinfo", f"{state[0]},{oid},{rel}", env=env)
+        if done.returncode == 0:
+            done = project_git(target_dir, "commit", "-q", "-m", COMMIT_MESSAGE, env=env)
+    finally:
+        index.unlink(missing_ok=True)
+    if done.returncode != 0:
+        reason = (done.stderr or done.stdout).strip().splitlines()
+        report(f"  [警告] コミットできませんでした{'（' + reason[-1] + '）' if reason else ''}")
+        return sorted({*left, *ready})
+    project_git(target_dir, "reset", "-q", "HEAD", "--", *ready)       # 本来の index を、新しいコミットに合わせる
+    report(f"  [コミット] 設定の変更をコミットしました（{'、'.join(ready)}）")
+    return left
 
 
 def finish_git(ask: "Confirm", target_dir: "Path | None", inited: bool) -> None:
@@ -977,6 +1103,12 @@ def detach_credentials(ask: "Confirm", project: Project) -> None:
 NEW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")     # ディレクトリ名・プロジェクト名・チャンネル名を兼ねる
 
 
+def channel_name_for(project_name: str) -> "str | None":
+    """プロジェクト名から付けるチャンネル名。Slack の名前に直せないときは None。"""
+    name = re.sub(r"[ .]+", "-", project_name.strip().lower()).strip("-")
+    return name if NEW_NAME_RE.match(name) else None
+
+
 def folder_problem(folder: "Path | None", prefix: Path, config_dir: Path, home: "Path | None" = None) -> "str | None":
     """このディレクトリを、チャンネルに対応づけられない理由。"""
     if folder is None:
@@ -1285,7 +1417,7 @@ def project_status(prefix: Path, config_dir: Path, pr: dict) -> dict:
         if current_cred_profile(folder) is None:
             optional.append("認証情報")
         for name, keys in (("表示名", ("display_name",)), ("アイコン", ("icon_emoji", "icon_url")),
-                           ("モデル", ("model",)), ("effort", ("effort",))):
+                           ("モデル", ("model", "effort"))):
             if not any(e.get(k) for e in entries for k in keys):
                 optional.append(name)
     if folder and folder.is_dir() and not commit_check.installed(folder):

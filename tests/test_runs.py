@@ -438,6 +438,12 @@ def test_a_deny_rule_failure_is_listed(world):
     assert "circumvent" not in world.slack.text()
 
 
+def test_a_read_of_a_file_that_is_not_there_is_not_reported(world):
+    world.finished(world.start("peek"))
+    said = world.slack.text()
+    assert "AGENTS.md" not in said and "secret" in said and "permission denied" in said
+
+
 def test_credential_values_never_reach_slack(world):
     cfg = bridge.CONFIG_PATH.parent
     cred_profiles.write_profile(cred_profiles.profile_path("op", str(cfg)),

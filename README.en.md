@@ -112,7 +112,8 @@ At the end it shows how to start the bridge and **`/agy-setup claim <code>`** (v
 3. Run `/agy-setup` there.
    - **A new project** (`/agy-setup new`): give a name; it creates a private channel and a directory (under
      `~/agy-projects` by default), registers it with agy and maps them.
-   - **An agy project you already use**: create a private channel, invite the bot, and choose "map an existing project".
+   - **An agy project you already use**: choose "map an existing project". The private channel is created there, or pick
+     one you made and invited the bot to.
 4. Talk to it in the mapped channel: `@agy hello`.
 
 Credentials and Google keys / tokens are secrets, so they are registered on the machine as in step 3. See "Setting up
@@ -154,7 +155,7 @@ Items `2`–`7` show their current state on the right (`[設定済み]` = set / 
 
 | Shown | Meaning |
 |---|---|
-| `[利用可能]` (available) | The required settings (the safety rules and `deny`, and a Slack channel) are in place, so it can be used from Slack. "Available" does **not** mean setup is finished: every unset optional item is listed after `未設定（任意）:` (Drive CLI, credentials, display name, icon, model, effort, watched files, permission-button stats). Leave alone what you do not use |
+| `[利用可能]` (available) | The required settings (the safety rules and `deny`, and a Slack channel) are in place, so it can be used from Slack. "Available" does **not** mean setup is finished: every unset optional item is listed after `未設定（任意）:` (Drive CLI, credentials, display name, icon, model, watched files, permission-button stats). Leave alone what you do not use |
 | `[利用不可]` (unavailable) | Some required settings are missing, so it cannot be used from Slack; they are listed after `未設定（必須）:` |
 | `[未設定]` (not set up) | None of the required settings exist (exactly one of available / unavailable / not set up is shown) |
 | `⚠ …` | An inconsistency (a Drive permission without its profile, etc.) |
@@ -169,7 +170,7 @@ If the files setup created in 3-1 and later (`.agents/`, `.gitignore`, and `.age
 
 | Prompt | How to answer |
 |---|---|
-| `コミットしますか? [Y/n]` (commit?) | **Y** (default): commits only those files; they stay in the history and can be undone later. **n**: no commit; the command to run later is shown. In a repository setup just created with `git init`, it commits without asking |
+| `コミットしますか? [Y/n]` (commit?) | **Y** (default): commits only those files; they stay in the history and can be undone later. **n**: no commit; the command to run later is shown. In a repository setup just created with `git init`, it commits without asking (and the channel commits later `/agy-setup` changes automatically too) |
 
 #### 3-2. Mapping a Slack channel
 
@@ -186,8 +187,8 @@ Questions when you answer **y** to the optional items:
 | `表示名` (display name) | Optional. The name on the bot's replies (needs `chat:write.customize`) |
 | `アイコン絵文字` (icon emoji) | Optional, e.g. `test_tube` (the surrounding `:` are optional). **English names only** (lowercase letters, digits, `_` `-` `+`). In a Slack message box, typing a Japanese name such as `:試験管:` is converted by the client, but a post made through the API (as the bridge does) is not converted and shows the literal text `:試験管:`. To find the English name, type `:` and a few letters in the message box, or use an emoji list site (a custom emoji is the name it was registered with). If given, the image URL is not asked |
 | `アイコン画像 URL` (icon image URL) | Only when the emoji is empty. A URL starting with `https://` |
-| `モデル` (model) | A list from `agy models`, fetched in the background when the setup script starts (reused for up to 1 hour); pick by number. `-` = not specified (agy's default model). If the list cannot be fetched, type the ID. A name with `-high` / `-low` already includes the reasoning depth, so leave `effort` empty |
-| `effort（low / medium / high / xhigh / max）` | Empty = agy's default. How deeply the model reasons. Leave it empty if the model name above ends in `-high` etc. (they conflict) |
+| `モデル` (model) | choose by number from the list `agy models` gives (fetched in the background when setup starts; a cache younger than an hour is reused), shown without the trailing `-high`, `-low` and the like. `-` is "unspecified", agy's default model (no effort either). If the list cannot be fetched, type the ID |
+| `effort` | reasoning depth, chosen by number from the values the chosen model has; not asked for a model without any |
 
 The original `config.yaml` is kept as `config.yaml.bak`.
 
