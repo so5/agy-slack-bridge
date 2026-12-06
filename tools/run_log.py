@@ -52,6 +52,7 @@ def lines(ops: "list[tuple[str, str]]") -> "list[str]":
 # 利用者に見せる文は、IT の専門家でない人が読む前提で書く。操作の一覧(コマンド)は見せない(ログに残す)。
 STOPPED_NOTICE = ":warning: システムの再起動で、作業が途中で止まりました。"
 CHECKING_NOTICE = STOPPED_NOTICE + "どこまで進んだか確認します。"
+BEFORE_START_NOTICE = ":warning: システムの再起動で、作業を始める前に止まりました。"
 NOT_CHECKED = "どこまで進んだか、確認できませんでした。「続きをやる」を選ぶと、済んでいる分を確かめてから進めます。"
 QUESTION = "中断した作業をどうしますか？（このスレッドへの返信でも指示できます）"
 # 確認の報告は2行: 何の途中で止まったか(⏳)と、そこまでの結果(✅ か ⚠️)。
@@ -115,8 +116,24 @@ def investigate_prompt(ops: "list[tuple[str, str]]") -> str:
             f"中断した実行で行った操作（ブリッジの記録。{_LEGEND}）:\n{_listed(ops)}")
 
 
-def rerun_prompt(ops: "list[tuple[str, str]]") -> str:
+def _asked(requests) -> str:
+    return "\n\n---\n\n".join(requests)
+
+
+def rerun_prompt(ops: "list[tuple[str, str]]", requests: "list[str] | tuple" = ()) -> str:
+    """requests: 中断した実行に頼まれていたこと。始める前に止まると、会話には残っていないので渡し直す。"""
+    if requests and not ops:
+        return ("ブリッジの停止・再起動で、次の依頼の作業を始める前に止まりました（記録された操作はありません）。"
+                "依頼の作業をしてください。念のため、済んでいる分が無いかを先に確かめ、繰り返してよいか"
+                f"判断できないものは、実行する前に聞いてください。\n依頼:\n{_asked(requests)}")
+    asked = f"\nもとの依頼:\n{_asked(requests)}\n" if requests else ""
     return ("ブリッジの停止・再起動で中断した作業を、やり直してください。先に、済んでいる操作とその結果を確かめ、"
             "完了した書き込み（ファイル、外部サービスへの送信など）は繰り返さないでください。"
-            "繰り返してよいか判断できないものは、実行する前に聞いてください。\n"
+            f"繰り返してよいか判断できないものは、実行する前に聞いてください。{asked}\n"
             f"中断した実行で行った操作（ブリッジの記録。{_LEGEND}）:\n{_listed(ops)}")
+
+
+def carried_prompt(requests: "list[str]", text: str) -> str:
+    """始める前に止まった依頼があるスレッドに返信が来たときに、agy に渡す文。"""
+    return ("（参考: 次の依頼は、システムの再起動のため、まだ実行していません。今回のメッセージに沿って扱ってください）\n"
+            f"{_asked(requests)}\n\n（今回のメッセージ）\n{text}")

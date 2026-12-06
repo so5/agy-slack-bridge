@@ -6,6 +6,7 @@
 一言知らせる。処理の本体は setup_core(端末の setup と同じもの)。AI は呼ばない(新規プロジェクトの
 登録の 1 回を除く)。秘密の値は、ここでは受け取らない。
 """
+import itertools
 import json
 import logging
 import os
@@ -28,6 +29,9 @@ log = logging.getLogger("agy-slack-bridge")
 PREFIX = "setup_"
 MODEL_ACTION = "setup_model"    # モデルの選び直し(画面の中の操作)
 LOADING = "models_loading"
+BACK_ACTION = "setup_back"      # 「戻る」ボタン
+NAV_BLOCK = "setup_nav"
+MAX_DIALOGS = 50                # 履歴を覚えておく画面の数
 NONE = "-"                      # 「使わない」「指定しない」の選択肢
 MAX_OPTIONS = 100
 MODELS_TTL_SEC = 3600
@@ -45,6 +49,8 @@ CHANNEL_MENU = (("look", "見た目とモデル"), ("drive", "Google Drive・ド
 
 class SlackConfirm(core.Confirm):
     """処理の途中の確認は、Slack では聞かない。置き換えなどはせず、そのことを記録する。"""
+
+    commit_button = True
 
     def yes_no(self, label: str, default: bool = True) -> bool:
         report.report(f"  [見送り] 確認が要るため、行いません: {label}")
@@ -97,6 +103,7 @@ def _values(view: dict) -> dict:
     """block_id -> 入力された値(選択なら value。未入力は空文字)。"""
     out = {}
     for block, actions in ((view.get("state") or {}).get("values") or {}).items():
+        block = _base(block)
         v = next(iter(actions.values()), None) or {}
         if v.get("type") == "static_select" or "selected_option" in v:
             out[block] = (v.get("selected_option") or {}).get("value", "")
@@ -109,6 +116,58 @@ def _values(view: dict) -> dict:
 
 def _loading(view: dict) -> bool:
     return any(b.get("block_id") == LOADING for b in view.get("blocks") or [])
+
+
+# --- 戻る ------------------------------------------------------------------------------
+# Slack の画面の積み重ね(戻る矢印)は 3 枚までなので、画面は差し替え、履歴はブリッジが覚えておく。
+
+def _base(block_id: "str | None") -> str:
+    """戻った画面の block_id に付ける番号(`op~3`)を除いたもの。"""
+    return re.sub(r"~\d+$", "", block_id or "")
+
+
+def _renumbered(view: dict, number: "str | None") -> dict:
+    """Slack は同じ block_id の欄の入力を引き継ぐので、戻った画面の欄には、新しい block_id を付ける。"""
+    if not number:
+        return view
+    blocks = [{**b, "block_id": f"{_base(b['block_id'])[:240]}~{number}"}
+              if b.get("block_id") and b["block_id"] != LOADING else b for b in view["blocks"]]
+    return {**view, "blocks": blocks}
+
+
+def _filled(view: dict, values: dict) -> dict:
+    """入力欄の初期値を `values` にした画面。"""
+    blocks = []
+    for block in view["blocks"]:
+        key = _base(block.get("block_id"))
+        if block.get("type") == "input" and key in values:
+            element, value = dict(block["element"]), values[key]
+            if element["type"] == "static_select":
+                field, initial = "initial_option", next((o for o in element["options"] if o["value"] == value), None)
+            elif element["type"] == "conversations_select":
+                field, initial = "initial_conversation", value
+            else:
+                field, initial = "initial_value", value
+            element.pop(field, None)
+            if initial:
+                element[field] = initial
+            block = {**block, "element": element}
+        blocks.append(block)
+    return {**view, "blocks": blocks}
+
+
+def _without_back(view: dict) -> dict:
+    keys = ("type", "callback_id", "title", "close", "submit", "private_metadata")
+    return {**{k: view[k] for k in keys if view.get(k)},
+            "blocks": [b for b in view.get("blocks") or [] if _base(b.get("block_id")) != NAV_BLOCK]}
+
+
+def _with_back(view: dict) -> dict:
+    """最初のメニュー以外の画面には、「戻る」ボタンを付ける。"""
+    if view.get("callback_id") == PREFIX + "menu":
+        return view
+    button = {"type": "button", "action_id": BACK_ACTION, "text": _plain("← 戻る")}
+    return {**view, "blocks": [*view["blocks"], {"type": "actions", "block_id": NAV_BLOCK, "elements": [button]}]}
 
 
 # --- 次の動き ----------------------------------------------------------------------------
@@ -138,6 +197,9 @@ class SetupCommands:
         self.config_path = config_dir / "config.yaml"
         self._busy = threading.Lock()           # 設定の処理は、1 つずつ
         self._names: dict = {}                  # channel -> #name(画面は 3 秒以内に出す)
+        self._history: dict = {}                # 画面の id -> 前の画面と入力(「戻る」用)
+        self._current: dict = {}                # 画面の id -> いま出している画面
+        self._numbers = itertools.count(1)
 
     def prefetch_models(self) -> None:
         """モデルの一覧を、最初の画面に間に合うように取っておく(裏で)。"""
@@ -175,10 +237,11 @@ class SetupCommands:
         if sub not in views:
             respond(f"使い方: `{self.command_name}`（メニュー）、`{self.command_name} new`、`{self.command_name} status`")
             return None
-        view = views[sub](state)
+        view = _with_back(views[sub](state))
         opened = self.client.views_open(trigger_id=payload.get("trigger_id"), view=view)
+        view_id = ((opened or {}).get("view") or {}).get("id")
+        self._now_showing(view_id, view)
         if _loading(view):
-            view_id = ((opened or {}).get("view") or {}).get("id")
             return lambda: self._fill_models(view_id, view)
         return None
 
@@ -282,8 +345,10 @@ class SetupCommands:
                 left = core.commit_own(folder, changed)
                 if left:
                     offers[folder] = left
-        if target and Path(os.path.realpath(target)) not in automatic and core.uncommitted(target):
-            offers[target] = None
+        for folder in [*([target] if target else []), *changes]:
+            if Path(os.path.realpath(folder)) not in automatic and core.uncommitted(folder):
+                if all(os.path.realpath(folder) != os.path.realpath(o) for o in offers):
+                    offers[folder] = None
         return offers
 
     def _offer_commit(self, channel: str, folder: Path, only: "list[str] | None" = None) -> None:
@@ -346,19 +411,90 @@ class SetupCommands:
         channel = state.get("channel")
         if channel is not None and channel not in self.host.channel_map:
             return CLOSE
+        values = _values(view)
         try:
-            response, job = handler(state, _values(view))
-            shown = response.get("view")
-            if job is None and shown and _loading(shown):
-                view_id = view.get("id")
-                job = lambda: self._fill_models(view_id, shown)  # noqa: E731
-            return response, job
+            response, job = handler(state, values)
         except core.SetupError as exc:
-            return show(_view("done", "できません", _section(str(exc)), state, submit=None))
+            response, job = show(_view("done", "できません", _section(str(exc)), state, submit=None))
         except Exception:
             log.exception("setup dialog %s failed", name)
-            return show(_view("done", "エラー", _section("画面を作れませんでした。ブリッジのログを確認してください。"),
-                              state, submit=None))
+            response, job = show(_view("done", "エラー", _section("画面を作れませんでした。ブリッジのログを確認してください。"),
+                                       state, submit=None))
+        return self._moved(view, values, response, job)
+
+    # --- 画面の移り変わり ---
+    def _now_showing(self, view_id: "str | None", view: dict) -> None:
+        if view_id:
+            self._current.pop(view_id, None)
+            self._current[view_id] = view
+            while len(self._current) > MAX_DIALOGS:
+                oldest = next(iter(self._current))
+                self._current.pop(oldest)
+                self._history.pop(oldest, None)
+
+    def _moved(self, view: dict, values: dict, response: dict, job) -> tuple:
+        """送信への応答に合わせて、履歴を進める。"""
+        view_id, action = view.get("id"), response.get("response_action")
+        if action == "errors":              # 戻った画面の block_id には番号がある
+            ids = {_base(b.get("block_id")): b.get("block_id") for b in view.get("blocks") or []}
+            response = {**response, "errors": {ids.get(k, k): v for k, v in response["errors"].items()}}
+        elif action == "clear":
+            self._history.pop(view_id, None)
+            self._current.pop(view_id, None)
+        elif action == "update":
+            if view_id:
+                self._history.setdefault(view_id, []).append((_without_back(view), values))
+            shown = _with_back(response["view"])
+            response = {**response, "view": shown}
+            self._now_showing(view_id, shown)
+            if job is None and _loading(shown):
+                job = lambda: self._fill_models(view_id, shown)  # noqa: E731
+        return response, job
+
+    def _previous(self, frame: "tuple[dict, dict] | None", admin: str) -> dict:
+        """履歴の 1 画面を、入力した値を入れて作り直す。履歴が無ければ(`new` / `status` で直接開いた、
+        ブリッジを再起動した)、メニュー。"""
+        if frame:
+            view, values = frame
+            name, state = view["callback_id"][len(PREFIX):], json.loads(view.get("private_metadata") or "{}")
+            channel = state.get("channel")
+            if channel is None or channel in self.host.channel_map:
+                if name in ("new", "look"):         # モデルの欄は、選んでいたモデルに合わせて作り直す
+                    entry = {} if name == "new" else self._entry(channel)
+                    if "model" in values:
+                        model = None if values["model"] in ("", NONE) else values["model"]
+                        effort = values.get(f"effort:{model}"[:255]) or values.get("effort")
+                        entry = {"model": model, "effort": None if effort == NONE else effort}
+                    view = self._form(name, state, entry)
+                return _filled(view, values)
+        return self._menu_view({"admin": admin})
+
+    def handle_back(self, body: dict) -> None:
+        """「戻る」ボタン: 1 つ前の画面に差し替える。何段でも戻れる。"""
+        self.host.reload_config()
+        view, user = body.get("view") or {}, (body.get("user") or {}).get("id")
+        try:
+            admin = json.loads(view.get("private_metadata") or "{}").get("admin")
+            view_id = view["id"]
+        except (KeyError, ValueError, AttributeError):
+            return
+        if admin != self.host.admin_channel or not self.host.allowed(admin, user, "a setup dialog"):
+            return
+        stack = self._history.get(view_id) or []
+        frame = stack.pop() if stack else None
+        try:
+            previous = self._previous(frame, admin)
+        except Exception:
+            log.exception("could not rebuild the previous setup dialog")
+            previous = self._menu_view({"admin": admin})
+        shown = _with_back(_renumbered(previous, str(next(self._numbers))))
+        self._now_showing(view_id, shown)
+        if not self._update_view(view_id, shown, view.get("hash")):
+            if frame:
+                stack.append(frame)
+            return
+        if _loading(shown):
+            self._fill_models(view_id, shown)
 
     # --- 対象 ---
     def _channel_name(self, channel: str) -> str:
@@ -518,16 +654,22 @@ class SetupCommands:
     def _fill_models(self, view_id: str, shown: dict) -> None:
         """読み込み中の画面に、モデルの欄を入れる。"""
         agy_models.get_models(self.config_dir, self.agy_bin, MODELS_TTL_SEC)
+        if self._current.get(view_id, shown) is not shown:
+            return                          # 待つ間に、別の画面に移った
         state = json.loads(shown["private_metadata"])
         name = shown["callback_id"][len(PREFIX):]
         entry = {} if name == "new" else self._entry(state["channel"])
-        self._update_view(view_id, self._form(name, state, entry, loading=False))
+        filled = _with_back(self._form(name, state, entry, loading=False))
+        self._now_showing(view_id, filled)
+        self._update_view(view_id, filled)
 
-    def _update_view(self, view_id: str, view: dict, hash_: "str | None" = None) -> None:
+    def _update_view(self, view_id: str, view: dict, hash_: "str | None" = None) -> bool:
         try:
             self.client.views_update(view_id=view_id, view=view, **({"hash": hash_} if hash_ else {}))
         except Exception:
             log.warning("could not update a setup dialog (closed meanwhile?)", exc_info=True)
+            return False
+        return True
 
     def handle_model(self, body: dict) -> None:
         """モデルの選び直し: effort の欄を、そのモデルのものにする。"""
@@ -554,7 +696,14 @@ class SetupCommands:
             old, effort = agy_models.normalize(saved.get("model"), saved.get("effort"), known)
             if old == model:
                 entry["effort"] = effort
-        self._update_view(view_id, self._form(name, state, entry, loading=False), view.get("hash"))
+        # 戻った画面なら、block_id の番号を保つ(変えると、入力中の値が消える)
+        number = next((b["block_id"].rsplit("~", 1)[1] for b in view.get("blocks") or []
+                       if "~" in (b.get("block_id") or "")), None)
+        typed = {k: v for k, v in values.items() if k != "effort" and not k.startswith("effort:")}
+        form = _filled(self._form(name, state, entry, loading=False), typed)
+        shown = _with_back(_renumbered(form, number))
+        self._now_showing(view_id, shown)
+        self._update_view(view_id, shown, view.get("hash"))
 
     def _form(self, name: str, state: dict, entry: dict, loading: bool = True) -> dict:
         """モデルの欄がある画面(新規 / 見た目とモデル)。"""
@@ -729,9 +878,27 @@ class SetupCommands:
                                lambda: self._write_entry(channel, **look),
                                notify={channel: f"モデル: {model or '既定'}" + (f" / {effort}" if effort else "")}))
 
+    def _profile_label(self, profile: str, channel: str) -> str:
+        """Google Drive 等のプロファイルの呼び方。名前はプロジェクト ID のことが多いので、使っている
+        プロジェクトと、サービスアカウント名(メールアドレスの @ より前)で示す。"""
+        project_id = self._entry(channel).get("project")
+        email = google_mcp_setup.service_account_email(profile)
+        account = email.split("@")[0] if email else profile[:8]
+        users = core.profile_users(profile, project_id)
+        if profile == core.default_profile_name(project_id or "") or (
+                not users and profile == google_mcp_setup.current_profile(self._folder(channel))):
+            who = "このプロジェクト専用"
+        elif users:
+            name = users[0] if len(users[0]) <= 25 else users[0][:24] + "…"
+            who = f"「{name}」" + (f"ほか{len(users) - 1}件" if len(users) > 1 else "") + "と同じ"
+        else:
+            who = "未使用"
+        return f"{who}（{account}）"
+
     def _drive_view(self, state):
-        current = google_mcp_setup.current_profile(self._folder(state["channel"]))
-        options = [(NONE, "使わない"), *((p, p) for p in google_mcp_setup.list_profiles())]
+        channel = state["channel"]
+        current = google_mcp_setup.current_profile(self._folder(channel))
+        options = [(NONE, "使わない"), *((p, self._profile_label(p, channel)) for p in google_mcp_setup.list_profiles())]
         blocks = _section("プロファイル（サービスアカウントの鍵）の作成は、マシンにログインして行います。") + \
             [_select("profile", "プロファイル", options, current or NONE)]
         return _view("drive", "Google Drive 等", blocks, state, submit="保存")
@@ -743,9 +910,10 @@ class SetupCommands:
         if profile == NONE:
             return start(self._on_project("Google Drive 等を外す", channel, core.detach_drive,
                                           "Google Drive 等は使えなくなりました"))
+        label = self._profile_label(profile, channel)
         return start(self._on_project("Google Drive 等の設定", channel,
                                       lambda project: core.attach_drive(SlackConfirm(), project, profile),
-                                      f"Google Drive 等を使えるようになりました（プロファイル {profile}）"))
+                                      f"Google Drive 等を使えるようになりました（プロファイル: {label}）"))
 
     def _google_profiles(self) -> "list[str]":
         directory = self.config_dir / "google"

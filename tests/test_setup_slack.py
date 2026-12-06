@@ -10,6 +10,7 @@ import agy_models
 import agy_settings
 import bridge
 import claim
+import google_mcp_setup
 import install
 import setup_core
 import setup_slack
@@ -576,3 +577,142 @@ def test_a_failed_install_shows_only_the_reason():
     output = "\n".join(["noise"] * 40 + ["ERROR: apt_package[x] had an error", "E: Unable to locate package x"] + ["more"] * 9)
     assert tool_catalog.failure_excerpt(output) == "ERROR: apt_package[x] had an error\nE: Unable to locate package x"
     assert tool_catalog.failure_excerpt("a\nb") == "a\nb"
+
+
+# --- .gitignore, .env, wording, profile names ----------------------------------------------------
+
+def test_a_repository_without_a_gitignore_gets_one(world):
+    folder = world.tmp / "plain"
+    folder.mkdir()
+    (folder / "memo.txt").write_text("a person's file\n")
+    world.project("plain", folder)
+    world.submit(world.submit(world.menu("map"), target=WORK, project="id-plain")["view"])
+    ignored = (folder / ".gitignore").read_text().splitlines()
+    assert "scratch/" in ignored and "inbox/" in ignored
+    assert _git(folder, "show", "HEAD:.gitignore") == (folder / ".gitignore").read_text()
+    assert _git(folder, "status", "--porcelain") == "?? memo.txt\n"
+
+
+def test_mapping_a_repository_says_only_that_the_button_commits(mapped):
+    said = mapped.slack.said(ADMIN)
+    assert "見送り" not in said and "コミットしませんでした" not in said
+    assert any(b["elements"][0].get("action_id") == "setup_commit"
+               for p in mapped.slack.posts for b in p.get("blocks") or [] if b["type"] == "actions")
+
+
+def test_env_is_readable_by_its_owner_only(mapped):
+    env = mapped.folder / ".env"
+    env.write_text("A=1\n")
+    env.chmod(0o664)
+    mapped.submit(mapped.channel_op(WORK, "env"), name="REF", value="op://v/i/f")
+    assert env.stat().st_mode & 0o777 == 0o600 and "A=1" in env.read_text()
+
+
+def test_drive_profiles_are_called_by_who_uses_them(mapped, monkeypatch):
+    world = mapped
+    other = world.tmp / "other"
+    other.mkdir()
+    world.project("accountant", other)
+    using = {str(other): "0f2b7c1e-shared", str(world.folder): None}
+    monkeypatch.setattr(google_mcp_setup, "list_profiles",
+                        lambda: ["id-existing", "0f2b7c1e-shared", "9a9a9a9a-idle", "mine-by-hand"])
+    monkeypatch.setattr(google_mcp_setup, "current_profile", lambda folder: using.get(str(folder)))
+    monkeypatch.setattr(google_mcp_setup, "service_account_email",
+                        lambda name: None if name == "9a9a9a9a-idle" else f"sa-{name[:4]}@x.iam.gserviceaccount.com")
+
+    def shown():
+        view = world.channel_op(WORK, "drive")
+        return [o["text"]["text"] for o in _blocks(view)["profile"]["element"]["options"]]
+    assert shown() == ["使わない", "このプロジェクト専用（sa-id-e）", "「accountant」と同じ（sa-0f2b）",
+                       "未使用（9a9a9a9a）", "未使用（sa-mine）"]
+    using[str(world.folder)] = "mine-by-hand"
+    assert shown()[-1] == "このプロジェクト専用（sa-mine）"
+
+
+# --- 戻る -------------------------------------------------------------------------------------
+
+def _back(world, view, view_id="V9", user=OWNER):
+    before = len(world.slack.updated_views)
+    world.setup.handle_back({"user": {"id": user}, "view": {**view, "id": view_id, "hash": "h"}})
+    return world.slack.updated_views[-1] if len(world.slack.updated_views) > before else None
+
+
+def _go(world, view, view_id="V9", **values):
+    state = {"values": {k: {"v": {"type": "plain_text_input", "value": v}} for k, v in values.items()}}
+    response, job = world.setup.handle_view({"user": {"id": OWNER}, "view": {**view, "id": view_id, "state": state}})
+    if job:
+        job()
+    return response
+
+
+def _value(view, block):
+    element = next(b for b in view["blocks"] if setup_slack._base(b.get("block_id")) == block)["element"]
+    return element.get("initial_value") or (element.get("initial_option") or {}).get("value")
+
+
+def _has_back(view):
+    return any(e.get("action_id") == setup_slack.BACK_ACTION
+               for b in view["blocks"] if b["type"] == "actions" for e in b["elements"])
+
+
+def test_back_goes_all_the_way_to_the_menu_with_what_was_entered(mapped):
+    world = mapped
+    world.command()
+    menu = world.slack.views[-1]
+    assert not _has_back(menu)
+    pick = _go(world, menu, op="pick")["view"]
+    env = _go(world, pick, target=WORK, op="env")["view"]
+    confirm = _go(world, env, name="REGION", value="tokyo")["view"]
+    assert all(_has_back(v) for v in (pick, env, confirm))
+    assert _back(world, confirm, user=OTHER) is None
+    env2 = _back(world, confirm)
+    assert env2["callback_id"] == "setup_env" and (_value(env2, "name"), _value(env2, "value")) == ("REGION", "tokyo")
+    assert {b["block_id"] for b in env2["blocks"] if b["type"] == "input"} != {"name", "value"}    # numbered anew
+    wrong = _go(world, env2, name="lower", value="x")
+    assert set(wrong["errors"]) <= {b.get("block_id") for b in env2["blocks"]}
+    pick2 = _back(world, env2)
+    assert (_value(pick2, "target"), _value(pick2, "op")) == (WORK, "env")
+    menu2 = _back(world, pick2)
+    assert menu2["callback_id"] == "setup_menu" and _value(menu2, "op") == "pick" and not _has_back(menu2)
+    # and forward again from a screen that was gone back to
+    assert _go(world, menu2, op="status")["view"]["callback_id"] == "setup_done"
+    assert not (world.folder / ".env").exists()
+
+
+def test_back_from_a_directly_opened_screen_is_the_menu(mapped):
+    world = mapped
+    world.command("status")
+    status = world.slack.views[-1]
+    assert _has_back(status)
+    assert _back(world, status, view_id=f"V{len(world.slack.views)}")["callback_id"] == "setup_menu"
+
+
+def test_back_keeps_the_model_and_effort(mapped):
+    world = mapped
+    agy_models.save_cache(world.cfg, MODELS)
+    world.command("new")
+    view = world.slack.views[-1]
+    confirm_like = _go(world, view, name="demo2", display_name="D", icon_emoji="", model="flash",
+                       **{"effort:flash": "high"})
+    assert confirm_like == {"response_action": "clear"}                  # run: nothing to go back from
+    world.command()
+    pick = _go(world, world.slack.views[-1], op="pick")["view"]
+    look = _go(world, pick, target=WORK, op="look")["view"]
+    state = {"values": {"model": {"setup_model": {"type": "static_select", "selected_option": {"value": "flash"}}}}}
+    world.setup.handle_model({"user": {"id": OWNER}, "view": {**look, "id": "V9", "state": state}})
+    assert _has_back(world.slack.updated_views[-1])
+    assert _back(world, world.slack.updated_views[-1])["callback_id"] == "setup_pick"
+
+
+def test_a_model_list_arriving_late_does_not_replace_another_screen(mapped, monkeypatch):
+    world = mapped
+    monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: [])
+    world.command()
+    pick = _go(world, world.slack.views[-1], op="pick")["view"]
+    state = {"values": {k: {"v": {"type": "plain_text_input", "value": v}} for k, v in
+                        {"target": WORK, "op": "look"}.items()}}
+    response, job = world.setup.handle_view({"user": {"id": OWNER}, "view": {**pick, "id": "V9", "state": state}})
+    _back(world, response["view"])
+    monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: MODELS)
+    job()
+    assert world.slack.updated_views[-1]["callback_id"] == "setup_pick"

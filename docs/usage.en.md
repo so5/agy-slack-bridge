@@ -95,7 +95,19 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   `~/.gemini/antigravity-cli/brain/<id>/` artifact directory - deliberately
   not "any absolute path agy happens to mention," to avoid ever turning a
   response into a way to exfiltrate an arbitrary file elsewhere on the box.
-  Capped at 20MB and 5 files per reply. These are not uploaded even when a reply links them:
+- **Only files the run created or whose content it changed are attached by themselves** (20MB each, 5 per reply), so
+  that merely asking for a list of files does not send their content to Slack. Files that were already there and are
+  unchanged, and anything beyond the 5, are not attached: a "<name> を添付" (attach) button appears under the reply (a
+  menu from 4 files on).
+  - This compares against a record (content hashes of the files of the uploadable types) taken before agy gets the
+    request; the wording of the request is not interpreted. What cannot be recorded (inside `.git`, `node_modules`,
+    `.venv` and the like, or when there are very many files), and copies or renames of content that was already there,
+    get a button.
+  - A file changed by a person or another thread during the run counts as changed.
+  - Only the owner can press the button. Eligibility is checked again at that moment, and the content as it is then is
+    attached (with a note if it changed since the reply).
+  - The status check after a restart offers no buttons.
+- These are neither attached nor offered, even when a reply links them:
   - the files that steer the agent (`AGENTS.md`, `GEMINI.md`, anything under `.agents/`);
   - a file received as an attachment whose content is still what came in (copies elsewhere included;
     once changed, it is uploaded).
@@ -146,6 +158,13 @@ While a run is going, the bridge records what agy does (commands, file edits, MC
 stopping or restarting the bridge cuts a run off, the next start does this in the thread. The posts are short ones,
 written for a reader who is not an engineer:
 
+**If it stopped before doing anything** (no operation recorded), there is no check: the bridge says it stopped before
+starting the work ("作業を始める前に止まりました") and offers "続きをやる" and "やめる". "続きをやる" hands the original
+request to agy again (asking it to first make sure nothing was already done). A reply in the thread is passed on with
+the original request too. The request text is kept in the bridge's state database until the run ends.
+
+With operations recorded, it goes like this:
+
 1. **Says the work stopped part way** (without calling agy). The list of operations is not posted; it goes to the
    bridge's log (✅ done / ⚠️ exit code other than 0 / ❌ failed / ⏳ completion not confirmed / ✋ waiting for
    permission / 🚫 refused).
@@ -162,7 +181,7 @@ written for a reader who is not an engineer:
      that is said (with the expected recovery time when the quota is the reason).
 3. **Buttons.**
    - "続きをやる" (carry on) asks, in the normal mode, to redo the interrupted work after making sure finished writes
-     are not repeated.
+     are not repeated. The original request is included.
    - "やめる" (leave it) ends it without calling agy.
    - "調査する" (look into it) asks agy to examine the unconfirmed results and the operation it stopped in, and report
      (it is told not to redo or continue the work). As in a normal run, MCP servers are available and the project is
@@ -203,6 +222,9 @@ owner alone to use the management channel.
 - **After updating from an earlier version:** with an owner but no management channel, running `/agy-setup` in a
   private channel with no project makes it the management channel.
 - `/agy-setup` (menu), `/agy-setup new`, `/agy-setup status`.
+- Every dialog except the menu has a "← 戻る" (back) button, to any depth, keeping what was entered. From a dialog opened
+  directly with `new` or `status`, and after a bridge restart, it goes to the menu. Running an operation closes the
+  dialog, so there is no undo.
 
 | Can do | |
 |---|---|
@@ -210,9 +232,9 @@ owner alone to use the management channel.
 | Map an existing project | maps a project registered with agy to a private channel (with a confirmation). The channel is newly created with you invited (named after the project if left empty), or one the bot was already invited to |
 | Appearance and model | display name (only how posts look; you still mention the bot), icon emoji, model, effort. Model and effort are separate fields; effort offers only what the model has (no field for a model without any, or "unspecified") |
 | Automatic commits of setting files | see "Committing the setting files" below |
-| Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine |
+| Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine. Google Drive etc. profiles are shown as "for this project only", "same as <project>" or "unused", with the service account name (the part of its address before `@`) |
 | Calendar/Mail write permission | ask every time / permanent permission, confirmed with the list of projects affected |
-| `.env` | add or delete references (`op://…`) and non-secret values. Token-like values and names such as `PATH` are refused. Never committed; added to `.gitignore` |
+| `.env` | add or delete references (`op://…`) and non-secret values. Token-like values and names such as `PATH` are refused. Never committed; added to `.gitignore`. `.env` gets mode 600 (readable and writable by you only) |
 | Permission mode | `ask` / `relaxed` (with a confirmation) |
 | Tools | see "Installing tools" below |
 | Others | re-place rules and hooks, remove a mapping, change the projects directory |

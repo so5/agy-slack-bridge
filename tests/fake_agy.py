@@ -126,6 +126,13 @@ class Session:
                             toolCallId=f"call_peek{i}", title=f"File {name}", rawInput={"Path": name}, rawOutput=why)
             self.say("読んだ")
             self.end(prompt_id)
+        elif word == "make":                      # "make a,b c,d": writes a and b, then links c and d
+            written, _, linked = rest.partition(" ")
+            for name in filter(None, written.split(",")):
+                with open(name, "w") as f:
+                    f.write(f"made {name}")
+            self.say(" ".join(f"[{n}](file://{os.path.abspath(n)})" for n in linked.split(",")))
+            self.end(prompt_id)
         elif word == "text":
             self.say(rest)
             self.end(prompt_id)

@@ -135,9 +135,9 @@ def project_git(root: Path, *args: str, data: "bytes | None" = None, binary: boo
     return subprocess.CompletedProcess(cmd, done.returncode, out, errors)
 
 
-def put(root: Path, rel, text: "str | bytes") -> None:
+def put(root: Path, rel, text: "str | bytes", mode: "int | None" = None) -> None:
     try:
-        safe_files.write(root, rel, text)
+        safe_files.write(root, rel, text, mode)
     except safe_files.Unsafe as exc:
         raise SetupError(f"エラー: {exc}") from None
 
@@ -302,15 +302,16 @@ def warn_if_no_frontmatter(path: Path) -> None:
 
 
 def ensure_ignored(target_dir: Path, name: str, comment: str) -> None:
-    """`name/` を .gitignore に足す。.gitignore に name について一切記載が無いプロジェクトにだけ、
-    素朴な除外を足す。既に何らかのルールがあれば、導入者の意図したものとして触らない。"""
+    """`name/` を .gitignore に足す(無ければ作る)。.gitignore に name について一切記載が無いプロジェクトに
+    だけ、素朴な除外を足す。既に何らかのルールがあれば、導入者の意図したものとして触らない。"""
     try:
         raw = safe_files.read(target_dir, ".gitignore")
     except safe_files.Unsafe as exc:
         report(f"  [警告] .gitignore を変更しません: {exc}")
         return
     if raw is None:
-        report("  [スキップ] .gitignore がないので、除外の追記はしませんでした")
+        put(target_dir, ".gitignore", f"# {comment}\n{name}/\n")
+        report(f"  [作成] .gitignore を作り、{name}/ を除外しました")
         return
     text = raw.decode("utf-8", errors="surrogateescape")
     if any(name in l for l in text.splitlines()):
@@ -482,6 +483,8 @@ def finish_git(ask: "Confirm", target_dir: "Path | None", inited: bool) -> None:
     if not paths:
         return
     names = "、".join(paths)
+    if not inited and getattr(ask, "commit_button", False):
+        return          # 処理の後に、コミットのボタン(自動コミットのプロジェクトは、そのコミット)がある
     if not inited:
         report(f"  セットアップで作った・書き換えたファイル（{names}）が、まだコミットされていません。")
         if not ask.yes_no("コミットしますか?（変更履歴に残り、あとで元に戻せます。これらのファイルだけをコミットします）", default=True):
@@ -1236,7 +1239,7 @@ def env_entry_problem(name: str, value: "str | None") -> "str | None":
 
 def edit_env(target_dir: Path, name: str, value: "str | None") -> None:
     """プロジェクト直下の .env の 1 行を、足す・置き換える・消す(value が None)。コミットはせず、
-    .gitignore に入れる。"""
+    .gitignore に入れる。権限は、本人だけが読み書きできる 600 にする。"""
     problem = env_entry_problem(name, value)
     if problem:
         raise SetupError(problem)
@@ -1262,7 +1265,7 @@ def edit_env(target_dir: Path, name: str, value: "str | None") -> None:
         put(target_dir, ".gitignore", (rules + ("" if rules.endswith("\n") or not rules else "\n")
                                       + f"{ENV_FILE}\n").encode("utf-8", errors="surrogateescape"))
         report(f"  [追加] .gitignore に {ENV_FILE} を追記しました")
-    put(target_dir, ENV_FILE, text.encode("utf-8", errors="surrogateescape"))
+    put(target_dir, ENV_FILE, text.encode("utf-8", errors="surrogateescape"), 0o600)
     report(f"  [更新] {ENV_FILE} の {name} を" + ("削除しました" if value is None else "書きました"))
     if (target_dir / ".git").exists() and project_git(target_dir, "ls-files", "--error-unmatch", "--", ENV_FILE
                                                       ).returncode == 0:

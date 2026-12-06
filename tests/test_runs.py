@@ -2,6 +2,7 @@
 conversations, and who the bridge reacts to."""
 import io
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ import pytest
 
 import bridge
 import cred_profiles
+import file_snapshot
 
 OWNER, SELF, OTHER, BOT = "U0OWNER", "U0SELF", "U0OTHER", "U0BOT"
 FAKE = Path(__file__).with_name("fake_agy.py")
@@ -747,6 +749,122 @@ def test_attachments_as_received_and_agent_files_are_not_sent_back(world, monkey
     assert found("alias.md", "edited.txt", "summary.txt") == ["edited.txt", "summary.txt"]
     (root / "inbox/1.0/in.txt").write_text("fixed in place")
     assert found("inbox/1.0/in.txt") == ["in.txt"]
+
+
+# --- files linked in a reply ---------------------------------------------------------------
+
+def _uploaded(world):
+    return sorted(u["filename"] for u in world.slack.uploads)
+
+
+def _offer_elements(world):
+    return [e for p in world.slack.posts if p["text"] == bridge.OFFER_TEXT for e in p["blocks"][-1]["elements"]]
+
+
+def _press(world, element, user=OWNER, value=None):
+    action = {"action_id": element["action_id"]}
+    if element["type"] == "static_select":
+        action["selected_option"] = {"value": value}
+    else:
+        action["value"] = element["value"]
+    assert bridge.FILE_ACTIONS.match(element["action_id"])
+    world.bridge.handle_file({"channel": {"id": "C1"}, "user": {"id": user}, "message": {"ts": "1.0"},
+                              "actions": [action]})
+
+
+def test_only_what_the_run_made_or_changed_is_attached_by_itself(world):
+    (world.root / "old.md").write_text("old")
+    (world.root / "edited.md").write_text("before")
+    thread = world.start("make new.md,edited.md old.md,new.md,edited.md")
+    world.finished(thread)
+    assert _uploaded(world) == ["edited.md", "new.md"]
+    (button,) = _offer_elements(world)
+    assert button["text"]["text"] == "old.md を添付"
+    _press(world, button, user=OTHER)
+    assert len(world.slack.uploads) == 2
+    _press(world, button)
+    sent = world.slack.uploads[-1]
+    assert sent["filename"] == "old.md" and sent["file"] == b"old" and sent["thread_ts"] == thread
+    assert "initial_comment" not in sent
+    (world.root / "old.md").write_text("newer")
+    _press(world, button)
+    assert world.slack.uploads[-1]["file"] == b"newer" and "変わって" in world.slack.uploads[-1]["initial_comment"]
+    (world.root / "old.md").unlink()
+    (world.root / "old.md").symlink_to(world.root / "edited.md")        # something else under the name
+    count = len(world.slack.uploads)
+    _press(world, button)
+    assert len(world.slack.uploads) == count and "添付できません" in world.slack.posts[-1]["text"]
+
+
+def test_many_files_are_offered_as_a_menu_and_a_copy_is_not_new(world):
+    names = [f"f{i}.md" for i in range(4)]
+    for name in names:
+        (world.root / name).write_text(name)
+    thread = world.start(f"make copy.md {','.join(names)}")
+    world.finished(thread)
+    assert world.slack.uploads == []
+    (menu,) = _offer_elements(world)
+    assert [o["text"]["text"] for o in menu["options"]] == names
+    _press(world, menu, value=menu["options"][2]["value"])
+    assert _uploaded(world) == ["f2.md"]
+    snapshot = file_snapshot.Snapshot([world.root], bridge.UPLOADABLE_EXTS, bridge.UPLOAD_MAX_BYTES)
+    (world.root / "renamed.md").write_text("f1.md")
+    (world.root / "fresh.md").write_text("fresh")
+    (world.root / "node_modules").mkdir()
+    (world.root / "node_modules" / "x.md").write_text("not looked at")
+    changed = lambda n: snapshot.changed((world.root / n).resolve())
+    assert [changed(n) for n in ("renamed.md", "fresh.md", "node_modules/x.md", "f0.md")] == [False, True, False, False]
+
+
+# --- stopped before anything was done ------------------------------------------------------
+
+def test_a_run_stopped_before_anything_was_done_keeps_its_request(world, monkeypatch):
+    thread = cut_off(world, monkeypatch, "background 集計して", until="開始した")
+    calls = len(world.calls())
+    world.bridge.report_interrupted_runs()
+    world.bridge.follow_up_interruptions()
+    (notice,) = after_restart(world)
+    assert "作業を始める前に止まりました" in notice and len(world.calls()) == calls       # no check
+    assert labels(world) == ["続きをやる", "やめる"]
+    sent = len(world.received("session/prompt"))
+    kept = []
+    monkeypatch.setattr(world.store, "add_request", lambda channel, ts, text: kept.append(text))
+    world.click("resume_rerun")
+    wait(lambda: len(world.received("session/prompt")) > sent)
+    prompt = world.received("session/prompt")[-1]["params"]["prompt"][0]["text"]
+    assert "background 集計して" in prompt and "始める前に止まりました" in prompt
+    world.finished(thread)
+    assert kept == ["background 集計して"]         # cut off again, the request itself is asked once more
+
+
+def test_a_reply_in_a_thread_that_never_got_a_conversation_carries_the_request(world):
+    world.store.begin_run("C1", "50.0")
+    world.store.add_request("C1", "50.0", "月次の集計をして")
+    world.bridge.report_interrupted_runs()
+    assert "作業を始める前に止まりました" in world.slack.posts[-1]["text"]
+    world.message("text お願い", thread="50.0")                          # no mention
+    world.finished("50.0")
+    prompt = world.received("session/prompt")[-1]["params"]["prompt"][0]["text"]
+    assert "月次の集計をして" in prompt and "text お願い" in prompt and world.store.interruptions() == []
+
+
+def test_the_request_goes_along_with_recorded_operations(world, monkeypatch):
+    offered(world, monkeypatch)
+    sent = len(world.received("session/prompt"))
+    world.click("resume_rerun")
+    wait(lambda: len(world.received("session/prompt")) > sent)
+    prompt = world.received("session/prompt")[-1]["params"]["prompt"][0]["text"]
+    assert "もとの依頼:\nsteps" in prompt and "step-c" in prompt
+
+
+def test_a_state_file_of_an_earlier_version_gains_the_requests(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE interruptions (token TEXT PRIMARY KEY, channel_id TEXT NOT NULL, thread_ts TEXT "
+                   "NOT NULL, ops TEXT NOT NULL, state TEXT NOT NULL, message_ts TEXT, UNIQUE (channel_id, thread_ts))")
+        db.execute("INSERT INTO interruptions VALUES ('t', 'C1', '1.0', '[]', 'offered', NULL)")
+    store = bridge.ThreadStore(path)
+    assert store.interruptions()[0]["requests"] == [] and not store.unstarted("C1", "1.0")
 
 
 def test_no_restart_notice_into_a_channel_with_others(world):

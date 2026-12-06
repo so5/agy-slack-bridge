@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -39,7 +40,7 @@ def load_cache(config_dir: Path) -> "tuple[float, list[tuple[str, str]]]":
 
 def save_cache(config_dir: Path, models: "list[tuple[str, str]]") -> None:
     path = Path(config_dir) / CACHE_NAME
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")   # 同時に取得することがある
     try:
         tmp.write_text(json.dumps({"ts": time.time(), "models": models}, ensure_ascii=False), encoding="utf-8")
         os.chmod(tmp, 0o600)

@@ -48,6 +48,7 @@ import access  # noqa: E402
 import agy_acp  # noqa: E402
 import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
+import file_snapshot  # noqa: E402
 import sandbox  # noqa: E402
 import run_log  # noqa: E402
 import setup_slack  # noqa: E402
@@ -89,6 +90,10 @@ AGY_BRAIN_DIR = Path("~/.gemini/antigravity-cli/brain").expanduser()
 # into a generic "fetch me any file on the box" primitive.
 UPLOADABLE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".csv", ".xlsx", ".md", ".txt"}
 UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+UPLOAD_AUTO_MAX = 5         # one reply attaches at most this many by itself
+UPLOAD_OFFER_MAX = 100      # and offers at most this many more (Slack caps a menu at 100)
+UPLOAD_BUTTONS_MAX = 3      # more than this are offered as a menu
+OFFER_TEXT = ":paperclip: 次のファイルは、自動では添付していません（もとからあって、この作業で変わっていないものなど）。必要なら選んでください。"
 
 
 
@@ -555,7 +560,23 @@ class ThreadStore:
                 ops TEXT NOT NULL,
                 state TEXT NOT NULL,
                 message_ts TEXT,
+                requests TEXT NOT NULL DEFAULT '[]',
                 UNIQUE (channel_id, thread_ts)
+            )""",
+            """CREATE TABLE IF NOT EXISTS run_requests (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                thread_ts TEXT NOT NULL,
+                text TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS offered_files (
+                token TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                thread_ts TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                sha256 TEXT NOT NULL
             )""",
             """CREATE TABLE IF NOT EXISTS received_files (
                 project_id TEXT NOT NULL,
@@ -570,6 +591,8 @@ class ThreadStore:
             )""",
         ):
             self._conn.execute(ddl)
+        if "requests" not in [r[1] for r in self._conn.execute("PRAGMA table_info(interruptions)")]:
+            self._conn.execute("ALTER TABLE interruptions ADD COLUMN requests TEXT NOT NULL DEFAULT '[]'")
         self._conn.commit()
 
     def _write(self, sql: str, args: tuple = ()) -> None:
@@ -611,12 +634,34 @@ class ThreadStore:
     def was_received(self, project_id: str, sha256: str) -> bool:
         return bool(self._read("SELECT 1 FROM received_files WHERE project_id=? AND sha256=?", (project_id, sha256)))
 
+    # A file linked in a reply and not attached by itself: what its button is about.
+    def add_offered_file(self, token: str, channel_id: str, thread_ts: str, project_id: str,
+                         conversation_id: str, path: str, sha256: str) -> None:
+        self._write("INSERT INTO offered_files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (token, channel_id, thread_ts, project_id, conversation_id, path, sha256))
+
+    def offered_file(self, token: str, channel_id: str) -> "dict | None":
+        rows = self._read("SELECT thread_ts, project_id, conversation_id, path, sha256 FROM offered_files "
+                          "WHERE token=? AND channel_id=?", (token, channel_id))
+        return dict(zip(("thread", "project", "conversation", "path", "sha256"), rows[0])) if rows else None
+
+    # What was asked of the runs in progress, to ask again when a restart cuts one off.
+    def add_request(self, channel_id: str, thread_ts: str, text: str) -> None:
+        self._write("INSERT INTO run_requests (channel_id, thread_ts, text) VALUES (?, ?, ?)",
+                    (channel_id, thread_ts, text))
+
+    def remove_request(self, channel_id: str, thread_ts: str, text: str) -> None:
+        self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=? AND text=?",
+                    (channel_id, thread_ts, text))
+
     def begin_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("INSERT OR REPLACE INTO active_runs (channel_id, thread_ts) VALUES (?, ?)",
                     (channel_id, thread_ts))
 
     def end_run(self, channel_id: str, thread_ts: str) -> None:
+        self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
         self._write("DELETE FROM active_runs WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
 
@@ -652,23 +697,34 @@ class ThreadStore:
                 ops = self._conn.execute(
                     "SELECT describe, status FROM run_ops WHERE channel_id=? AND thread_ts=? ORDER BY seq",
                     (channel_id, thread_ts)).fetchall()
+                requests = [r[0] for r in self._conn.execute(
+                    "SELECT text FROM run_requests WHERE channel_id=? AND thread_ts=? ORDER BY seq",
+                    (channel_id, thread_ts))]
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO interruptions (token, channel_id, thread_ts, ops, state) "
-                    "VALUES (?, ?, ?, ?, 'new')",
-                    (uuid.uuid4().hex[:16], channel_id, thread_ts, json.dumps(ops, ensure_ascii=False)))
+                    "INSERT OR REPLACE INTO interruptions (token, channel_id, thread_ts, ops, state, requests) "
+                    "VALUES (?, ?, ?, ?, 'new', ?)",
+                    (uuid.uuid4().hex[:16], channel_id, thread_ts, json.dumps(ops, ensure_ascii=False),
+                     json.dumps(requests, ensure_ascii=False)))
             self._conn.execute("DELETE FROM active_runs")
             self._conn.execute("DELETE FROM run_ops")
+            self._conn.execute("DELETE FROM run_requests")
             self._conn.commit()
 
-    _INTERRUPTION = "SELECT token, channel_id, thread_ts, ops, state, message_ts FROM interruptions"
+    _INTERRUPTION = "SELECT token, channel_id, thread_ts, ops, state, message_ts, requests FROM interruptions"
 
     @staticmethod
     def _interruption(row) -> dict:
         return {"token": row[0], "channel": row[1], "thread": row[2],
-                "ops": [tuple(o) for o in json.loads(row[3])], "state": row[4], "message_ts": row[5]}
+                "ops": [tuple(o) for o in json.loads(row[3])], "state": row[4], "message_ts": row[5],
+                "requests": json.loads(row[6])}
 
     def interruptions(self) -> "list[dict]":
         return [self._interruption(r) for r in self._read(self._INTERRUPTION + " ORDER BY rowid")]
+
+    def unstarted(self, channel_id: str, thread_ts: str) -> bool:
+        """Whether the thread was interrupted before anything was recorded, with its request kept."""
+        return bool(self._read("SELECT 1 FROM interruptions WHERE channel_id=? AND thread_ts=? AND ops='[]' "
+                               "AND requests!='[]'", (channel_id, thread_ts)))
 
     def advance_interruption(self, token: str, before: str, after: str) -> bool:
         """False when it is no longer in `before` (dropped by a reply, or already taken)."""
@@ -944,62 +1000,82 @@ def _is_agent_config(path: Path) -> bool:
     return path.name in AGENT_CONFIG_NAMES or ".agents" in path.parts
 
 
-def _extract_uploadable_files(response_text: str, project_id: str, conversation_id: str,
-                              was_received: "Optional[Callable[[str], bool]]" = None) -> list[Path]:
-    """Finds file:// links in agy's response (e.g. "generated this chart:
-    file:///.../chart.png") that point at real, safely-scoped local files,
-    so the bridge can upload them to Slack directly instead of leaving a
-    dead file:// link nothing in Slack can open. Deliberately narrow:
-    - only image/document-ish extensions (UPLOADABLE_EXTS), never an
-      arbitrary file agy happens to mention;
-    - only under this project's own workspace (per _project_root) or this
-      conversation's own brain/artifact directory - never an arbitrary
-      absolute path, which could otherwise leak something sensitive
-      elsewhere on the box if a response ever named one;
+def _upload_roots(project_id: str, conversation_id: str) -> "list[Path]":
+    """Where a file to be sent to Slack may be: the project's own workspace and this conversation's
+    own brain/artifact directory. They need not exist yet."""
+    proj_root = _project_root(project_id)
+    return [Path(os.path.realpath(r)) for r in (proj_root, AGY_BRAIN_DIR / conversation_id) if r]
+
+
+def _may_upload(raw: str, roots: "list[Path]", was_received: "Optional[Callable[[str], bool]]" = None) -> Optional[Path]:
+    """The real path of the file `raw` names, when it may be sent to Slack; deliberately narrow:
+    - only image/document-ish extensions (UPLOADABLE_EXTS), never an arbitrary file;
+    - only under one of `roots` - never an arbitrary absolute path, which could otherwise leak
+      something sensitive elsewhere on the box if a response ever named one;
     - must actually exist, be a plain file, and be under the size cap;
     - not a file that steers the agent (AGENTS.md, GEMINI.md, .agents/), and not something
       that came in as an attachment and still has the same content (`was_received`).
     """
-    roots = []
-    proj_root = _project_root(project_id)
-    if proj_root and proj_root.is_dir():
-        roots.append(proj_root.resolve())
-    brain_dir = AGY_BRAIN_DIR / conversation_id
-    if brain_dir.is_dir():
-        roots.append(brain_dir.resolve())
-    if not roots:
-        return []
+    try:
+        p = Path(raw).resolve()
+    except (OSError, ValueError):
+        return None
+    if p.suffix.lower() not in UPLOADABLE_EXTS:
+        return None
+    if not any(root in p.parents for root in roots):
+        return None
+    if _is_agent_config(Path(os.path.normpath(raw))) or _is_agent_config(p):
+        log.info("not uploading a file that steers the agent: %s", p)
+        return None
+    try:
+        if not p.is_file() or p.stat().st_size > UPLOAD_MAX_BYTES:
+            return None
+        if was_received and was_received(hashlib.sha256(p.read_bytes()).hexdigest()):
+            log.info("not sending back an attachment as it came in: %s", p)
+            return None
+    except OSError:
+        return None
+    return p
 
+
+def _extract_uploadable_files(response_text: str, project_id: str, conversation_id: str,
+                              was_received: "Optional[Callable[[str], bool]]" = None,
+                              limit: int = UPLOAD_AUTO_MAX) -> list[Path]:
+    """Finds file:// links in agy's response (e.g. "generated this chart:
+    file:///.../chart.png") that point at files which may be sent to Slack (_may_upload),
+    so the bridge can offer them there instead of leaving a dead file:// link nothing in
+    Slack can open. Whether one is attached right away depends on whether the run made or
+    changed it (ThreadRun._post_files)."""
+    roots = _upload_roots(project_id, conversation_id)
     found: list[Path] = []
-    seen: set[str] = set()
-    for m in _FILE_LINK_RE.finditer(response_text or ""):
-        raw = m.group(1)
-        if raw in seen:
-            continue
-        seen.add(raw)
-        try:
-            p = Path(raw).resolve()
-        except (OSError, ValueError):
-            continue
-        if p.suffix.lower() not in UPLOADABLE_EXTS:
-            continue
-        if not any(p == root or root in p.parents for root in roots):
-            continue
-        if _is_agent_config(Path(os.path.normpath(raw))) or _is_agent_config(p):
-            log.info("not uploading a file that steers the agent: %s", p)
-            continue
-        try:
-            if not p.is_file() or p.stat().st_size > UPLOAD_MAX_BYTES:
-                continue
-            if was_received and was_received(hashlib.sha256(p.read_bytes()).hexdigest()):
-                log.info("not sending back an attachment as it came in: %s", p)
-                continue
-        except OSError:
-            continue
-        found.append(p)
-        if len(found) >= 5:  # sane cap per reply
-            break
+    for raw in dict.fromkeys(m.group(1) for m in _FILE_LINK_RE.finditer(response_text or "")):
+        p = _may_upload(raw, roots, was_received)
+        if p and p not in found:
+            found.append(p)
+            if len(found) >= limit:
+                break
     return found
+
+
+def _shown_path(path: Path, project_id: str, limit: int = 60) -> str:
+    """How a file is called in Slack: relative to the project, shortened from the left."""
+    root = _project_root(project_id)
+    base = Path(os.path.realpath(root)) if root else None
+    text = str(path.relative_to(base)) if base and base in path.parents else path.name
+    return text if len(text) <= limit else "…" + text[-(limit - 1):]
+
+
+def _offer_blocks(text: str, offers: "list[tuple[str, str]]") -> list[dict]:
+    """The files not attached by themselves, as buttons or (when many) a menu. `offers`: (token, name)."""
+    if len(offers) <= UPLOAD_BUTTONS_MAX:
+        elements = [_button(f"{name} を添付", f"file_send_{i}", {"file": token})
+                    for i, (token, name) in enumerate(offers)]
+    else:
+        elements = [{"type": "static_select", "action_id": "file_pick",
+                     "placeholder": {"type": "plain_text", "text": "添付するファイルを選ぶ"},
+                     "options": [{"text": {"type": "plain_text", "text": name}, "value": token}
+                                 for token, name in offers]}]
+    return _text_to_section_blocks(text) + [{"type": "actions", "elements": elements}]
 
 
 def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
@@ -1224,6 +1300,10 @@ class ThreadRun:
         self.posted = False
         self.reported = False           # something already explains how the run ended
         self.uploaded: set = set()
+        self.offered_files: set = set()
+        self.snapshot: "Optional[file_snapshot.Snapshot]" = None     # the files before the run
+        self._requests: list = []       # what was asked of this run, to ask again after a restart
+        self._begun = False
         self.segment = 0
         self.started = self.last_post = time.monotonic()
         self.next_notice = self.started + RUNNING_NOTICE_SEC
@@ -1237,12 +1317,17 @@ class ThreadRun:
     def start(self) -> None:
         self.thread.start()
 
-    def offer(self, text: str) -> bool:
-        """Hands a message to this run. False once it is finishing: start another."""
+    def offer(self, text: str, originals: "Optional[list]" = None) -> bool:
+        """Hands a message to this run. False once it is finishing: start another. `originals`:
+        what the owner had asked for, when `text` is the bridge's wrapping of it."""
         with self._guard:
             if self._closing:
                 return False
             self._offered += 1
+            for request in [text] if originals is None else originals:
+                self._requests.append(request)
+                if self._begun:
+                    self.store.add_request(self.channel_id, self.thread_key, request)
             self.events.put(("message", text))
             return True
 
@@ -1315,8 +1400,18 @@ class ThreadRun:
         self.posted = True
         self.last_post = time.monotonic()
         found = _extract_uploadable_files(raw, self.project_id, self.conversation_id,
-                                          lambda digest: self.store.was_received(self.project_id, digest))
-        uploads = [(p, p.name) for p in found if p not in self.uploaded]
+                                          lambda digest: self.store.was_received(self.project_id, digest),
+                                          limit=UPLOAD_OFFER_MAX)
+        uploads, others = [], []
+        for p in found:
+            if p in self.uploaded:
+                continue
+            # only what this run made or changed goes out by itself: being asked about a file
+            # is no reason to send its content
+            if len(uploads) < UPLOAD_AUTO_MAX and self.snapshot and self.snapshot.changed(p):
+                uploads.append((p, p.name))
+            elif p not in self.offered_files:
+                others.append(p)
         for path, title in uploads + [(p, "diagram") for p in images]:
             self.uploaded.add(path)
             try:
@@ -1325,6 +1420,19 @@ class ThreadRun:
                 log.info("uploaded file to slack: %s", path)
             except Exception:
                 log.exception("failed to upload %s", path)
+        self._offer_files(others)
+
+    def _offer_files(self, paths: "list[Path]") -> None:
+        offers = []
+        for path in paths:
+            token = uuid.uuid4().hex[:16]
+            self.store.add_offered_file(token, self.channel_id, self.thread_key, self.project_id,
+                                        self.conversation_id, str(path),
+                                        file_snapshot.digest(path, UPLOAD_MAX_BYTES) or "")
+            offers.append((token, self._mask(_shown_path(path, self.project_id))))
+            self.offered_files.add(path)
+        if offers:
+            self._post(OFFER_TEXT, _offer_blocks(OFFER_TEXT, offers), plain_fallback=False)
 
     def _flush(self, final: bool = True) -> None:
         if final:
@@ -1368,6 +1476,9 @@ class ThreadRun:
             raise ModelUnavailable(problem)
         if model_id:
             self.agy.call("session/set_model", {"sessionId": self.session_id, "modelId": model_id})
+        # before the first prompt: what is there now is not something this run made
+        self.snapshot = file_snapshot.Snapshot(_upload_roots(self.project_id, conversation_id),
+                                               UPLOADABLE_EXTS, UPLOAD_MAX_BYTES)
 
     # what a check after a restart (CheckRun) does differently
     def _mcp_servers(self, root: Path) -> "tuple[list, list[str]]":
@@ -1384,7 +1495,11 @@ class ThreadRun:
                 log.warning("session/set_mode accept-edits failed: %s", exc)
 
     def _mark_begin(self) -> None:
-        self.store.begin_run(self.channel_id, self.thread_key)
+        with self._guard:
+            self.store.begin_run(self.channel_id, self.thread_key)
+            for request in self._requests:
+                self.store.add_request(self.channel_id, self.thread_key, request)
+            self._begun = True
 
     def _mark_end(self) -> None:
         self.store.end_run(self.channel_id, self.thread_key)
@@ -1582,6 +1697,8 @@ class ThreadRun:
         self._expire_questions(":octagonal_sign: 停止したため取り消しました")
         self.denied_note = None
         if self.held:
+            for text in self.held:
+                self.store.remove_request(self.channel_id, self.thread_key, text)
             self.held = []
             self._post(":information_source: 渡す前だったメッセージは、agy に渡していません。必要なら送り直してください。")
         self.stop_deadline = time.monotonic() + CANCEL_GRACE_SEC
@@ -1800,7 +1917,7 @@ class CheckRun(ThreadRun):
         self.quota_note: Optional[str] = None
         self.ok = False             # the report was posted and nothing cut it short
 
-    def offer(self, text: str) -> bool:
+    def offer(self, text: str, originals: "Optional[list]" = None) -> bool:
         return False
 
     def give(self, prompt: str) -> None:
@@ -1842,6 +1959,9 @@ class CheckRun(ThreadRun):
     def _flush(self, final: bool = True) -> None:
         """Nothing is posted along the way: _finish_report posts the report."""
 
+    def _offer_files(self, paths: "list[Path]") -> None:
+        pass                        # the report is two lines for someone who asked for nothing
+
     def _report_failures(self) -> None:
         for tool_call, reason in self.failures.values():
             log.info("failed during a check after a restart: %s", self._mask(f"{tool_call.get('rawInput')} {reason}"))
@@ -1876,7 +1996,7 @@ class InvestigateRun(ThreadRun):
         self.problem = False
         self.ok = False             # it got through to the end
 
-    def offer(self, text: str) -> bool:
+    def offer(self, text: str, originals: "Optional[list]" = None) -> bool:
         return False
 
     def give(self, prompt: str) -> None:
@@ -1927,15 +2047,15 @@ class Runs:
             return (channel_id, thread_key) in self._by_thread
 
     def submit(self, channel_id: str, thread_key: str, channel_cfg: dict, text: str,
-               conversation_id: Optional[str] = None) -> "ThreadRun":
+               conversation_id: Optional[str] = None, originals: "Optional[list]" = None) -> "ThreadRun":
         """Passes a message to the thread's run, or starts one."""
         with self._lock:
             current = self._by_thread.get((channel_id, thread_key))
-            if current and conversation_id is None and current.offer(text):
+            if current and conversation_id is None and current.offer(text, originals):
                 return current
             run = ThreadRun(self, self.client, self.store, channel_id, thread_key, channel_cfg,
                             conversation_id=conversation_id, after=current)
-            run.offer(text)
+            run.offer(text, originals)
             self._by_thread[(channel_id, thread_key)] = run
             self._by_id[run.id] = run
         run.start()
@@ -2070,7 +2190,8 @@ class Bridge:
         # A reply only skips the mention gate once its thread is already
         # *activated* (has a conversation, or a run that is creating one).
         activated = is_reply and (self.store.get(channel_id, thread_key) is not None
-                                  or self.runs.active(channel_id, thread_key))
+                                  or self.runs.active(channel_id, thread_key)
+                                  or self.store.unstarted(channel_id, thread_key))
         if not activated and not self.mention_re.search(text):
             return
         if not self.allowed(channel_id, event.get("user"), "a message"):
@@ -2107,12 +2228,16 @@ class Bridge:
             say(attachment_notice)
         if not text:
             return
-        self._taken_over(channel_id, thread_key)
+        interrupted = self._taken_over(channel_id, thread_key)
+        originals = None
+        if interrupted and not interrupted["ops"] and interrupted["requests"]:
+            originals = [*interrupted["requests"], text]
+            text = run_log.carried_prompt(interrupted["requests"], text)
         current = self.runs.current(channel_id, thread_key)
         if isinstance(current, (CheckRun, InvestigateRun)):
             what = "状況の確認" if isinstance(current, CheckRun) else "調査"
             say(f":hourglass: {what}が終わってから、このメッセージに取りかかります。")
-        self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id)
+        self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id, originals)
 
     def _in_admin_channel(self, event: dict) -> None:
         """No project there: a mention only gets told how to set things up."""
@@ -2124,11 +2249,12 @@ class Bridge:
                 text=f"ここは管理チャンネルです。設定は `{self.setup_command}` で行います。"
                      "agy との会話は、プロジェクトに対応づけたチャンネルでしてください。")
 
-    def _taken_over(self, channel_id: str, thread_key: str) -> None:
+    def _taken_over(self, channel_id: str, thread_key: str) -> "Optional[dict]":
         """The owner instructs the thread: what was about to be offered for an interruption is off."""
         record = self.store.drop_interruption(channel_id, thread_key)
         if record and record["message_ts"]:
             self._rewrite(channel_id, record["message_ts"], ":information_source: 返信があったため、このボタンは無効にしました。")
+        return record
 
     def _rewrite(self, channel_id: str, ts: str, text: str) -> None:
         try:
@@ -2179,7 +2305,57 @@ class Bridge:
             return
         self._rewrite(channel_id, ts, ":arrows_counterclockwise: 中断した作業の続きに取りかかります。")
         self.runs.submit(channel_id, record["thread"], self.channel_map[channel_id],
-                         run_log.rerun_prompt(record["ops"]))
+                         run_log.rerun_prompt(record["ops"], record["requests"]),
+                         originals=record["requests"] or None)
+
+    def handle_file(self, body: dict) -> None:
+        """"Attach" under a reply, for a file the run did not make or change. What may be sent is
+        checked again at the time of the press, and what is there now is sent."""
+        self.reload_config()
+        channel_id = (body.get("channel") or {}).get("id")
+        if channel_id not in self.channel_map:
+            return
+        if not self.allowed(channel_id, (body.get("user") or {}).get("id"), "a button"):
+            return
+        try:
+            action = body["actions"][0]
+            token = (action["selected_option"]["value"] if "selected_option" in action
+                     else json.loads(action["value"])["file"])
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+            return
+        offer = self.store.offered_file(str(token), channel_id)
+        channel_cfg = self.channel_map[channel_id]
+        message = body.get("message") or {}
+        thread = offer["thread"] if offer else message.get("thread_ts") or message.get("ts")
+        persona = _persona_kwargs(channel_cfg)
+
+        def say(text: str) -> None:
+            self.client.chat_postMessage(channel=channel_id, thread_ts=thread, text=text, **persona)
+
+        if not offer or offer["project"] != channel_cfg["project"]:
+            say(_EXPIRED_BUTTON_TEXT)
+            return
+        received = lambda digest: self.store.was_received(offer["project"], digest)  # noqa: E731
+        path = _may_upload(offer["path"], _upload_roots(offer["project"], offer["conversation"]), received)
+        data = None
+        if path and str(path) == offer["path"]:
+            try:
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                    data = f.read(UPLOAD_MAX_BYTES + 1)
+            except OSError:
+                log.exception("could not read %s", path)
+        if data is None or len(data) > UPLOAD_MAX_BYTES:
+            say(f":information_source: `{Path(offer['path']).name}` は添付できません（無くなったか、添付の対象外になっています）。")
+            return
+        changed = hashlib.sha256(data).hexdigest() != offer["sha256"]
+        extra = {"initial_comment": "返信の後で内容が変わっています。いまの内容を添付します。"} if changed else {}
+        try:
+            self.client.files_upload_v2(channel=channel_id, thread_ts=thread, file=data, filename=path.name,
+                                        title=path.name, **extra)
+            log.info("uploaded file to slack on request: %s", path)
+        except Exception:
+            log.exception("failed to upload %s", path)
+            say(f":x: `{path.name}` を添付できませんでした。")
 
     # --- after a restart ---
     def _post_into(self, record: dict, text: str, blocks: "list[dict] | None" = None) -> Optional[str]:
@@ -2205,6 +2381,11 @@ class Bridge:
         self.store.interrupt_active_runs()
         for record in self.store.interruptions():
             if record["state"] != "new" or not self._may_announce(record):
+                continue
+            if not record["ops"] and record["requests"]:        # nothing had been done: nothing to check
+                log.info("interrupted run in %s: nothing recorded yet", record["channel"])
+                self._offer(record, None, before="new", investigate=False,
+                            text=run_log.BEFORE_START_NOTICE + "\n" + run_log.QUESTION)
                 continue
             if self.store.get(record["channel"], record["thread"]) is None:     # nothing to look into
                 self.store.drop_interruption(record["channel"], record["thread"])
@@ -2261,12 +2442,12 @@ class Bridge:
             self._offer(record, None, before="investigating", investigate=not run.ok)
 
     def _offer(self, record: dict, problem: Optional[str], before: str = "checking",
-               investigate: bool = True) -> None:
+               investigate: bool = True, text: Optional[str] = None) -> None:
         if not self._may_announce(record):
             return
         if not self.store.advance_interruption(record["token"], before, "offered"):
             return                                  # a reply took over meanwhile
-        text = ":grey_question: " + (f"{problem}\n" if problem else "") + run_log.QUESTION
+        text = text or ":grey_question: " + (f"{problem}\n" if problem else "") + run_log.QUESTION
         ts = self._post_into(record, text, _resume_blocks(text, record["token"], investigate))
         if ts and not self.store.set_interruption_message(record["token"], ts):
             self._rewrite(record["channel"], ts, ":information_source: 返信があったため、このボタンは無効にしました。")
@@ -2277,6 +2458,9 @@ BUTTON_ACTIONS = {"perm_once": "once", "perm_conversation": "conversation", "per
                   "resume_investigate": "investigate",
                   # buttons posted by earlier versions
                   "grant_once": "expired", "grant_permanent": "expired", "deny_grant": "expired"}
+
+
+FILE_ACTIONS = re.compile(r"^file_(send_\d+|pick)$")
 
 
 def release_old_temp_grants(store: "ThreadStore", permissions: "ProjectPermissionsFile") -> None:
@@ -2311,6 +2495,12 @@ def build_app() -> "tuple[App, Bridge]":
 
     for action_id, choice in BUTTON_ACTIONS.items():
         register(action_id, choice)
+
+    @app.action(FILE_ACTIONS)
+    def handle_file(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        bridge.handle_file(body)
+
     register_setup(app, bridge)
 
     warn_about_global_rules(Path(__file__).resolve().parent)
@@ -2343,6 +2533,11 @@ def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
     def handle_model(ack, body):  # noqa: ANN001 - Bolt signature
         ack()
         later(lambda: setup.handle_model(body))
+
+    @app.action(setup_slack.BACK_ACTION)
+    def handle_back(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(lambda: setup.handle_back(body))
 
     @app.action("setup_commit")
     def handle_commit(ack, body):  # noqa: ANN001 - Bolt signature

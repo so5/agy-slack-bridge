@@ -82,8 +82,7 @@ When you re-run it, the current values appear as defaults.
 5. Create a private channel (you and the bot only) to be the **management channel**, and invite the bot
    (`/invite @agy` in the channel).
 
-> ⚠ Creating a new app from this manifest has not actually been tried yet (the scope list was checked
-> against the running app). If it fails, configure the app by hand using the list in
+> If the app cannot be created from the manifest, configure it by hand using the list in
 > [docs/slack-app.en.md](docs/slack-app.en.md).
 
 ### 2. Install
