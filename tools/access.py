@@ -64,3 +64,20 @@ def refusal(client, channel_id: str, actor: "str | None", *, owner: str, self_id
     if others:
         return f"owner 以外の参加者がいます: {', '.join(others[:5])}{' ほか' if len(others) > 5 else ''}"
     return None
+
+
+def duplicate_project(channels: dict) -> "tuple[str, list[str]] | None":
+    """1 つのプロジェクトを、2 つ以上のチャンネルに対応づけていないか。あれば (プロジェクト, チャンネル一覧)。
+    プロジェクトとチャンネルは 1 対 1 に決めている(宛先を指定できないので、どのエージェントが答えるかが決まらない)。"""
+    seen: dict = {}
+    for channel_id, entry in (channels or {}).items():
+        project = (entry or {}).get("project")
+        if project:
+            seen.setdefault(project, []).append(channel_id)
+    return next(((p, c) for p, c in seen.items() if len(c) > 1), None)
+
+
+def duplicate_message(found: "tuple[str, list[str]]") -> str:
+    project, channels = found
+    return (f"プロジェクト {project} が、複数のチャンネルに対応づけられています（{', '.join(channels)}）。"
+            "プロジェクトとチャンネルは 1 対 1 にしてください")

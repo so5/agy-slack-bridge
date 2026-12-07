@@ -559,7 +559,10 @@ def configure_channel(ask: Prompter, config_path: Path, project_id: str, project
             "任意の項目（表示名・アイコン・モデル・effort）も設定しますか?", default=False):
         for ask_group, _ in CHANNEL_GROUPS.values():
             ask_group(ask, entry, config_path.parent)
-    _write_channel(config_path, text, channel_id, entry)
+    try:
+        _write_channel(config_path, text, channel_id, entry)
+    except setup_core.SetupError as exc:
+        print(f"  [スキップ] {exc}")
 
 
 MODELS_TTL_SEC = 3600

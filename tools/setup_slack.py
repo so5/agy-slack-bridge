@@ -837,6 +837,8 @@ class SetupCommands:
         problem = core.folder_problem(record["folder"], self.prefix, self.config_dir)
         if problem:
             return errors(project=problem[:150])
+        if [c for c in core.mapped_channels(self.config_dir, project_id) if c != target]:
+            return errors(project="このプロジェクトは、すでに別のチャンネルに対応づけています（1 つのプロジェクトに、チャンネルは 1 つです）")
         placing = "ディレクトリに、ルールの設定、`.gitignore` の追記、コミット検査のフックを置きます" \
                   "（git でなければ `git init` し、設定ファイルは自動でコミットします）。"
         project = f"プロジェクト「{record['name']}」(`{record['folder']}`)"
@@ -865,6 +867,8 @@ class SetupCommands:
             record = next((p for p in core.list_agy_projects() if p["id"] == project_id), None)
             if record is None or (target is not None and target == self.host.admin_channel):
                 raise core.SetupError("対応づけられません")
+            if [c for c in core.mapped_channels(self.config_dir, project_id) if c != target]:
+                raise core.SetupError("このプロジェクトは、すでに別のチャンネルに対応づけています")
             problem = core.folder_problem(record["folder"], self.prefix, self.config_dir) \
                 or (self._private_problem(self.host.owner, target) if target else None)
             if problem:

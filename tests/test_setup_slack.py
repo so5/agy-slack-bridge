@@ -798,3 +798,14 @@ def test_the_owner_is_told_when_the_admin_channel_is_deleted_or_archived(world):
     (deleted, archived) = world.slack.posts
     assert deleted["channel"] == OWNER == archived["channel"]
     assert "削除" in deleted["text"] and "アーカイブ" in archived["text"] and "/agy-setup" in deleted["text"]
+
+
+def test_a_project_has_one_channel(mapped):
+    world = mapped
+    view = world.menu("map")
+    assert "別のチャンネル" in world.submit(view, target="C0ELSE001", project="id-existing")["errors"]["project"]
+    assert "別のチャンネル" in world.submit(view, how="new", name="again", project="id-existing")["errors"]["project"]
+    again = world.submit(view, target=WORK, project="id-existing")          # the same channel: a settings change
+    assert "errors" not in again
+    with pytest.raises(setup_core.SetupError, match="1 対 1"):
+        setup_core.write_channel(world.config, "C0OTHER9", {"project": "id-existing"})

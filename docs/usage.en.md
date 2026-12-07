@@ -5,7 +5,7 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
 
 ## What it does
 
-- Each configured Slack channel maps 1:1 to one `agy` project.
+- Each configured Slack channel maps 1:1 to one `agy` project, and each project to one channel (messages cannot be addressed, so several projects in a channel leave it open which answers, and an agent covering several channels is hard to manage: context, tool permissions). Writing one project under two channels in `config.yaml` stops the bridge from starting (a reload keeps the previous settings); `/agy-setup` and the terminal setup refuse such a mapping.
 - A new top-level message starts a fresh `agy` conversation only if it
   **@-mentions the bot** — so other traffic in the channel (a batch job
   posting its results via an Incoming Webhook, ordinary chatter) isn't

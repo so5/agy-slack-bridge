@@ -506,6 +506,9 @@ def load_channel_map(cfg: Optional[dict] = None) -> dict:
     for channel_id, entry in channel_map.items():
         if "project" not in (entry or {}):
             raise SystemExit(f"channels.{channel_id} is missing a 'project' id in {CONFIG_PATH}")
+    duplicate = access.duplicate_project(channel_map)
+    if duplicate:
+        raise SystemExit(f"{access.duplicate_message(duplicate)} ({CONFIG_PATH})")
     return channel_map
 
 

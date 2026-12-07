@@ -947,6 +947,10 @@ def warn_if_google_mcp_missing() -> None:
 
 
 def _write_channel(config_path: Path, text: str, channel_id: str, entry: dict) -> None:
+    others = {c: e for c, e in ((yaml.safe_load(text) or {}).get("channels") or {}).items() if c != channel_id}
+    duplicate = access.duplicate_project({**others, channel_id: entry})
+    if duplicate:
+        raise SetupError(access.duplicate_message(duplicate))
     new_text = bridge_config.upsert_channel(text, channel_id, entry)
     if new_text == text:
         report("  [OK] config.yaml は、すでに最新の内容です")

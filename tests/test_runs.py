@@ -1027,3 +1027,12 @@ def test_beginning_a_run_keeps_its_requests_in_one_step(world):
     world.store.begin_run("C1", "51.0", ["月次の集計をして"])
     world.store.interrupt_active_runs()
     assert world.store.interruptions()[0]["requests"] == ["月次の集計をして"]
+
+
+def test_one_project_in_two_channels_does_not_start(tmp_path, monkeypatch):
+    import yaml
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"owner": "U0OWNER", "channels": {"C0001": {"project": "p"}, "C0002": {"project": "p"}}}))
+    monkeypatch.setattr(bridge, "CONFIG_PATH", path)
+    with pytest.raises(SystemExit, match="1 対 1"):
+        bridge.load_channel_map()
