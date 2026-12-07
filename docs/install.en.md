@@ -268,6 +268,17 @@ systemctl --user restart agy-slack-bridge.service
 Only the code is replaced; your config (`config.yaml`, `env`, state DB) is untouched. For a version whose recipes or
 tool definitions changed, a warning shows the command that updates them (without `--no-setup` it asks right away).
 
+**When to upgrade, and what can happen**
+
+- Upgrade (restart) while no conversation is running. A run in progress is cut off by the restart, and Slack shows
+  buttons to settle it.
+- In some versions the form of what the state DB remembers as "allowed for this conversation" (conversation-level
+  permissions) changes. A permission that no longer applies after the update means **the same operation is simply asked
+  for again** (permissions never become wider). No action is needed; if it bothers you, upgrade once the conversations
+  are over.
+- The app keeps no code to read data written by older versions. Follow the steps of the latest version when updating
+  across versions.
+
 ### Updating from an earlier version (before M3.5)
 
 From a version that called agy with `-p` (including the earlier published `master`):
