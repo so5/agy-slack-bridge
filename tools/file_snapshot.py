@@ -82,5 +82,4 @@ class Snapshot:
         root = next((r for r in self.roots if r in path.parents), None)
         if root is None or not self.complete or set(path.relative_to(root).parts[:-1]) & set(SKIPPED_DIRS):
             return False
-        # 新しい名前でも、もとからある中身(コピーや名前の変更)なら、作られたものとは扱わない
-        return now not in self.files.values()
+        return True         # 新しい名前は、中身がもとのファイルと同じでも、作られたものとして扱う

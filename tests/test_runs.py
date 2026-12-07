@@ -768,7 +768,9 @@ def _press(world, element, user=OWNER, value=None):
     else:
         action["value"] = element["value"]
     assert bridge.FILE_ACTIONS.match(element["action_id"])
-    world.bridge.handle_file({"channel": {"id": "C1"}, "user": {"id": user}, "message": {"ts": "1.0"},
+    offer = [p for p in world.slack.posts if p["text"] == bridge.OFFER_TEXT][-1]
+    world.bridge.handle_file({"channel": {"id": "C1"}, "user": {"id": user},
+                              "message": {"ts": offer["ts"], "text": offer["text"], "blocks": offer["blocks"]},
                               "actions": [action]})
 
 
@@ -786,17 +788,36 @@ def test_only_what_the_run_made_or_changed_is_attached_by_itself(world):
     sent = world.slack.uploads[-1]
     assert sent["filename"] == "old.md" and sent["file"] == b"old" and sent["thread_ts"] == thread
     assert "initial_comment" not in sent
+    assert "添付しました" in world.slack.posts[-1]["text"]
+    assert world.slack.updates[-1]["blocks"][-1]["type"] != "actions"      # the only button is gone
+    _press(world, button)                                                   # a file is attached once
+    assert len(world.slack.uploads) == 3
+
+
+def test_a_file_changed_after_the_offer_is_attached_as_it_is_now(world):
+    (world.root / "old.md").write_text("old")
+    thread = world.start("make new.md old.md,new.md")
+    world.finished(thread)
+    (button,) = _offer_elements(world)
     (world.root / "old.md").write_text("newer")
     _press(world, button)
     assert world.slack.uploads[-1]["file"] == b"newer" and "変わって" in world.slack.uploads[-1]["initial_comment"]
-    (world.root / "old.md").unlink()
-    (world.root / "old.md").symlink_to(world.root / "edited.md")        # something else under the name
+
+
+def test_a_file_replaced_after_the_offer_is_not_attached(world):
+    (world.root / "old.md").write_text("old")
+    (world.root / "other.md").write_text("other")
+    thread = world.start("make new.md old.md,new.md")
+    world.finished(thread)
+    (button,) = _offer_elements(world)
     count = len(world.slack.uploads)
+    (world.root / "old.md").unlink()
+    (world.root / "old.md").symlink_to(world.root / "other.md")        # something else under the name
     _press(world, button)
     assert len(world.slack.uploads) == count and "添付できません" in world.slack.posts[-1]["text"]
 
 
-def test_many_files_are_offered_as_a_menu_and_a_copy_is_not_new(world):
+def test_many_files_are_offered_as_a_menu_and_a_copy_is_new(world):
     names = [f"f{i}.md" for i in range(4)]
     for name in names:
         (world.root / name).write_text(name)
@@ -807,13 +828,17 @@ def test_many_files_are_offered_as_a_menu_and_a_copy_is_not_new(world):
     assert [o["text"]["text"] for o in menu["options"]] == names
     _press(world, menu, value=menu["options"][2]["value"])
     assert _uploaded(world) == ["f2.md"]
+    left = world.slack.updates[-1]["blocks"][-1]["elements"][0]["options"]       # the menu stays, without it
+    assert [o["text"]["text"] for o in left] == ["f0.md", "f1.md", "f3.md"]
+    _press(world, menu, value=menu["options"][2]["value"])                      # again: nothing
+    assert _uploaded(world) == ["f2.md"]
     snapshot = file_snapshot.Snapshot([world.root], bridge.UPLOADABLE_EXTS, bridge.UPLOAD_MAX_BYTES)
     (world.root / "renamed.md").write_text("f1.md")
     (world.root / "fresh.md").write_text("fresh")
     (world.root / "node_modules").mkdir()
     (world.root / "node_modules" / "x.md").write_text("not looked at")
     changed = lambda n: snapshot.changed((world.root / n).resolve())
-    assert [changed(n) for n in ("renamed.md", "fresh.md", "node_modules/x.md", "f0.md")] == [False, True, False, False]
+    assert [changed(n) for n in ("renamed.md", "fresh.md", "node_modules/x.md", "f0.md")] == [True, True, False, False]
 
 
 # --- stopped before anything was done ------------------------------------------------------

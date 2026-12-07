@@ -1084,6 +1084,31 @@ def _offer_blocks(text: str, offers: "list[tuple[str, str]]") -> list[dict]:
     return _text_to_section_blocks(text) + [{"type": "actions", "elements": elements}]
 
 
+def _without_attached(blocks: list, attached: set) -> list:
+    """The message's blocks without the files already attached; no actions block once none is left."""
+    result = []
+    for block in blocks:
+        if block.get("type") != "actions":
+            result.append(block)
+            continue
+        elements = []
+        for element in block.get("elements") or []:
+            if element.get("type") == "static_select":
+                options = [o for o in element.get("options") or [] if o.get("value") not in attached]
+                if options:
+                    elements.append({**element, "options": options})
+                continue
+            try:
+                token = json.loads(element.get("value") or "{}").get("file")
+            except (json.JSONDecodeError, AttributeError):
+                token = None
+            if token not in attached:
+                elements.append(element)
+        if elements:
+            result.append({**block, "elements": elements})
+    return result
+
+
 def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
     """Trailing slice of agy's stdout for crash diagnostics."""
     tail = "\n".join((stdout or "").splitlines()[-lines:])
@@ -2110,6 +2135,8 @@ class Bridge:
         self._config_lock = threading.Lock()
         self.mention_re = re.compile(rf"<@{re.escape(self_user_id)}>\s*")
         self.runs = Runs(client, store)
+        self._attached: set = set()             # tokens of the files attached on request
+        self._attach_lock = threading.Lock()
 
     def apply_config(self, cfg: dict, channel_map: dict) -> None:
         self.owner, self.allowed_bots = cfg.get("owner"), cfg.get("allowed_bots") or []
@@ -2327,6 +2354,10 @@ class Bridge:
                      else json.loads(action["value"])["file"])
         except (KeyError, IndexError, TypeError, json.JSONDecodeError):
             return
+        with self._attach_lock:
+            if str(token) in self._attached:    # a second press before the message was updated
+                return
+            self._attached.add(str(token))
         offer = self.store.offered_file(str(token), channel_id)
         channel_cfg = self.channel_map[channel_id]
         message = body.get("message") or {}
@@ -2338,6 +2369,7 @@ class Bridge:
 
         if not offer or offer["project"] != channel_cfg["project"]:
             say(_EXPIRED_BUTTON_TEXT)
+            self._attached.discard(str(token))
             return
         received = lambda digest: self.store.was_received(offer["project"], digest)  # noqa: E731
         path = _may_upload(offer["path"], _upload_roots(offer["project"], offer["conversation"]), received)
@@ -2350,6 +2382,7 @@ class Bridge:
                 log.exception("could not read %s", path)
         if data is None or len(data) > UPLOAD_MAX_BYTES:
             say(f":information_source: `{Path(offer['path']).name}` は添付できません（無くなったか、添付の対象外になっています）。")
+            self._attached.discard(str(token))
             return
         changed = hashlib.sha256(data).hexdigest() != offer["sha256"]
         extra = {"initial_comment": "返信の後で内容が変わっています。いまの内容を添付します。"} if changed else {}
@@ -2360,6 +2393,22 @@ class Bridge:
         except Exception:
             log.exception("failed to upload %s", path)
             say(f":x: `{path.name}` を添付できませんでした。")
+            self._attached.discard(str(token))
+            return
+        self._attached_now(str(token), body, say, path.name)
+
+    def _attached_now(self, token: str, body: dict, say, name: str) -> None:
+        """Each file is attached once: the press is taken off the message, and the rest stay."""
+        with self._attach_lock:
+            message = body.get("message") or {}
+            blocks = _without_attached(message.get("blocks") or [], self._attached)
+            try:
+                if message.get("ts") and blocks != (message.get("blocks") or []):
+                    self.client.chat_update(channel=(body.get("channel") or {}).get("id"), ts=message["ts"],
+                                            text=message.get("text") or "添付", blocks=blocks)
+            except Exception:
+                log.exception("could not update the attach buttons")
+        say(f":paperclip: `{name}` を添付しました。")
 
     # --- after a restart ---
     def _post_into(self, record: dict, text: str, blocks: "list[dict] | None" = None) -> Optional[str]:

@@ -101,8 +101,10 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   menu from 4 files on).
   - This compares against a record (content hashes of the files of the uploadable types) taken before agy gets the
     request; the wording of the request is not interpreted. What cannot be recorded (inside `.git`, `node_modules`,
-    `.venv` and the like, or when there are very many files), and copies or renames of content that was already there,
-    get a button.
+    `.venv` and the like, or when there are very many files) get a button. A file under a new name is attached as
+    made, even when its content equals that of an existing file.
+  - A file attached with a button or the menu is taken off that message and a "attached" note appears (each file can
+    be attached once). The menu stays until no file is left.
   - A file changed by a person or another thread during the run counts as changed.
   - Only the owner can press the button. Eligibility is checked again at that moment, and the content as it is then is
     attached (with a note if it changed since the reply).
