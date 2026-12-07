@@ -2270,6 +2270,19 @@ class Bridge:
             say(f":hourglass: {what}が終わってから、このメッセージに取りかかります。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id, originals)
 
+    def handle_channel_gone(self, event: dict) -> None:
+        """The admin channel was deleted or archived: the owner is told by a direct message, with the way back."""
+        self.reload_config()
+        if not self.owner or not self.admin_channel or event.get("channel") != self.admin_channel:
+            return
+        what = "削除" if str(event.get("type", "")).endswith("deleted") else "アーカイブ"
+        text = (f":warning: 管理チャンネルが{what}されました。新しい管理チャンネルにしたい非公開チャンネル"
+                f"（自分とボットだけ）で `{self.setup_command}` を実行すると、そのチャンネルを管理チャンネルにできます。")
+        try:
+            self.client.chat_postMessage(channel=self.owner, text=text)
+        except Exception:
+            log.exception("could not tell the owner that the admin channel is gone")
+
     def _in_admin_channel(self, event: dict) -> None:
         """No project there: a mention only gets told how to set things up."""
         if event.get("user") == self.self_user_id or not self.mention_re.search(event.get("text", "")):
@@ -2540,6 +2553,9 @@ def build_app() -> "tuple[App, Bridge]":
     def handle_message(event):  # noqa: ANN001 - Bolt signature
         bridge.handle_message(event)
 
+    for kind in ("channel_deleted", "channel_archive", "group_deleted", "group_archive"):
+        app.event(kind)(bridge.handle_channel_gone)
+
     def register(action_id: str, choice: str) -> None:
         @app.action(action_id)
         def handle_action(ack, body):  # noqa: ANN001 - Bolt signature
@@ -2591,6 +2607,11 @@ def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
     def handle_back(ack, body):  # noqa: ANN001 - Bolt signature
         ack()
         later(lambda: setup.handle_back(body))
+
+    @app.action(setup_slack.ADMIN_REPLACE_ACTION)
+    def handle_admin_replace(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(setup.handle_admin_replace(body))
 
     @app.action("setup_commit")
     def handle_commit(ack, body):  # noqa: ANN001 - Bolt signature

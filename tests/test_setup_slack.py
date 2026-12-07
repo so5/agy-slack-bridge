@@ -726,3 +726,75 @@ def test_the_back_button_is_the_first_block_and_plain_names_are_whole(mapped, mo
     monkeypatch.setattr(google_mcp_setup, "service_account_email", lambda name: None)
     shown = [o["text"]["text"] for o in _blocks(world.channel_op(WORK, "drive"))["profile"]["element"]["options"]]
     assert "未割当て（claude-local）" in shown and "未割当て（9a9a9a9a）" in shown
+
+
+# --- the admin channel is gone -----------------------------------------------------------------
+
+NEW = "C0NEWADMIN"
+
+
+class _Gone(Exception):
+    response = {"error": "channel_not_found"}
+
+
+def _admin_gone(world, monkeypatch):
+    info = world.slack.conversations_info
+
+    def gone(channel):
+        if channel == ADMIN:
+            raise _Gone()
+        return info(channel)
+    monkeypatch.setattr(world.slack, "conversations_info", gone)
+    world.slack.members[NEW] = [OWNER, SELF]
+
+
+def _admin_button(world):
+    (post,) = [p for p in world.slack.posts if p["channel"] == NEW and p.get("blocks")]
+    return post, post["blocks"][-1]["elements"][0]
+
+
+def test_a_lost_admin_channel_can_be_replaced_from_slack(world, monkeypatch):
+    _admin_gone(world, monkeypatch)
+    world.command(channel=NEW)
+    assert "確認のボタン" in world.answers[-1]
+    post, button = _admin_button(world)
+    world.setup.handle_admin_replace({"channel": {"id": NEW}, "user": {"id": OWNER},
+                                      "message": {"ts": "1.0"}, "actions": [button]})()
+    assert world.settings()["admin_channel"] == NEW
+    assert world.slack.updates[-1]["blocks"] == []
+
+
+def test_the_replacement_is_asked_only_where_it_can_be_made(world, monkeypatch):
+    _admin_gone(world, monkeypatch)
+    world.slack.members[NEW] = [OWNER, SELF, "U0OTHER"]
+    world.command(channel=NEW)
+    assert "見つかりません" in world.answers[-1] and not [p for p in world.slack.posts if p.get("blocks")]
+    world.command(channel=PUBLIC)
+    assert "見つかりません" in world.answers[-1]
+
+
+def test_only_the_owner_can_press_it_and_the_admin_channel_must_still_be_gone(world, monkeypatch):
+    _admin_gone(world, monkeypatch)
+    world.command(channel=NEW)
+    _, button = _admin_button(world)
+    body = {"channel": {"id": NEW}, "user": {"id": "U0OTHER"}, "message": {"ts": "1.0"}, "actions": [button]}
+    assert world.setup.handle_admin_replace(body) is None and world.settings()["admin_channel"] == ADMIN
+    monkeypatch.setattr(world.slack, "conversations_info",
+                        lambda channel: {"channel": {"id": channel, "is_private": True}})       # it exists again
+    assert world.setup.handle_admin_replace({**body, "user": {"id": OWNER}}) is None
+    assert world.settings()["admin_channel"] == ADMIN
+
+
+def test_an_admin_channel_that_exists_is_still_asked_for(world):
+    world.command(channel=WORK)
+    assert f"<#{ADMIN}>" in world.answers[-1] and not world.slack.posts
+
+
+def test_the_owner_is_told_when_the_admin_channel_is_deleted_or_archived(world):
+    world.bridge.handle_channel_gone({"type": "group_deleted", "channel": WORK})
+    assert world.slack.posts == []
+    world.bridge.handle_channel_gone({"type": "group_deleted", "channel": ADMIN})
+    world.bridge.handle_channel_gone({"type": "channel_archive", "channel": ADMIN})
+    (deleted, archived) = world.slack.posts
+    assert deleted["channel"] == OWNER == archived["channel"]
+    assert "削除" in deleted["text"] and "アーカイブ" in archived["text"] and "/agy-setup" in deleted["text"]

@@ -31,6 +31,7 @@ MODEL_ACTION = "setup_model"    # モデルの選び直し(画面の中の操作
 LOADING = "models_loading"
 BACK_ACTION = "setup_back"      # 「戻る」ボタン
 NAV_BLOCK = "setup_nav"
+ADMIN_REPLACE_ACTION = "setup_admin_replace"
 MAX_DIALOGS = 50                # 履歴を覚えておく画面の数
 NONE = "-"                      # 「使わない」「指定しない」の選択肢
 MAX_OPTIONS = 100
@@ -226,6 +227,8 @@ class SetupCommands:
         if not self.host.admin_channel:
             return self._set_admin_channel(user, channel, respond)
         if channel != self.host.admin_channel:
+            if self._admin_gone():
+                return self._offer_new_admin(user, channel, respond)
             respond(f"管理チャンネル <#{self.host.admin_channel}> で実行してください。")
             return None
         if not self.host.allowed(channel, user, "a setup command"):
@@ -267,6 +270,55 @@ class SetupCommands:
             return None
         respond("登録します。結果はこのチャンネルに投稿します。")
         return self._job("owner と管理チャンネルの登録", lambda: core.claim(self.config_path, user, channel, self.prefix),
+                         record=channel)
+
+    def _admin_gone(self) -> bool:
+        """管理チャンネルが、削除された(または、ボットが見られない)かアーカイブされている。確かめられないとき(通信の
+        失敗など)は、無くなったとは言わない。"""
+        try:
+            return bool(self.client.conversations_info(channel=self.host.admin_channel)["channel"].get("is_archived"))
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            try:
+                return response is not None and response.get("error") == "channel_not_found"
+            except Exception:
+                return False
+
+    def _new_admin_problem(self, user: str, channel: str) -> "str | None":
+        if channel in self.host.channel_map:
+            return "プロジェクトに対応づけたチャンネルは、管理チャンネルにできません。別の非公開チャンネルで実行してください。"
+        if self._private_problem(user, channel):
+            return "管理チャンネルにできるのは、自分とボットだけの非公開チャンネルです。"
+        return None
+
+    def _offer_new_admin(self, user: str, channel: str, respond):
+        """管理チャンネルが無くなっている。実行したチャンネルを新しい管理チャンネルにするか、owner に聞く。"""
+        problem = self._new_admin_problem(user, channel)
+        if problem:
+            respond(f"管理チャンネルが見つかりません。{problem}")
+            return None
+        text = "管理チャンネルが見つかりません（削除またはアーカイブされています）。このチャンネルを新しい管理チャンネルにしますか?"
+        button = {"type": "button", "action_id": ADMIN_REPLACE_ACTION, "style": "primary",
+                  "text": _plain("管理チャンネルにする"), "value": json.dumps({"channel": channel})}
+        self._post(channel, text, _section(text) + [{"type": "actions", "elements": [button]}])
+        respond("管理チャンネルが見つかりません。このチャンネルに、確認のボタンを出しました。")
+        return None
+
+    def handle_admin_replace(self, body: dict):
+        """「管理チャンネルにする」ボタン。押した時点で、すべての条件を確かめ直す。"""
+        self.host.reload_config()
+        channel, user = (body.get("channel") or {}).get("id"), (body.get("user") or {}).get("id")
+        if not self.host.owner or user != self.host.owner or not self.host.admin_channel \
+                or channel == self.host.admin_channel or not self._admin_gone():
+            return None
+        ts = (body.get("message") or {}).get("ts")
+        problem = self._new_admin_problem(user, channel)
+        if ts:
+            self.client.chat_update(channel=channel, ts=ts, blocks=[],
+                                    text=problem or "このチャンネルを管理チャンネルにします。")
+        if problem:
+            return None
+        return self._job("管理チャンネルの登録", lambda: core.claim(self.config_path, None, channel, self.prefix),
                          record=channel)
 
     def _set_admin_channel(self, user: str, channel: str, respond):

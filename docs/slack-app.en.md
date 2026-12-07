@@ -37,6 +37,7 @@ If you configure the app by hand instead, or want to review it later:
 | | `files:write` | upload files agy generated (optional) |
 | | `chat:write.customize` | per-channel display name and icon (optional) |
 | Event Subscriptions (bot events) | `message.channels` / `message.groups` | receive messages (match the scopes) |
+| | `channel_deleted` / `channel_archive` / `group_deleted` / `group_archive` | tell the owner by direct message that the management channel was deleted or archived (optional; the Messages tab must be open) |
 | Interactivity | enabled | permission buttons etc. (no Request URL needed with Socket Mode) |
 | Bot token scopes (`/agy-setup`) | `commands` / `groups:write` | the setup command; creating new private channels and inviting |
 | Slash commands | `/agy-setup` | setup (same name as `setup_command` in `config.yaml`) |

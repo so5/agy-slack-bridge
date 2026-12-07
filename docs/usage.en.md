@@ -223,6 +223,11 @@ owner alone to use the management channel.
   minutes and after 5 wrong tries.
 - **After updating from an earlier version:** with an owner but no management channel, running `/agy-setup` in a
   private channel with no project makes it the management channel.
+- **When the management channel was deleted or archived:** no need to edit `config.yaml`. With the management channel
+  gone, run `/agy-setup` in the private channel that should become the new one (only the owner and the bot, no project
+  mapped): a "make this the management channel" button appears. Only the owner can press it, and the conditions are
+  checked again at the press. If the app subscribes to `channel_deleted` and the like (`slack-app-manifest.yaml`), the
+  owner is also told by direct message when it is deleted or archived.
 - `/agy-setup` (menu), `/agy-setup new`, `/agy-setup status`.
 - Every dialog except the menu has a "← 戻る" (back) button, to any depth, keeping what was entered. From a dialog opened
   directly with `new` or `status`, and after a bridge restart, it goes to the menu. Running an operation closes the

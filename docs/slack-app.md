@@ -37,6 +37,7 @@
 | | `files:write` | agy が作ったファイルのアップロード（任意） |
 | | `chat:write.customize` | チャンネルごとの表示名・アイコン（任意） |
 | Event Subscriptions（Bot Events） | `message.channels` / `message.groups` | メッセージの受信（スコープに合わせる） |
+| | `channel_deleted` / `channel_archive` / `group_deleted` / `group_archive` | 管理チャンネルが削除・アーカイブされたことを、owner にダイレクトメッセージで知らせる（任意。Messages タブを開いておく） |
 | Interactivity | 有効 | 許可ボタンなどの操作（Socket Mode なので Request URL は不要） |
 | Bot Token Scopes（`/agy-setup`） | `commands` / `groups:write` | 設定のコマンド、新しい非公開チャンネルの作成と招待 |
 | Slash Commands | `/agy-setup` | 設定（`config.yaml` の `setup_command` と同じ名前） |
