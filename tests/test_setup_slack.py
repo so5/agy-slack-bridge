@@ -248,7 +248,7 @@ def test_settings_of_a_mapped_channel(mapped):
     assert world.channels()[WORK]["permission_mode"] == "relaxed" and "relaxed" in world.slack.said(WORK)
     world.submit(world.channel_op(WORK, "mode"), mode="ask")
     assert world.channels()[WORK]["permission_mode"] == "ask"
-    assert "id-existing" in world.menu("status")["blocks"][0]["text"]["text"] or "existing" in world.setup.status_text()
+    assert "id-existing" in world.menu("status")["blocks"][1]["text"]["text"] or "existing" in world.setup.status_text()
     world.submit(world.channel_op(WORK, "unmap"))
     assert world.channels() == {} and world.folder.is_dir()
 
@@ -287,7 +287,7 @@ def test_google_write_permission_is_confirmed_and_lists_who_is_affected(mapped):
         "permissionGrants"]["permissionGrants"]["allow"]
     assert allow() and not any(e.endswith(" create)") for e in allow())
     confirm = world.submit(world.channel_op(WORK, "write"), profile="work", mode="allow")["view"]
-    assert "existing" in confirm["blocks"][0]["text"]["text"] and not any(e.endswith(" create)") for e in allow())
+    assert "existing" in confirm["blocks"][1]["text"]["text"] and not any(e.endswith(" create)") for e in allow())
     world.submit(confirm)
     assert any(e.endswith(" create)") for e in allow())
     world.submit(world.submit(world.channel_op(WORK, "write"), profile="work", mode="confirm")["view"])
@@ -309,7 +309,7 @@ def test_a_tool_is_installed_by_name_and_adds_only_what_its_definition_says(mapp
     monkeypatch.setattr(tool_catalog, "installed", lambda e: bool(have))
     monkeypatch.setattr(tool_catalog, "install", lambda name: (asked.append(name), have.append(1), (True, "done"))[2])
     confirm = world.submit(world.channel_op(WORK, "tools"), change="add:demo")["view"]
-    assert str(extra) in confirm["blocks"][0]["text"]["text"] and asked == []
+    assert str(extra) in confirm["blocks"][1]["text"]["text"] and asked == []
     world.submit(confirm)
     assert asked == ["demo"] and world.channels()[WORK]["tools"] == ["demo"]
     assert "`demo`" in (world.folder / ".agents/rules/tools.md").read_text()
@@ -456,7 +456,7 @@ def test_mapping_can_make_the_channel_and_a_fresh_repository_commits_by_itself(w
     world.project("My Plain.Project", folder)
     view = world.menu("map")
     confirm = world.submit(view, project="id-My Plain.Project", how="new", name="")["view"]
-    assert "#my-plain-project" in confirm["blocks"][0]["text"]["text"] and world.slack.created == []
+    assert "#my-plain-project" in confirm["blocks"][1]["text"]["text"] and world.slack.created == []
     world.submit(confirm)
     assert world.slack.created == [("my-plain-project", True)] and world.slack.invited == [("C0NEW0", OWNER)]
     assert world.channels()["C0NEW0"] == {"project": "id-My Plain.Project", "auto_commit": True}
@@ -624,7 +624,7 @@ def test_drive_profiles_are_called_by_who_uses_them(mapped, monkeypatch):
         view = world.channel_op(WORK, "drive")
         return [o["text"]["text"] for o in _blocks(view)["profile"]["element"]["options"]]
     assert shown() == ["使わない", "このプロジェクト専用（sa-id-e）", "「accountant」と同じ（sa-0f2b）",
-                       "未使用（9a9a9a9a）", "未使用（sa-mine）"]
+                       "未割当て（9a9a9a9a-idle）", "未割当て（sa-mine）"]
     using[str(world.folder)] = "mine-by-hand"
     assert shown()[-1] == "このプロジェクト専用（sa-mine）"
 
@@ -716,3 +716,13 @@ def test_a_model_list_arriving_late_does_not_replace_another_screen(mapped, monk
     monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: MODELS)
     job()
     assert world.slack.updated_views[-1]["callback_id"] == "setup_pick"
+
+
+def test_the_back_button_is_the_first_block_and_plain_names_are_whole(mapped, monkeypatch):
+    world = mapped
+    view = world.channel_op(WORK, "drive")
+    assert view["blocks"][0]["block_id"].startswith(setup_slack.NAV_BLOCK)
+    monkeypatch.setattr(google_mcp_setup, "list_profiles", lambda: ["claude-local", "9a9a9a9a-0000-0000-0000-000000000000"])
+    monkeypatch.setattr(google_mcp_setup, "service_account_email", lambda name: None)
+    shown = [o["text"]["text"] for o in _blocks(world.channel_op(WORK, "drive"))["profile"]["element"]["options"]]
+    assert "未割当て（claude-local）" in shown and "未割当て（9a9a9a9a）" in shown

@@ -654,11 +654,17 @@ class ThreadStore:
         self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=? AND text=?",
                     (channel_id, thread_ts, text))
 
-    def begin_run(self, channel_id: str, thread_ts: str) -> None:
-        self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
-        self._write("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
-        self._write("INSERT OR REPLACE INTO active_runs (channel_id, thread_ts) VALUES (?, ?)",
-                    (channel_id, thread_ts))
+    def begin_run(self, channel_id: str, thread_ts: str, requests=()) -> None:
+        """One transaction: a restart never finds the run without what was asked of it."""
+        with self._lock:
+            self._conn.execute("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+            self._conn.execute("DELETE FROM run_ops WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+            for text in requests:
+                self._conn.execute("INSERT INTO run_requests (channel_id, thread_ts, text) VALUES (?, ?, ?)",
+                                   (channel_id, thread_ts, text))
+            self._conn.execute("INSERT OR REPLACE INTO active_runs (channel_id, thread_ts) VALUES (?, ?)",
+                               (channel_id, thread_ts))
+            self._conn.commit()
 
     def end_run(self, channel_id: str, thread_ts: str) -> None:
         self._write("DELETE FROM run_requests WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
@@ -1496,9 +1502,7 @@ class ThreadRun:
 
     def _mark_begin(self) -> None:
         with self._guard:
-            self.store.begin_run(self.channel_id, self.thread_key)
-            for request in self._requests:
-                self.store.add_request(self.channel_id, self.thread_key, request)
+            self.store.begin_run(self.channel_id, self.thread_key, self._requests)
             self._begun = True
 
     def _mark_end(self) -> None:

@@ -828,7 +828,9 @@ def test_a_run_stopped_before_anything_was_done_keeps_its_request(world, monkeyp
     assert labels(world) == ["続きをやる", "やめる"]
     sent = len(world.received("session/prompt"))
     kept = []
-    monkeypatch.setattr(world.store, "add_request", lambda channel, ts, text: kept.append(text))
+    begin = world.store.begin_run
+    monkeypatch.setattr(world.store, "begin_run",
+                        lambda channel, ts, requests=(): (kept.extend(requests), begin(channel, ts, requests))[1])
     world.click("resume_rerun")
     wait(lambda: len(world.received("session/prompt")) > sent)
     prompt = world.received("session/prompt")[-1]["params"]["prompt"][0]["text"]
@@ -994,3 +996,9 @@ def test_check_channels_reports_each_channel_without_posting(world):
     world.slack.private["C1"] = False
     assert not check_channels.check(world.slack, cfg, OWNER, out=lines.append) and "非公開" in lines[-1]
     assert world.slack.posts == []
+
+
+def test_beginning_a_run_keeps_its_requests_in_one_step(world):
+    world.store.begin_run("C1", "51.0", ["月次の集計をして"])
+    world.store.interrupt_active_runs()
+    assert world.store.interruptions()[0]["requests"] == ["月次の集計をして"]

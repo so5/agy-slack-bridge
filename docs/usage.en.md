@@ -232,7 +232,7 @@ owner alone to use the management channel.
 | Map an existing project | maps a project registered with agy to a private channel (with a confirmation). The channel is newly created with you invited (named after the project if left empty), or one the bot was already invited to |
 | Appearance and model | display name (only how posts look; you still mention the bot), icon emoji, model, effort. Model and effort are separate fields; effort offers only what the model has (no field for a model without any, or "unspecified") |
 | Automatic commits of setting files | see "Committing the setting files" below |
-| Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine. Google Drive etc. profiles are shown as "for this project only", "same as <project>" or "unused", with the service account name (the part of its address before `@`) |
+| Google Drive etc., Calendar/Mail, credentials | only **choosing profiles prepared beforehand**; keys and tokens are registered on the machine. Google Drive etc. profiles are shown as "for this project only", "same as <project>" or "unassigned" (no project uses it), with the service account name (the part of its address before `@`) |
 | Calendar/Mail write permission | ask every time / permanent permission, confirmed with the list of projects affected |
 | `.env` | add or delete references (`op://…`) and non-secret values. Token-like values and names such as `PATH` are refused. Never committed; added to `.gitignore`. `.env` gets mode 600 (readable and writable by you only) |
 | Permission mode | `ask` / `relaxed` (with a confirmation) |

@@ -163,11 +163,11 @@ def _without_back(view: dict) -> dict:
 
 
 def _with_back(view: dict) -> dict:
-    """最初のメニュー以外の画面には、「戻る」ボタンを付ける。"""
+    """最初のメニュー以外の画面には、「戻る」ボタンを、画面の先頭(左上)に付ける。"""
     if view.get("callback_id") == PREFIX + "menu":
         return view
     button = {"type": "button", "action_id": BACK_ACTION, "text": _plain("← 戻る")}
-    return {**view, "blocks": [*view["blocks"], {"type": "actions", "block_id": NAV_BLOCK, "elements": [button]}]}
+    return {**view, "blocks": [{"type": "actions", "block_id": NAV_BLOCK, "elements": [button]}, *view["blocks"]]}
 
 
 # --- 次の動き ----------------------------------------------------------------------------
@@ -883,7 +883,9 @@ class SetupCommands:
         プロジェクトと、サービスアカウント名(メールアドレスの @ より前)で示す。"""
         project_id = self._entry(channel).get("project")
         email = google_mcp_setup.service_account_email(profile)
-        account = email.split("@")[0] if email else profile[:8]
+        account = email.split("@")[0] if email else profile
+        if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}", account):
+            account = account[:8]      # UUID は先頭だけ。ふつうの名前は全部出す
         users = core.profile_users(profile, project_id)
         if profile == core.default_profile_name(project_id or "") or (
                 not users and profile == google_mcp_setup.current_profile(self._folder(channel))):
@@ -892,7 +894,7 @@ class SetupCommands:
             name = users[0] if len(users[0]) <= 25 else users[0][:24] + "…"
             who = f"「{name}」" + (f"ほか{len(users) - 1}件" if len(users) > 1 else "") + "と同じ"
         else:
-            who = "未使用"
+            who = "未割当て"
         return f"{who}（{account}）"
 
     def _drive_view(self, state):
