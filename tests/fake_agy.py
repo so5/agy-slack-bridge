@@ -92,6 +92,11 @@ class Session:
         elif word == "ask":
             self.ask(prompt_id, {**call, "name": "run_command", "kind": "execute", "title": rest,
                                  "rawInput": {"CommandLine": rest, "toolSummary": "x"}})
+        elif word == "lazymcp":     # agy 1.5.26: every MCP tool goes through call_mcp_tool
+            server, tool = rest.split()
+            args = {"Arguments": {"title": "t"}, "ServerName": server, "ToolName": tool}
+            self.ask(prompt_id, {**call, "name": "call_mcp_tool", "kind": "execute", "title": f"MCP Tool {tool}",
+                                 "args": args, "rawInput": args})
         elif word == "mcp":
             self.ask(prompt_id, {**call, "name": "mcp_google_docs_create", "kind": "other", "title": "Run",
                                  "rawInput": {"title": rest}})

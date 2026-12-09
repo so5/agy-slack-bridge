@@ -258,6 +258,23 @@ def test_grant_forms_of_other_tools(world, prompt, entry):
     assert world.store.has_grant(world.store.get("C1", thread), entry)
 
 
+def test_mcp_through_call_mcp_tool_is_named_and_can_be_allowed_for_the_conversation(world):
+    thread = world.start("lazymcp google docs_create")
+    wait(lambda: world.slack.buttons("perm_conversation"))
+    assert "MCP google/docs_create" in world.slack.text() and '"title": "t"' in world.slack.text()
+    world.click("perm_conversation")
+    world.finished(thread)
+    assert world.store.has_grant(world.store.get("C1", thread), "mcp(google/docs_create)")
+
+
+def test_call_mcp_tool_with_an_unreadable_target_is_allowed_once_only(world):
+    thread = world.start("lazymcp goo(gle docs_create")
+    wait(lambda: world.slack.buttons("perm_once"))
+    assert world.slack.buttons("perm_conversation") is None
+    world.click("perm_once")
+    world.finished(thread)
+
+
 def test_an_mcp_tool_that_cannot_be_attributed_can_only_be_allowed_once(world):
     thread = world.start("mcp x")                                       # no server list to match against
     wait(lambda: world.slack.buttons("perm_once"))

@@ -234,6 +234,15 @@ def describe_permission(tool_call: dict, server_names=()) -> "tuple[str | None, 
     args = _tool_args(tool_call)
     rest = {k: v for k, v in args.items() if k not in ("toolSummary", "toolAction", "WaitMsBeforeAsync")}
     command = args.get("CommandLine")
+    if name == "call_mcp_tool" and args.get("ServerName") and args.get("ToolName"):
+        # agy 1.5.26 から、MCP のツールはこの 1 つを通して呼ぶ(呼び先は引数にある)
+        server, tool = args.get("ServerName"), args.get("ToolName")
+        arguments = args.get("Arguments")
+        detail = json.dumps(arguments, ensure_ascii=False) if arguments else ""
+        # 「mcp(server/tool)」として一通りに読めない名前は、覚えられる形にしない
+        if all(isinstance(v, str) and re.fullmatch(r"[^/()\s]+", v) for v in (server, tool)):
+            return f"mcp({server}/{tool})", f"MCP {server}/{tool}", detail
+        return None, f"MCP {server}/{tool}", json.dumps(rest, ensure_ascii=False)
     if name == "run_command" and isinstance(command, str) and command:
         return f"command({command})", command, ""
     path = tool_path(tool_call)
