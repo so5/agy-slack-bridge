@@ -8,19 +8,19 @@ agy の deny ルールで読み書きを禁じる対象になります。
 
 ふだんは、リリースの install.sh(1 コマンド)から実行されます(docs/install.md)。
 使い方(アーカイブを展開した場所か、リポジトリのチェックアウトから):
-    python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-mcp [--google-mcp-src SRC]]
+    python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-sa-mcp [--google-sa-mcp-src SRC]]
 
   --prefix DIR       インストール先(既定: ~/.local/share/agy-slack-bridge)。
                      root で /opt 以下に入れる場合など、別の場所も指定できる。
   --config-dir DIR   設定ディレクトリ(既定: ~/.config/agy-slack-bridge)。
                      config.yaml / env のひな形を作る(既にあれば上書きしない)。
   --with-gdrive      tools/google_calendar.py・google_mail.py 用の Google 系パッケージも venv に入れる。
-  --with-google-mcp  google-mcp(Drive/Docs/Sheets/Slides の MCP サーバー、別リポジトリ)を、専用の venv
-                     (既定: ~/.local/share/google-mcp、環境変数 GOOGLE_MCP_HOME で変更)に入れる。
-                     この場所と、google-mcp の設定ディレクトリ(~/.config/google-mcp、
-                     GOOGLE_MCP_CONFIG_DIR で変更)も、エージェントに読み書きさせない deny の対象になる
+  --with-google-sa-mcp  google-sa-mcp(Drive/Docs/Sheets/Slides の MCP サーバー、別リポジトリ)を、専用の venv
+                     (既定: ~/.local/share/google-sa-mcp、環境変数 GOOGLE_SA_MCP_HOME で変更)に入れる。
+                     この場所と、google-sa-mcp の設定ディレクトリ(~/.config/google-sa-mcp、
+                     GOOGLE_SA_MCP_CONFIG_DIR で変更)も、エージェントに読み書きさせない deny の対象になる
                      (この指定が無くても、deny は足す)。
-  --google-mcp-src SRC  google-mcp の入手元(pip に渡す。ローカルのディレクトリか git の URL)。
+  --google-sa-mcp-src SRC  google-sa-mcp の入手元(pip に渡す。ローカルのディレクトリか git の URL)。
                      既定: git+https://github.com/so5/google-sa-mcp.git。
   --gitleaks-version X.Y.Z
                      機密情報のコミット検査に使う gitleaks を、この版にする(~/.local/bin/gitleaks を置き換える)。
@@ -63,7 +63,7 @@ Slack から登録するためのコード(`/agy-setup claim <コード>`)を表
 インストール先のレイアウトはリポジトリと同じです:
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
     <prefix>/release.json        (入れた版)
-    <prefix>/tools/              (setup_agy_project.py, google_mcp_setup.py ...。chef/ は写さない)
+    <prefix>/tools/              (setup_agy_project.py, google_sa_mcp_setup.py ...。chef/ は写さない)
     <prefix>/.venv/
     <prefix>/systemd/agy-slack-bridge.service   (このインストール先を指す unit)
 
@@ -204,19 +204,19 @@ def install_venv(prefix: Path, with_gdrive: bool) -> None:
     print("  [OK] パッケージ" + (" (gdrive 含む)" if with_gdrive else ""))
 
 
-GOOGLE_MCP_SRC_DEFAULT = "git+https://github.com/so5/google-sa-mcp.git"
+GOOGLE_SA_MCP_SRC_DEFAULT = "git+https://github.com/so5/google-sa-mcp.git"
 
 
-def install_google_mcp(mcp_home: Path, src: str, run=subprocess.run) -> None:
-    """google-mcp を、専用の venv(<mcp_home>/.venv)に入れる(再実行でアップグレード)。
-    起動するのは <mcp_home>/.venv/bin/google-mcp。"""
+def install_google_sa_mcp(mcp_home: Path, src: str, run=subprocess.run) -> None:
+    """google-sa-mcp を、専用の venv(<mcp_home>/.venv)に入れる(再実行でアップグレード)。
+    起動するのは <mcp_home>/.venv/bin/google-sa-mcp。"""
     venv = mcp_home / ".venv"
     if not (venv / "bin" / "python").exists():
         print(f"  [作成] {venv}")
         mcp_home.mkdir(parents=True, exist_ok=True)
         run([sys.executable, "-m", "venv", str(venv)], check=True)
     run([str(venv / "bin" / "pip"), "install", "-q", "--upgrade", src], check=True)
-    print(f"  [OK] google-mcp（{venv / 'bin' / 'google-mcp'}）")
+    print(f"  [OK] google-sa-mcp（{venv / 'bin' / 'google-sa-mcp'}）")
 
 
 def agy_environment_line() -> str:
@@ -420,8 +420,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
     ap.add_argument("--prefix", type=Path, default=DEFAULT_PREFIX)
     ap.add_argument("--config-dir", type=Path, default=None)
     ap.add_argument("--with-gdrive", action="store_true")
-    ap.add_argument("--with-google-mcp", action="store_true")
-    ap.add_argument("--google-mcp-src", default=GOOGLE_MCP_SRC_DEFAULT)
+    ap.add_argument("--with-google-sa-mcp", action="store_true")
+    ap.add_argument("--google-sa-mcp-src", default=GOOGLE_SA_MCP_SRC_DEFAULT)
     ap.add_argument("--gitleaks-version")
     ap.add_argument("--no-gitleaks", action="store_true")
     ap.add_argument("--no-deps", action="store_true")
@@ -461,9 +461,9 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         write_systemd_unit(prefix, config_dir)
         print("=== 隔離（bwrap） ===")
         check_bwrap()
-        if args.with_google_mcp:
-            print("=== google-mcp ===")
-            install_google_mcp(agy_settings.google_mcp_dirs()[0], args.google_mcp_src, runner)
+        if args.with_google_sa_mcp:
+            print("=== google-sa-mcp ===")
+            install_google_sa_mcp(agy_settings.google_sa_mcp_dirs()[0], args.google_sa_mcp_src, runner)
     elif not (prefix / "config.example.yaml").exists():
         sys.exit(f"エラー: {prefix} にインストールされていません。先に install.py を実行してください。")
 
@@ -497,8 +497,8 @@ def main(argv: "list[str] | None" = None, input_fn=input, runner=subprocess.run)
         keep_args += ["--config-dir", str(config_dir)]
     if args.with_gdrive:
         keep_args.append("--with-gdrive")
-    if args.with_google_mcp:
-        keep_args.append("--with-google-mcp")
+    if args.with_google_sa_mcp:
+        keep_args.append("--with-google-sa-mcp")
     handle_root_area(args, as_root, ask, keep_args)
     if as_root and not args.config_only:
         print(f"\n次に、通常ユーザーで `python3 {prefix}/tools/install.py --prefix {prefix} --config-only` を実行してください。")

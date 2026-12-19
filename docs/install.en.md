@@ -97,7 +97,7 @@ curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/inst
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-sa-mcp
 ```
 
 To read it before running it:
@@ -135,7 +135,7 @@ Running `python3 tools/install.py` from a checkout does the same (for developmen
 | `--prefix DIR` | install location (default `~/.local/share/agy-slack-bridge`) |
 | `--config-dir DIR` | config directory (default `~/.config/agy-slack-bridge`) |
 | `--with-gdrive` | also install the Google client libraries for the Google Calendar/Mail CLIs (including `pypdf` for PDF attachments) |
-| `--with-google-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-mcp, a separate repository) into its own venv (default `~/.local/share/google-mcp`). `--google-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-sa-mcp.git`). This install directory and google-mcp's config directory (default `~/.config/google-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
+| `--with-google-sa-mcp` | install the MCP server for Google Drive, Docs, Sheets and Slides (google-sa-mcp, a separate repository) into its own venv (default `~/.local/share/google-sa-mcp`). `--google-sa-mcp-src SRC` sets where to get it (a git URL or a local directory; default `git+https://github.com/so5/google-sa-mcp.git`). This install directory and google-sa-mcp's config directory (default `~/.config/google-sa-mcp`) become deny targets for the agent (the deny rules are added even without this option) |
 | `--gitleaks-version X.Y.Z` | install this version of gitleaks, used by the secret check on commits (replaces `~/.local/bin/gitleaks`) |
 | `--no-gitleaks` | neither check nor install gitleaks |
 | `--install-deps` / `--no-deps` | install missing required dependencies without asking / neither check nor install |
@@ -237,7 +237,7 @@ in order without showing the menu.
    It also places the git hooks of the secret check on commits (not in a project that has other hooks or `core.hooksPath`; it warns instead).
 4. Maps a Slack channel (only the channel ID is required; you are asked whether to continue with the optional items: display name, icon, model, ...).
 5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
-6. (Optional) For Google Drive, Docs, Sheets and Slides (google-mcp): creates the profile (the service-account key) and registers the MCP
+6. (Optional) For Google Drive, Docs, Sheets and Slides (google-sa-mcp): creates the profile (the service-account key) and registers the MCP
    server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
 
 It is idempotent: the current values are the defaults (Enter keeps, `-` clears), so changing or
@@ -278,6 +278,27 @@ tool definitions changed, a warning shows the command that updates them (without
   are over.
 - The app keeps no code to read data written by older versions. Follow the steps of the latest version when updating
   across versions.
+
+### Rename to google-sa-mcp (from this version)
+
+The Google MCP server is now named **`google-sa-mcp`** (it was `google-mcp`, and `google` in the config file). agy renames a
+server called `google` that is passed over ACP to `google_<digits>`, so permanent allows `mcp(google/...)` never matched.
+Renamed: the command, the package, the install location (`~/.local/share/google-sa-mcp`), the config directory
+(`~/.config/google-sa-mcp`), the environment variables (`GOOGLE_SA_MCP_HOME`, `GOOGLE_SA_MCP_CONFIG_DIR`), the `install.py`
+options (`--with-google-sa-mcp`, `--google-sa-mcp-src`), and the server name and allows in the config file
+(`mcp(google-sa-mcp/...)`).
+
+To update (the app keeps no code that reads the old names):
+
+1. Move the config directory: `mv ~/.config/google-mcp ~/.config/google-sa-mcp` (it holds the profiles and keys). If you set
+   `GOOGLE_MCP_CONFIG_DIR`, rename the variable to `GOOGLE_SA_MCP_CONFIG_DIR`.
+2. Run `install.py` with `--with-google-sa-mcp` (it installs to the new place; delete the old `~/.local/share/google-mcp` after
+   checking).
+3. Run the setup of each project again. The server name in `.agents/mcp_config.json` and the permanent allows get the new
+   names. Remove the old `google` server and the `mcp(google/...)` allows by hand.
+
+Until this is done, the Google MCP is unavailable or asks every time. The profile directory (`google/` under the config
+directory) does not change.
 
 ### Updating from an earlier version (before M3.5)
 
@@ -339,6 +360,6 @@ From an intermediate M3.5 version (owner already set), do steps 1, 3, 4 and 6.
 | A config change has no effect | Look for `config.yaml was changed but cannot be used` in the journal. `env` and `setup_command` need a restart |
 | `/agy-setup` does nothing | Does the manifest have the command and the `commands` / `groups:write` scopes, and was the app reinstalled? Is the name the same as `setup_command`? Are you the owner? The journal |
 | The safety rules do not seem to apply | Run `<prefix>/tools/check_rules.py` (`--ask-agy` also checks that agy reads them). If they are not placed, run `install.py`. A rule file needs frontmatter (`trigger: always_on`); without it it is silently ignored |
-| The Google MCP tools (`drive_*` etc.) are unavailable | Was google-mcp installed with `install.py --with-google-mcp`? Does the project's `.agents/mcp_config.json` have `google` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; for problems with the MCP settings, see the reply ("MCP の設定の一部を使えません") and the journal |
+| The Google MCP tools (`drive_*` etc.) are unavailable | Was google-sa-mcp installed with `install.py --with-google-sa-mcp`? Does the project's `.agents/mcp_config.json` have `google-sa-mcp` (item 7 of `setup_agy_project.py`)? Write tools need approval every time; for problems with the MCP settings, see the reply ("MCP の設定の一部を使えません") and the journal |
 | `setup_agy_project.py` says it is not installed | Run `tools/install.py` first |
 | `setup_agy_project.py` says it is interactive | Run it from a terminal (TTY) |

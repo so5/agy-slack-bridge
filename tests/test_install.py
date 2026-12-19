@@ -28,7 +28,7 @@ def mode(path):
 def test_installs_code_readonly_and_config(dirs):
     prefix, cfg = dirs
     run(dirs)
-    for rel in ("bridge.py", "requirements.txt", "tools/google_mcp_setup.py",
+    for rel in ("bridge.py", "requirements.txt", "tools/google_sa_mcp_setup.py",
                 "tools/setup_agy_project.py", "tools/agent-safety-rules.md"):
         assert (prefix / rel).is_file(), rel
         assert mode(prefix / rel) == 0o444
@@ -84,7 +84,7 @@ def test_config_only_without_install_fails(dirs):
 
 def test_settings_get_machine_wide_denies_and_no_allow(dirs):
     prefix, cfg = dirs
-    mcp_home, mcp_config = agy_settings.google_mcp_dirs()
+    mcp_home, mcp_config = agy_settings.google_sa_mcp_dirs()
     run(dirs)
     data = json.loads(agy_settings.GLOBAL_SETTINGS_PATH.read_text())
     deny = data["permissions"]["deny"]
@@ -257,7 +257,7 @@ def test_the_manifest_takes_names_and_the_command(capsys):
     assert manifest.main(["--command", "bad"]) == 2
 
 
-def test_install_google_mcp_makes_a_dedicated_venv_and_upgrades(tmp_path, monkeypatch):
+def test_install_google_sa_mcp_makes_a_dedicated_venv_and_upgrades(tmp_path, monkeypatch):
     calls = []
 
     def fake_run(cmd, check=False):
@@ -266,18 +266,18 @@ def test_install_google_mcp_makes_a_dedicated_venv_and_upgrades(tmp_path, monkey
             (tmp_path / "gm" / ".venv" / "bin").mkdir(parents=True)
             (tmp_path / "gm" / ".venv" / "bin" / "python").write_text("")
 
-    install.install_google_mcp(tmp_path / "gm", "/src/google-mcp", fake_run)
+    install.install_google_sa_mcp(tmp_path / "gm", "/src/google-sa-mcp", fake_run)
     assert calls[0][1:3] == ["-m", "venv"] and calls[0][3] == str(tmp_path / "gm" / ".venv")
-    assert calls[1] == [str(tmp_path / "gm" / ".venv" / "bin" / "pip"), "install", "-q", "--upgrade", "/src/google-mcp"]
-    install.install_google_mcp(tmp_path / "gm", "/src/google-mcp", fake_run)   # venv exists: only the pip step
+    assert calls[1] == [str(tmp_path / "gm" / ".venv" / "bin" / "pip"), "install", "-q", "--upgrade", "/src/google-sa-mcp"]
+    install.install_google_sa_mcp(tmp_path / "gm", "/src/google-sa-mcp", fake_run)   # venv exists: only the pip step
     assert len(calls) == 3
 
 
-def test_with_google_mcp_flag_installs_into_google_mcp_home(dirs, monkeypatch):
+def test_with_google_sa_mcp_flag_installs_into_google_sa_mcp_home(dirs, monkeypatch):
     seen = []
-    monkeypatch.setattr(install, "install_google_mcp", lambda home, src, run: seen.append((home, src)))
-    run(dirs, "--with-google-mcp", "--google-mcp-src", "/x/gm")
-    assert seen == [(agy_settings.google_mcp_dirs()[0], "/x/gm")]
+    monkeypatch.setattr(install, "install_google_sa_mcp", lambda home, src, run: seen.append((home, src)))
+    run(dirs, "--with-google-sa-mcp", "--google-sa-mcp-src", "/x/gm")
+    assert seen == [(agy_settings.google_sa_mcp_dirs()[0], "/x/gm")]
     seen.clear()
     run(dirs)
     assert seen == []

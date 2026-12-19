@@ -88,8 +88,8 @@ When you re-run it, the current values appear as defaults.
 ### 2. Install
 
 ```sh
-# leave out --with-gdrive if you will not use Calendar/Mail, --with-google-mcp if you will not use Drive etc.
-curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+# leave out --with-gdrive if you will not use Calendar/Mail, --with-google-sa-mcp if you will not use Drive etc.
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-sa-mcp
 ```
 
 The install location is `~/.local/share/agy-slack-bridge` (`<prefix>` below); the config is
@@ -139,7 +139,7 @@ A menu opens. Choose by typing a number or key (the `[...]` item is chosen with 
 | `3` Set up the Slack channel mapping | Only the `チャンネル ID` prompt of 3-2 |
 | `4` Set up the channel appearance | The `表示名` / `アイコン絵文字` / `アイコン画像 URL` prompts of 3-2. Needs item `3` first |
 | `5` Set up the channel model | The `モデル` / `effort` prompts of 3-2. Needs item `3` first |
-| `7` Set up Google Drive, Docs, Sheets and Slides (google-mcp) | 3-4 |
+| `7` Set up Google Drive, Docs, Sheets and Slides (google-sa-mcp) | 3-4 |
 | `8` Show the current state | |
 | `9` Set up credentials (op and others) | 3-5 |
 | `10` Set up Google Calendar and Mail | 3-6 |
@@ -202,20 +202,20 @@ The original `config.yaml` is kept as `config.yaml.bak`.
 
 The tokens are saved to `~/.config/agy-slack-bridge/env` (0600). Ones already set are not asked again unless you answer that you want to re-enter them.
 
-#### 3-4. Google Drive, Docs, Sheets and Slides (google-mcp; optional, skip if unused)
+#### 3-4. Google Drive, Docs, Sheets and Slides (google-sa-mcp; optional, skip if unused)
 
-Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-sa-mcp](https://github.com/so5/google-sa-mcp), command name `google-mcp`), an MCP server in its own repository that works only with service accounts. It replaces the former `gdrive_cli.py`, which has been removed.
+Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-sa-mcp](https://github.com/so5/google-sa-mcp), command name `google-sa-mcp`), an MCP server in its own repository that works only with service accounts. It replaces the former `gdrive_cli.py`, which has been removed.
 
 - **The range of access is decided by Google Drive sharing.** Only what you share with the service account (SA) is visible: Viewer means read only, Commenter means comments too, Editor means editing too. The bridge has no allowed-folder or command narrowing (to separate ranges, use one SA per project).
 - Deleting, changing sharing permissions and sending mail are not possible. An SA has no storage quota, so **it cannot create or copy files in My Drive** (only inside shared drives). A human creates an empty file and shares it with the SA as Editor, and the agent updates it.
-- Install google-mcp first by giving the installer `--with-google-mcp` (its own venv, default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory). google-mcp's install directory and config directory (`~/.config/google-mcp`) are denied to the agent.
-- Setup creates, in google-mcp's config directory, a profile (`profiles/<profile>.json`) and a key (`keys/<profile>.sa.json`, 0600), and registers the MCP server `google` (`google-mcp --profile … --workspace <project>`) in the project's `.agents/mcp_config.json`. Read tools go into the project's allow list. Write tools ask for **approval** in Slack every time. It also writes the agent-facing skill `.agents/skills/google-drive/SKILL.md`.
+- Install google-sa-mcp first by giving the installer `--with-google-sa-mcp` (its own venv, default `~/.local/share/google-sa-mcp`; `--google-sa-mcp-src` also accepts a local directory). google-sa-mcp's install directory and config directory (`~/.config/google-sa-mcp`) are denied to the agent.
+- Setup creates, in google-sa-mcp's config directory, a profile (`profiles/<profile>.json`) and a key (`keys/<profile>.sa.json`, 0600), and registers the MCP server `google-sa-mcp` (`google-sa-mcp --profile … --workspace <project>`) in the project's `.agents/mcp_config.json`. Read tools go into the project's allow list. Write tools ask for **approval** in Slack every time. It also writes the agent-facing skill `.agents/skills/google-drive/SKILL.md`.
 - The profile name defaults to the agy project ID (unique per project). If another project has a profile, you can create a new one or use the same SA (`n`: new; a number: the same SA as that project).
 
 | Question | How to answer |
 |---|---|
-| `Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使いますか? [y/N]` (Do you want to use google-mcp?) | Asked only for item `1` (everything in order). **N** to skip; **y** to use it |
-| `サービスアカウントの JSON 鍵のパス` (path to the service account JSON key) | The path of the downloaded key file. It is saved to `<google-mcp config dir>/keys/<profile>.sa.json` (0600) and the e-mail address to share with is shown. Then `元の鍵ファイルを削除しますか?` (delete the original? default N; cannot be undone). Leave empty to use a command instead |
+| `Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp）を使いますか? [y/N]` (Do you want to use google-sa-mcp?) | Asked only for item `1` (everything in order). **N** to skip; **y** to use it |
+| `サービスアカウントの JSON 鍵のパス` (path to the service account JSON key) | The path of the downloaded key file. It is saved to `<google-sa-mcp config dir>/keys/<profile>.sa.json` (0600) and the e-mail address to share with is shown. Then `元の鍵ファイルを削除しますか?` (delete the original? default N; cannot be undone). Leave empty to use a command instead |
 | `鍵（サービスアカウントの JSON）を標準出力に出すコマンド` (command printing the key) | When the key path was left empty. Examples: `op read 'op://Vault/Drive key/credential'`, `aws secretsmanager get-secret-value --secret-id NAME --query SecretString --output text` (run directly, not through a shell) |
 | `` `…` というコマンドが見つかりません。このまま使いますか? [y/N]`` (command not found; use anyway?) | Shown only when the command cannot be found. Answer **N** if it is a typo |
 
@@ -232,7 +232,7 @@ Drive, Docs, Sheets and Slides are used through **google-sa-mcp** ([so5/google-s
 > Share as little as needed, and as "Viewer" if no writing is required. If it leaks, delete the key in the Cloud console.
 > To keep it more securely, leave the key path empty and use a command that fetches it from a password manager.
 
-**Moving from the former Drive CLI (`gdrive_cli.py`)**: run setup again and choose item `7`. It removes the old Drive CLI's allow entries and skill, and carries the SA key of the old profile (`<config dir>/gdrive/…`) over into a google-mcp profile (OAuth profiles cannot be carried over: prepare an SA). The old profile's allowed folders and enabled commands are not carried over (sharing decides the range). The old profile files are not deleted automatically; delete them by hand after the move.
+**Moving from the former Drive CLI (`gdrive_cli.py`)**: run setup again and choose item `7`. It removes the old Drive CLI's allow entries and skill, and carries the SA key of the old profile (`<config dir>/gdrive/…`) over into a google-sa-mcp profile (OAuth profiles cannot be carried over: prepare an SA). The old profile's allowed folders and enabled commands are not carried over (sharing decides the range). The old profile files are not deleted automatically; delete them by hand after the move.
 
 **Updating a configured Google setup**
 

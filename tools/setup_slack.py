@@ -18,7 +18,7 @@ import access
 import agy_models
 import claim
 import cred_profiles
-import google_mcp_setup
+import google_sa_mcp_setup
 import report
 import safe_files
 import setup_core as core
@@ -40,7 +40,7 @@ MODELS_TTL_SEC = 3600
 MENU = (("status", "状態を見る"), ("new", "新しいプロジェクトを作る（チャンネルも作る）"),
         ("map", "既存のプロジェクトを、チャンネルに対応づける"), ("pick", "対応づけたチャンネルの設定を変える"),
         ("root", "新しいプロジェクトの親ディレクトリを変える"))
-CHANNEL_MENU = (("look", "見た目とモデル"), ("drive", "Google Drive・ドキュメント等（google-mcp）"),
+CHANNEL_MENU = (("look", "見た目とモデル"), ("drive", "Google Drive・ドキュメント等（google-sa-mcp）"),
                 ("google", "Google カレンダー・メール"), ("write", "Google カレンダー・メールの書き込みの許可"),
                 ("cred", "認証情報のプロファイル"), ("env", "プロジェクトの .env（参照などの追記）"),
                 ("mode", "権限の確認（ask / relaxed）"), ("autocommit", "設定ファイルの自動コミット"),
@@ -623,7 +623,7 @@ class SetupCommands:
                      f"自動コミット: {'オン' if entry.get('auto_commit') is True else 'オフ'}",
                      f"モデル: {entry.get('model', '既定')}" + (f" / {entry['effort']}" if entry.get("effort") else "")]
             if record and folder:
-                facts += [f"Drive: {google_mcp_setup.current_profile(folder) or 'なし'}",
+                facts += [f"Drive: {google_sa_mcp_setup.current_profile(folder) or 'なし'}",
                           f"カレンダー・メール: {', '.join(core.current_google_profiles(record['json'], self.prefix)) or 'なし'}",
                           f"認証情報: {core.current_cred_profile(folder) or 'なし'}"]
             facts.append("ツール: " + (", ".join(t for t in entry.get("tools") or [] if t in catalog) or "なし"))
@@ -938,13 +938,13 @@ class SetupCommands:
         """Google Drive 等のプロファイルの呼び方。名前はプロジェクト ID のことが多いので、使っている
         プロジェクトと、サービスアカウント名(メールアドレスの @ より前)で示す。"""
         project_id = self._entry(channel).get("project")
-        email = google_mcp_setup.service_account_email(profile)
+        email = google_sa_mcp_setup.service_account_email(profile)
         account = email.split("@")[0] if email else profile
         if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}", account):
             account = account[:8]      # UUID は先頭だけ。ふつうの名前は全部出す
         users = core.profile_users(profile, project_id)
         if profile == core.default_profile_name(project_id or "") or (
-                not users and profile == google_mcp_setup.current_profile(self._folder(channel))):
+                not users and profile == google_sa_mcp_setup.current_profile(self._folder(channel))):
             who = "このプロジェクト専用"
         elif users:
             name = users[0] if len(users[0]) <= 25 else users[0][:24] + "…"
@@ -955,15 +955,15 @@ class SetupCommands:
 
     def _drive_view(self, state):
         channel = state["channel"]
-        current = google_mcp_setup.current_profile(self._folder(channel))
-        options = [(NONE, "使わない"), *((p, self._profile_label(p, channel)) for p in google_mcp_setup.list_profiles())]
+        current = google_sa_mcp_setup.current_profile(self._folder(channel))
+        options = [(NONE, "使わない"), *((p, self._profile_label(p, channel)) for p in google_sa_mcp_setup.list_profiles())]
         blocks = _section("プロファイル（サービスアカウントの鍵）の作成は、マシンにログインして行います。") + \
             [_select("profile", "プロファイル", options, current or NONE)]
         return _view("drive", "Google Drive 等", blocks, state, submit="保存")
 
     def _submit_drive(self, state, values):
         channel, profile = state["channel"], values.get("profile")
-        if profile != NONE and profile not in google_mcp_setup.list_profiles():
+        if profile != NONE and profile not in google_sa_mcp_setup.list_profiles():
             return errors(profile="選んでください")
         if profile == NONE:
             return start(self._on_project("Google Drive 等を外す", channel, core.detach_drive,

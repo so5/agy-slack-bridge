@@ -28,7 +28,7 @@ there** (reasons below).
 | `check_channels.py` | Shows whether the configured channels qualify (posts nothing) |
 | `sandbox.py` | Builds the bubblewrap command agy runs in (used by `bridge.py`). See "Isolation (bwrap) and permission_mode" in docs/usage.en.md |
 | `commit_check.py` | Secret check on commits: installs gitleaks (`install.py`) and places the git hooks in `git-hooks/` (`setup_agy_project.py`). Version and checksums are in `gitleaks_release.json`. See "Secret check on commits" in docs/usage.en.md |
-| `google_mcp_setup.py` | Helpers that register google-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
+| `google_sa_mcp_setup.py` | Helpers that register google-sa-mcp (a separate repository's MCP server for Drive, Docs, Sheets and Slides) in a project (used by `setup_agy_project.py`) |
 | `cred_run.py` | A prefix that runs a command with a credential profile's environment variables (`<config dir>/credentials/NAME.json`) and masks their values as `***` in its output. `cred_profiles.py` is the shared part. See README 3-5 and "Credentials" in docs/permissions.en.md |
 
 ## Why install
@@ -58,7 +58,7 @@ A locally built version (`<VERSION>.0.dev<commit count>`) counts as older than a
 
 ```sh
 # 1. Install (from the checkout, as a normal user)
-python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-mcp]
+python3 tools/install.py [--prefix DIR] [--config-dir DIR] [--with-gdrive] [--with-google-sa-mcp]
 
 #    To install under /opt as root
 sudo python3 tools/install.py --prefix /opt/agy-slack-bridge [--with-gdrive]
@@ -107,9 +107,9 @@ keep as is, `-`: clear the value). It performs the following in order.
    model (chosen from the `agy models` list, fetched in the background at start and cached in `<config dir>/models-cache.json`, 1 hour), effort. Optional items can be skipped. Only the relevant entry is rewritten; other comments and items are preserved
    (the original file is kept as `config.yaml.bak`).
 6. The Slack tokens in `env`, if not yet set.
-7. (Optional, after the required setup) Ask whether to use Google Drive, Docs, Sheets and Slides (the MCP server google-mcp; installed with `install.py --with-google-mcp`; only for "set up everything"); if so, use the profile name derived from the agy project ID (never colliding; if other projects have profiles, choose between a new profile and sharing that project's service account) and create the profile (`<google-mcp config directory>/profiles/NAME.json`) from a service-account JSON key (imported into `keys/NAME.sa.json`, 0600) or from a command that prints the key.
-   - Register the MCP server `google` (`google-mcp --profile NAME --workspace <project>`; agy does not start MCP servers in the project directory, so `--workspace` carries the absolute path) in the project's `.agents/mcp_config.json` (other servers are kept). The agent cannot write this file (per-project deny).
-   - Add the read tools (`drive_list` `drive_search` `drive_meta` `drive_read` `drive_download` `drive_export_pdf` `drive_comments_list` `docs_read` `sheets_info` `sheets_read` `slides_read`) only to that project's own `permissionGrants.allow` as `mcp(google/tool)`. Write tools are not added; they require approval every time.
+7. (Optional, after the required setup) Ask whether to use Google Drive, Docs, Sheets and Slides (the MCP server google-sa-mcp; installed with `install.py --with-google-sa-mcp`; only for "set up everything"); if so, use the profile name derived from the agy project ID (never colliding; if other projects have profiles, choose between a new profile and sharing that project's service account) and create the profile (`<google-sa-mcp config directory>/profiles/NAME.json`) from a service-account JSON key (imported into `keys/NAME.sa.json`, 0600) or from a command that prints the key.
+   - Register the MCP server `google-sa-mcp` (`google-sa-mcp --profile NAME --workspace <project>`; agy does not start MCP servers in the project directory, so `--workspace` carries the absolute path) in the project's `.agents/mcp_config.json` (other servers are kept). The agent cannot write this file (per-project deny).
+   - Add the read tools (`drive_list` `drive_search` `drive_meta` `drive_read` `drive_download` `drive_export_pdf` `drive_comments_list` `docs_read` `sheets_info` `sheets_read` `slides_read`) only to that project's own `permissionGrants.allow` as `mcp(google-sa-mcp/tool)`. Write tools are not added; they require approval every time.
    - The range of access is only what is shared with the service account (Viewer, Commenter, Editor). The bridge has no narrowing setting.
    - Write the agent-facing skill `.agents/skills/google-drive/SKILL.md` (write tools one at a time, waiting for approval; no new files in My Drive; ...). If a file the script did not create already exists, you are asked whether to replace it (default N). It also creates a short always-on rule `.agents/rules/skills-first.md` (run fixed commands one at a time, unchained; read the skill before such an operation), rebuilt from the skills this script created and removed when none are left.
    - If the project still has the former Drive CLI (`gdrive_cli.py`, removed) allow entries, skill or rule (those this script created), delete them and carry the service-account key of the old profile (`<config directory>/gdrive/NAME.json`) over (OAuth cannot be carried over; allowed folders and enabled commands are not carried over).
@@ -142,15 +142,15 @@ The bridge itself does not create any permission that applies across all project
 to share regardless of project). `allow` is written only to the target project's own
 `permissionGrants`.
 
-MCP permissions have the form `mcp(google/tool)` and are granted per tool (only read tools are permanently allowed; write tools require approval every time). The profile (`--profile`) is fixed in the project's `.agents/mcp_config.json` registration, which the agent cannot rewrite (per-project deny), so it cannot choose another project's service account. google-mcp's install directory and config directory (keys, profiles) are machine-wide denies written by `install.py`. The range of access is only what is shared with the service account.
+MCP permissions have the form `mcp(google-sa-mcp/tool)` and are granted per tool (only read tools are permanently allowed; write tools require approval every time). The profile (`--profile`) is fixed in the project's `.agents/mcp_config.json` registration, which the agent cannot rewrite (per-project deny), so it cannot choose another project's service account. google-sa-mcp's install directory and config directory (keys, profiles) are machine-wide denies written by `install.py`. The range of access is only what is shared with the service account.
 
 ### Google Calendar and Mail
 
 `tools/google_calendar.py` (`list` `search` `create` `update` `delete`) and `tools/google_mail.py` (`search` `read` `attachment` `draft-reply` `draft-new`; no send or delete). They need `--with-gdrive` at install time (the Google packages, and `pypdf` for PDF attachments). Each account is a profile `<config dir>/google/NAME.json` (format: [google-profile.en.md](google-profile.en.md)) holding the token and policy, chosen with `--profile NAME`. Item `10` of `setup_agy_project.py` creates the profile, the permissions, the skills (`.agents/skills/google-calendar`, `google-mail`) and the pointer rule (`.agents/rules/skills-first.md`). What is allowed, and the limits: "Google Calendar and Mail" in [docs/permissions.en.md](../docs/permissions.en.md).
 
-### Prerequisites for using google-mcp
+### Prerequisites for using google-sa-mcp
 
-- Install with `--with-google-mcp` to put google-mcp into its own venv (default `~/.local/share/google-mcp`; `--google-mcp-src` also accepts a local directory).
+- Install with `--with-google-sa-mcp` to put google-sa-mcp into its own venv (default `~/.local/share/google-sa-mcp`; `--google-sa-mcp-src` also accepts a local directory).
 - A command that retrieves credentials (`aws`, `op`, etc.), if used, must be runnable by the user running the bridge.
 - Share the target folders and files with the service account's email address (Viewer, Commenter or Editor).
 - There are no tools for deleting or changing sharing settings. Files cannot be created or copied in My Drive (only inside shared drives).

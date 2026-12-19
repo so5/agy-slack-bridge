@@ -410,9 +410,9 @@ def menu_session(env, answers):
     return setup.Session(ask, env.prefix.resolve(), env.cfg.resolve()), ask
 
 
-# --- Google (google-mcp) -------------------------------------------------------------------
+# --- Google (google-sa-mcp) -------------------------------------------------------------------
 
-import google_mcp_setup  # noqa: E402
+import google_sa_mcp_setup  # noqa: E402
 
 
 def sa_key(email="sa@proj.iam.gserviceaccount.com"):
@@ -422,7 +422,7 @@ def sa_key(email="sa@proj.iam.gserviceaccount.com"):
 def mcp_answers(env, email="sa@proj.iam.gserviceaccount.com", **extra):
     f = env.tmp / f"key-{email.split('@')[0]}.json"
     f.write_text(json.dumps(sa_key(email)))
-    return {"（google-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": str(f), "元の鍵ファイル": "n", **extra}
+    return {"（google-sa-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": str(f), "元の鍵ファイル": "n", **extra}
 
 
 def mcp_allow(env):
@@ -435,7 +435,7 @@ def _drive_project(env, target=None, email="sa@proj.iam.gserviceaccount.com"):
     """A project with a service-account profile (key imported) created through the script; returns the profile name."""
     t = target or env.target
     run(env, Scripted(mcp_answers(env, email)), target=t)
-    return google_mcp_setup.current_profile(t)
+    return google_sa_mcp_setup.current_profile(t)
 
 
 def _drive_menu(env, answers):
@@ -463,7 +463,7 @@ def test_channel_asks_only_the_channel_id_then_whether_to_continue_with_the_opti
 def test_required_settings_come_before_the_optional_drive_cli(env):
     ask = Scripted({"チャンネル ID": "C0TEST123", **mcp_answers(env)})
     run(env, ask)
-    order = [p for p in ask.asked if "チャンネル ID" in p or "Slack トークン" in p or "SLACK_" in p or "google-mcp" in p]
+    order = [p for p in ask.asked if "チャンネル ID" in p or "Slack トークン" in p or "SLACK_" in p or "google-sa-mcp" in p]
     assert [("チャンネル" in p, "Drive" in p) for p in order][0] == (True, False)
     assert "Drive" in order[-1]
 
@@ -531,7 +531,7 @@ def test_broken_safety_mechanism_makes_a_configured_project_incomplete(env, caps
 
 def test_list_warns_when_the_drive_profile_is_missing(env, capsys):
     run(env, Scripted({"チャンネル ID": "C0TEST123", **mcp_answers(env)}))
-    google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).unlink()
+    google_sa_mcp_setup.profile_path(google_sa_mcp_setup.current_profile(env.target)).unlink()
     assert "⚠ Google のプロファイルがありません" in _status(env, capsys)
 
 
@@ -628,7 +628,7 @@ def test_channel_option_groups_are_separate_menu_items(env):
 
 def test_interrupt_message_names_the_operation_in_progress_and_what_finished(env, capsys):
     _drive_project(env)
-    before = google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).read_text()
+    before = google_sa_mcp_setup.profile_path(google_sa_mcp_setup.current_profile(env.target)).read_text()
 
     class Quit(Scripted):
         def _in(self, prompt):
@@ -644,7 +644,7 @@ def test_interrupt_message_names_the_operation_in_progress_and_what_finished(env
     setup.main_menu(session)
     out = capsys.readouterr().out
     assert "「Google の認証情報の入れ直し」は保存されていません。再実行するときは、プロジェクトのメニューの 7) → 2)を最初からやり直してください" in out
-    assert google_mcp_setup.profile_path(google_mcp_setup.current_profile(env.target)).read_text() == before      # nothing of the interrupted operation is written
+    assert google_sa_mcp_setup.profile_path(google_sa_mcp_setup.current_profile(env.target)).read_text() == before      # nothing of the interrupted operation is written
     assert setup.interrupt_message().count("保存した設定はありません") == 1   # state was cleared by the print
 
 
@@ -873,12 +873,12 @@ def test_google_setup_rejects_a_token_file_without_a_refresh_token_and_can_delet
     assert not (env.target.parent / "token.json").exists()           # the source was deleted on request
 
 
-# --- google-mcp registration (tests of the new Google item) -----------------------------------
+# --- google-sa-mcp registration (tests of the new Google item) -----------------------------------
 
 def test_google_registration_writes_profile_key_server_allow_and_skill(env):
     run(env, Scripted(mcp_answers(env)))
     pid = pname(env)
-    cfgdir = google_mcp_setup.mcp_config_dir()
+    cfgdir = google_sa_mcp_setup.mcp_config_dir()
     prof = cfgdir / "profiles" / f"{pid}.json"
     key = cfgdir / "keys" / f"{pid}.sa.json"
     assert json.loads(prof.read_text()) == {"credentials": {"file": str(key)}}
@@ -886,20 +886,20 @@ def test_google_registration_writes_profile_key_server_allow_and_skill(env):
     assert stat.S_IMODE(os.stat(cfgdir).st_mode) == 0o700
     assert json.loads(key.read_text())["client_email"] == "sa@proj.iam.gserviceaccount.com"
     # the server registration pins the profile and the workspace (agy starts MCP servers in its own cwd)
-    srv = json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]["google"]
-    assert srv["command"] == str(google_mcp_setup.binary())
+    srv = json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]["google-sa-mcp"]
+    assert srv["command"] == str(google_sa_mcp_setup.binary())
     assert srv["args"] == ["--profile", pid, "--workspace", str(env.target.resolve())]
-    assert srv["env"] == {"GOOGLE_MCP_CONFIG_DIR": str(cfgdir)}            # a non-default config dir is passed on
+    assert srv["env"] == {"GOOGLE_SA_MCP_CONFIG_DIR": str(cfgdir)}            # a non-default config dir is passed on
     # only read tools are allowed, only in this project's grants
     allow = mcp_allow(env)
-    assert allow == [f"mcp(google/{t})" for t in google_mcp_setup.READ_TOOLS] and len(allow) == 11
+    assert allow == [f"mcp(google-sa-mcp/{t})" for t in google_sa_mcp_setup.READ_TOOLS] and len(allow) == 11
     assert not any(w in e for e in allow for w in ("update", "upload", "comment_add", "create", "write", "move", "copy"))
     assert "allow" not in settings(env)["permissions"]
     skill = (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
     assert skill.startswith("---\nname: google-drive\n") and "sa@proj.iam.gserviceaccount.com" in skill
     assert "SECRETKEY" not in skill
     assert ".agents/skills/google-drive/SKILL.md" in (env.target / ".agents/rules/skills-first.md").read_text()
-    assert google_mcp_setup.current_profile(env.target) == pid
+    assert google_sa_mcp_setup.current_profile(env.target) == pid
 
 
 def test_google_rerun_changes_nothing_and_keeps_other_servers(env):
@@ -911,7 +911,7 @@ def test_google_rerun_changes_nothing_and_keeps_other_servers(env):
     before = (cfgfile.read_text(), mcp_allow(env))
     ask = Scripted()
     run(env, ask)
-    assert any("（google-mcp）を使いますか" in p and "[Y/n]" in p for p in ask.asked)
+    assert any("（google-sa-mcp）を使いますか" in p and "[Y/n]" in p for p in ask.asked)
     assert json.loads(cfgfile.read_text())["mcpServers"]["playwright"] == {"command": "npx", "args": ["x"]}
     assert (cfgfile.read_text(), mcp_allow(env)) == before
 
@@ -921,70 +921,70 @@ def test_google_invalid_key_is_rejected_then_accepted_and_no_input_leaves_nothin
     bad.write_text(json.dumps({"type": "authorized_user"}))
     good = tmp_path / "good.json"
     good.write_text(json.dumps(sa_key()))
-    ask = Scripted({"（google-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": [str(bad), str(good)], "元の鍵ファイル": "n"})
+    ask = Scripted({"（google-sa-mcp）を使いますか": "y", "サービスアカウントの JSON 鍵のパス": [str(bad), str(good)], "元の鍵ファイル": "n"})
     run(env, ask)
-    assert sum("JSON 鍵のパス" in p for p in ask.asked) == 2 and google_mcp_setup.current_profile(env.target)
+    assert sum("JSON 鍵のパス" in p for p in ask.asked) == 2 and google_sa_mcp_setup.current_profile(env.target)
     other = tmp_path / "other"
     other.mkdir()
     subprocess.run(["git", "init", "-q", str(other)], check=True)
-    run(env, Scripted({"（google-mcp）を使いますか": "y"}), target=other)        # no key, no command
-    assert google_mcp_setup.current_profile(other) is None and not (other / ".agents/mcp_config.json").exists()
+    run(env, Scripted({"（google-sa-mcp）を使いますか": "y"}), target=other)        # no key, no command
+    assert google_sa_mcp_setup.current_profile(other) is None and not (other / ".agents/mcp_config.json").exists()
 
 
 def test_google_command_credentials_are_stored_as_a_command_profile(env):
-    run(env, Scripted({"（google-mcp）を使いますか": "y", "標準出力に出すコマンド": "op read 'op://v/i/key json'",
+    run(env, Scripted({"（google-sa-mcp）を使いますか": "y", "標準出力に出すコマンド": "op read 'op://v/i/key json'",
                        "見つかりません": "y"}))
-    prof = json.loads(google_mcp_setup.profile_path(pname(env)).read_text())
+    prof = json.loads(google_sa_mcp_setup.profile_path(pname(env)).read_text())
     assert prof == {"credentials": {"command": ["op", "read", "op://v/i/key json"]}}
 
 
 def test_google_menu_reenters_credentials_replacing_the_stored_key(env, tmp_path):
     name = _drive_project(env)
-    key = google_mcp_setup.key_path(name)
+    key = google_sa_mcp_setup.key_path(name)
     new = tmp_path / "new.json"
     new.write_text(json.dumps(sa_key("new@proj.iam.gserviceaccount.com")))
     _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "サービスアカウントの JSON 鍵のパス": str(new), "元の鍵ファイル": "n"})
     assert json.loads(key.read_text())["client_email"] == "new@proj.iam.gserviceaccount.com"
     assert "new@proj" in (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
     _drive_menu(env, {"選択": ["1", "7", "2", "b", "b", "q"], "標準出力に出すコマンド": "cat /k", "見つかりません": "y"})
-    assert json.loads(google_mcp_setup.profile_path(name).read_text()) == {"credentials": {"command": ["cat", "/k"]}}
+    assert json.loads(google_sa_mcp_setup.profile_path(name).read_text()) == {"credentials": {"command": ["cat", "/k"]}}
     assert not key.exists()                                  # the stored key is dropped when no longer used
 
 
 def test_google_menu_detach_removes_server_allow_and_skill_and_offers_to_delete_the_profile(env):
     name = _drive_project(env)
     ask = _drive_menu(env, {"選択": ["1", "7", "4", "q"], "削除しますか": "y"})
-    assert google_mcp_setup.current_profile(env.target) is None
-    assert "google" not in json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]
-    assert not any(e.startswith("mcp(google/") for e in
+    assert google_sa_mcp_setup.current_profile(env.target) is None
+    assert "google-sa-mcp" not in json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]
+    assert not any(e.startswith("mcp(google-sa-mcp/") for e in
                    json.loads(project_json(env).read_text()).get("permissionGrants", {}).get("permissionGrants", {}).get("allow", []))
     assert not (env.target / ".agents/skills/google-drive/SKILL.md").exists()
-    assert not google_mcp_setup.profile_path(name).exists() and not google_mcp_setup.key_path(name).exists()
+    assert not google_sa_mcp_setup.profile_path(name).exists() and not google_sa_mcp_setup.key_path(name).exists()
     assert any("削除しますか" in p for p in ask.asked)
 
 
 def test_google_second_project_shares_a_profile_and_detach_keeps_it(env, tmp_path):
     first = _drive_project(env)
     second = _second_project(env, tmp_path)
-    ask = Scripted({"（google-mcp）を使いますか": "y", "選択": "1"})        # pick project 1's profile from the list
+    ask = Scripted({"（google-sa-mcp）を使いますか": "y", "選択": "1"})        # pick project 1's profile from the list
     run(env, ask, target=second)
-    assert google_mcp_setup.current_profile(second) == first
+    assert google_sa_mcp_setup.current_profile(second) == first
     assert not any("JSON 鍵のパス" in p for p in ask.asked)               # no new key was asked for
     ask = _drive_menu(env, {"選択": ["2", "7", "4", "q"]})                 # project 2 detaches
-    assert google_mcp_setup.current_profile(second) is None and google_mcp_setup.current_profile(env.target) == first
-    assert not any("削除しますか" in p for p in ask.asked) and google_mcp_setup.profile_path(first).exists()
+    assert google_sa_mcp_setup.current_profile(second) is None and google_sa_mcp_setup.current_profile(env.target) == first
+    assert not any("削除しますか" in p for p in ask.asked) and google_sa_mcp_setup.profile_path(first).exists()
 
 
 def test_google_menu_switch_to_another_profile_and_back_to_a_dedicated_one(env, tmp_path):
     first = _drive_project(env)
     second = _second_project(env, tmp_path)
     run(env, Scripted(mcp_answers(env, "two@proj.iam.gserviceaccount.com")), target=second)
-    own = google_mcp_setup.current_profile(second)
+    own = google_sa_mcp_setup.current_profile(second)
     assert own != first
     _drive_menu(env, {"選択": ["2", "7", "3", "1", "b", "b", "q"], "削除しますか": "n"})   # project 2 -> project 1's profile
-    assert google_mcp_setup.current_profile(second) == first and google_mcp_setup.profile_path(own).exists()
+    assert google_sa_mcp_setup.current_profile(second) == first and google_sa_mcp_setup.profile_path(own).exists()
     _drive_menu(env, {"選択": ["2", "7", "3", "n", "b", "b", "q"]})                        # back to its dedicated one
-    assert google_mcp_setup.current_profile(second) == own
+    assert google_sa_mcp_setup.current_profile(second) == own
 
 
 def test_legacy_drive_cli_is_replaced_and_the_service_account_key_is_carried_over(env):
@@ -1004,14 +1004,14 @@ def test_legacy_drive_cli_is_replaced_and_the_service_account_key_is_carried_ove
     skill = env.target / ".agents/skills/gdrive-cli/SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text(setup_core.SKILL_MARK + "\nold skill\n")
-    ask = Scripted({"（google-mcp）を使いますか": "y"})
+    ask = Scripted({"（google-sa-mcp）を使いますか": "y"})
     run(env, ask)
-    name = google_mcp_setup.current_profile(env.target)
+    name = google_sa_mcp_setup.current_profile(env.target)
     assert name == pname(env)
-    assert json.loads(google_mcp_setup.key_path(name).read_text())["client_email"] == "old@proj.iam.gserviceaccount.com"
+    assert json.loads(google_sa_mcp_setup.key_path(name).read_text())["client_email"] == "old@proj.iam.gserviceaccount.com"
     allow = mcp_allow(env)
     assert not any("gdrive_cli.py" in e for e in allow) and "command(echo hi)" in allow       # only ours are removed
-    assert any(e.startswith("mcp(google/") for e in allow)
+    assert any(e.startswith("mcp(google-sa-mcp/") for e in allow)
     assert not skill.exists() and (env.target / ".agents/skills/google-drive/SKILL.md").exists()
 
 
@@ -1027,7 +1027,7 @@ def test_legacy_oauth_profile_cannot_be_carried_over(env, capsys):
     (env.cfg / "gdrive" / f"{old}.json").write_text(json.dumps({"kind": "oauth", "credentials": {"command": ["cat", "/k"]}}))
     run(env, Scripted(mcp_answers(env)))
     assert "OAuth です" in capsys.readouterr().out
-    assert google_mcp_setup.current_profile(env.target)         # a new service-account key was asked for instead
+    assert google_sa_mcp_setup.current_profile(env.target)         # a new service-account key was asked for instead
 
 
 def test_list_warns_about_leftover_legacy_drive_cli_allows(env, capsys):
@@ -1040,22 +1040,22 @@ def test_list_warns_about_leftover_legacy_drive_cli_allows(env, capsys):
     assert "旧 Drive CLI" in _status(env, capsys)
 
 
-def test_google_mcp_setup_helpers(tmp_path):
-    assert google_mcp_setup.current_profile(tmp_path) is None
-    assert google_mcp_setup.validate_sa_key({"type": "authorized_user"})
-    assert google_mcp_setup.validate_sa_key(sa_key()) is None
+def test_google_sa_mcp_setup_helpers(tmp_path):
+    assert google_sa_mcp_setup.current_profile(tmp_path) is None
+    assert google_sa_mcp_setup.validate_sa_key({"type": "authorized_user"})
+    assert google_sa_mcp_setup.validate_sa_key(sa_key()) is None
     (tmp_path / ".agents").mkdir()
     (tmp_path / ".agents/mcp_config.json").write_text("not json")
-    assert google_mcp_setup.read_mcp_config(tmp_path) == {} and google_mcp_setup.current_profile(tmp_path) is None
-    assert google_mcp_setup.register(tmp_path, "p") is True and google_mcp_setup.register(tmp_path, "p") is False
-    assert google_mcp_setup.current_profile(tmp_path) == "p"
-    assert google_mcp_setup.register(tmp_path, "q") is True and google_mcp_setup.current_profile(tmp_path) == "q"
-    assert google_mcp_setup.unregister(tmp_path) is True and google_mcp_setup.unregister(tmp_path) is False
+    assert google_sa_mcp_setup.read_mcp_config(tmp_path) == {} and google_sa_mcp_setup.current_profile(tmp_path) is None
+    assert google_sa_mcp_setup.register(tmp_path, "p") is True and google_sa_mcp_setup.register(tmp_path, "p") is False
+    assert google_sa_mcp_setup.current_profile(tmp_path) == "p"
+    assert google_sa_mcp_setup.register(tmp_path, "q") is True and google_sa_mcp_setup.current_profile(tmp_path) == "q"
+    assert google_sa_mcp_setup.unregister(tmp_path) is True and google_sa_mcp_setup.unregister(tmp_path) is False
 
 
 def test_read_and_write_tool_lists_do_not_overlap_and_match_the_server_tools():
-    assert not set(google_mcp_setup.READ_TOOLS) & set(google_mcp_setup.WRITE_TOOLS)
-    assert len(google_mcp_setup.READ_TOOLS) + len(google_mcp_setup.WRITE_TOOLS) == 30
+    assert not set(google_sa_mcp_setup.READ_TOOLS) & set(google_sa_mcp_setup.WRITE_TOOLS)
+    assert len(google_sa_mcp_setup.READ_TOOLS) + len(google_sa_mcp_setup.WRITE_TOOLS) == 30
 
 
 # --- install-time settings, and the core used without a terminal -----------------------------

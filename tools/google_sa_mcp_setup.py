@@ -1,12 +1,12 @@
-"""google-mcp(Drive / Docs / Sheets / Slides の MCP サーバー。別リポジトリ so5/google-sa-mcp)を、
+"""google-sa-mcp(Drive / Docs / Sheets / Slides の MCP サーバー。別リポジトリ so5/google-sa-mcp)を、
 agy プロジェクトに登録するための部品。setup_agy_project.py が使う。
 
 - プロジェクトの `.agents/mcp_config.json` に、サーバー(名前 SERVER_NAME)を 1 つ登録する。
-  起動は `<google-mcp のインストール先>/.venv/bin/google-mcp --profile NAME --workspace <プロジェクト>`。
+  起動は `<google-sa-mcp のインストール先>/.venv/bin/google-sa-mcp --profile NAME --workspace <プロジェクト>`。
   agy は MCP をプロジェクトのディレクトリでは起動しない(agy 自身のカレントディレクトリ)ので、
   --workspace に絶対パスを明示する。このファイルは、エージェントが書けない(project_deny_rules)。
-- プロファイルと鍵は google-mcp の設定ディレクトリ(既定 ~/.config/google-mcp)に置く。エージェントは
-  読み書きできない(install.py が deny を足す)。形式は google-mcp の docs/design.md。
+- プロファイルと鍵は google-sa-mcp の設定ディレクトリ(既定 ~/.config/google-sa-mcp)に置く。エージェントは
+  読み書きできない(install.py が deny を足す)。形式は google-sa-mcp の docs/design.md。
 - 読み取りのツールだけを、プロジェクトの permissionGrants に許可として入れる(`mcp(サーバー/ツール)`)。
   書き込みのツールは、毎回の承認。
 - 境界は Google ドライブの共有(サービスアカウントに共有したものだけが見える)。ブリッジは、
@@ -20,7 +20,7 @@ from pathlib import Path
 import agy_settings
 import safe_files
 
-SERVER_NAME = "google"
+SERVER_NAME = "google-sa-mcp"
 MCP_CONFIG_RELPATH = Path(".agents") / "mcp_config.json"
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -35,15 +35,15 @@ WRITE_TOOLS = ("drive_comment_add", "drive_comment_reply", "drive_comment_resolv
 
 
 def mcp_home() -> Path:
-    return agy_settings.google_mcp_dirs()[0]
+    return agy_settings.google_sa_mcp_dirs()[0]
 
 
 def mcp_config_dir() -> Path:
-    return agy_settings.google_mcp_dirs()[1]
+    return agy_settings.google_sa_mcp_dirs()[1]
 
 
 def binary() -> Path:
-    return mcp_home() / ".venv" / "bin" / "google-mcp"
+    return mcp_home() / ".venv" / "bin" / "google-sa-mcp"
 
 
 def allow_entries() -> list:
@@ -52,9 +52,9 @@ def allow_entries() -> list:
 
 def server_entry(profile: str, workspace: Path) -> dict:
     entry = {"command": str(binary()), "args": ["--profile", profile, "--workspace", str(workspace)]}
-    default_config = Path.home() / ".config" / "google-mcp"
+    default_config = Path.home() / ".config" / "google-sa-mcp"
     if mcp_config_dir() != default_config:
-        entry["env"] = {"GOOGLE_MCP_CONFIG_DIR": str(mcp_config_dir())}
+        entry["env"] = {"GOOGLE_SA_MCP_CONFIG_DIR": str(mcp_config_dir())}
     return entry
 
 

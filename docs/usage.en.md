@@ -356,7 +356,7 @@ channels:
     permission_mode: ask            # ask (default) | relaxed
     sandbox:
       ro: [~/.aws, ~/.config/agy-slack-bridge/credentials]   # also visible (read-only)
-      rw: [~/.config/google-mcp/actions.log]                 # also writable
+      rw: [~/.config/google-sa-mcp/actions.log]                 # also writable
       project_ro: ["*.py"]                                   # more read-only places inside the project (globs)
 ```
 

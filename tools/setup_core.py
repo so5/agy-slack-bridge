@@ -25,7 +25,7 @@ import agy_settings  # noqa: E402
 import bridge_config  # noqa: E402
 import commit_check  # noqa: E402
 import cred_profiles  # noqa: E402
-import google_mcp_setup  # noqa: E402
+import google_sa_mcp_setup  # noqa: E402
 import google_policy  # noqa: E402
 import google_skills  # noqa: E402
 import safe_files  # noqa: E402
@@ -50,7 +50,7 @@ class Confirm:
 AGY_PROJECTS_DIR = Path("~/.gemini/config/projects").expanduser()
 DEFAULT_BRIDGE_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
 # --profile は許可エントリの一部になるので、空白・引用符・パス区切りを含む名前は受け付けない
-# (google-mcp 側のプロファイル名と同じ規則)。
+# (google-sa-mcp 側のプロファイル名と同じ規則)。
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CHANNEL_ID_RE = re.compile(r"^[CG][A-Z0-9]{5,}$")
 # Slack の API（icon_emoji）は英語の名前だけ通す。日本語の名前（:試験管: など）は、メッセージの入力欄では
@@ -799,7 +799,7 @@ def google_skill_dest(target_dir: Path) -> Path:
 
 
 def mcp_allow_entries() -> list:
-    return google_mcp_setup.allow_entries()
+    return google_sa_mcp_setup.allow_entries()
 
 
 def update_project_mcp_allow(project_json: Path) -> None:
@@ -816,7 +816,7 @@ def update_project_mcp_allow(project_json: Path) -> None:
 
 def remove_project_mcp_allow(project_json: Path) -> None:
     """このプロジェクトの許可から、google サーバーのエントリを全部外す(読み取り・書き込みとも)。"""
-    head = f"mcp({google_mcp_setup.SERVER_NAME}/"
+    head = f"mcp({google_sa_mcp_setup.SERVER_NAME}/"
     data = load_json(project_json)
     allow = ((data.get("permissionGrants") or {}).get("permissionGrants") or {}).get("allow")
     gone = [e for e in (allow or []) if e.startswith(head)]
@@ -830,7 +830,7 @@ def remove_project_mcp_allow(project_json: Path) -> None:
 def profile_users(profile: str, exclude_id: "str | None" = None) -> list:
     """このプロファイルを使っているプロジェクトの名前。"""
     return [pr["name"] for pr in list_agy_projects()
-            if pr["id"] != exclude_id and pr["folder"] and google_mcp_setup.current_profile(Path(pr["folder"])) == profile]
+            if pr["id"] != exclude_id and pr["folder"] and google_sa_mcp_setup.current_profile(Path(pr["folder"])) == profile]
 
 
 def write_google_skill(ask: "Confirm", target_dir: "Path | None", profile: str) -> None:
@@ -838,8 +838,8 @@ def write_google_skill(ask: "Confirm", target_dir: "Path | None", profile: str) 
         return
     dest = google_skill_dest(target_dir)
     shown = SKILLS_DIR / GDRIVE_SKILL / "SKILL.md"
-    text = google_mcp_setup.skill_text(profile, SKILL_MARK, GDRIVE_SKILL, GDRIVE_SKILL_WHEN,
-                                       google_mcp_setup.service_account_email(profile))
+    text = google_sa_mcp_setup.skill_text(profile, SKILL_MARK, GDRIVE_SKILL, GDRIVE_SKILL_WHEN,
+                                       google_sa_mcp_setup.service_account_email(profile))
     skip = False
     if dest.is_symlink() or (dest.exists() and SKILL_MARK not in dest.read_text(encoding="utf-8", errors="replace")):
         if not ask.yes_no(f"{shown} は、このスクリプトが作ったものではありません。Google の使い方に置き換えますか?",
@@ -899,7 +899,7 @@ def remove_legacy_gdrive_artifacts(target_dir: "Path | None", project_json: "Pat
 
 def legacy_credentials(config_dir: Path, legacy: str, profile: str) -> "dict | None":
     """旧 Drive CLI のプロファイル(<ブリッジの設定ディレクトリ>/gdrive/NAME.json)の、サービスアカウントの
-    資格情報を、google-mcp のプロファイルの credentials にして返す。引き継げなければ None(理由を表示)。
+    資格情報を、google-sa-mcp のプロファイルの credentials にして返す。引き継げなければ None(理由を表示)。
     絞り込み(許可フォルダ・コマンド・アップロード拒否)は引き継がない(境界は Google ドライブの共有)。"""
     path = config_dir / "gdrive" / f"{legacy}.json"
     try:
@@ -908,7 +908,7 @@ def legacy_credentials(config_dir: Path, legacy: str, profile: str) -> "dict | N
         report(f"  [警告] 旧プロファイル {path} を読めません。資格情報は入れ直してください。")
         return None
     if data.get("kind") != "service_account":
-        report("  [警告] 旧プロファイルは OAuth です。google-mcp はサービスアカウント専用なので、引き継げません。")
+        report("  [警告] 旧プロファイルは OAuth です。google-sa-mcp はサービスアカウント専用なので、引き継げません。")
         return None
     cred = data.get("credentials") or {}
     if data.get("allowed_folders"):
@@ -920,8 +920,8 @@ def legacy_credentials(config_dir: Path, legacy: str, profile: str) -> "dict | N
             key = json.loads(sa.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             key = None
-        if key is not None and google_mcp_setup.validate_sa_key(key) is None:
-            dest = google_mcp_setup.store_key(profile, key)
+        if key is not None and google_sa_mcp_setup.validate_sa_key(key) is None:
+            dest = google_sa_mcp_setup.store_key(profile, key)
             report(f"  [保存] 旧プロファイルの鍵を {dest} に引き継ぎました")
             return {"file": str(dest)}
     if isinstance(cred.get("command"), list) and cred["command"]:
@@ -940,10 +940,10 @@ def warn_if_google_packages_missing(prefix: Path) -> None:
               "`install.py --with-gdrive` で入れてください。")
 
 
-def warn_if_google_mcp_missing() -> None:
-    if not google_mcp_setup.binary().exists():
-        report(f"  [警告] google-mcp が入っていません（{google_mcp_setup.binary()}）。"
-              "`install.py --with-google-mcp` で入れてください。")
+def warn_if_google_sa_mcp_missing() -> None:
+    if not google_sa_mcp_setup.binary().exists():
+        report(f"  [警告] google-sa-mcp が入っていません（{google_sa_mcp_setup.binary()}）。"
+              "`install.py --with-google-sa-mcp` で入れてください。")
 
 
 def _write_channel(config_path: Path, text: str, channel_id: str, entry: dict) -> None:
@@ -1048,25 +1048,25 @@ def place_files(ask: "Confirm", project: Project, prefix: Path, config_dir: Path
 
 
 def attach_drive(ask: "Confirm", project: Project, profile: str) -> None:
-    """用意済みの google-mcp のプロファイルを、このプロジェクトに登録して許可する。"""
-    if google_mcp_setup.register(project.folder, profile):
-        report(f"  [書込] {google_mcp_setup.MCP_CONFIG_RELPATH} に MCP サーバー「{google_mcp_setup.SERVER_NAME}」を登録しました")
+    """用意済みの google-sa-mcp のプロファイルを、このプロジェクトに登録して許可する。"""
+    if google_sa_mcp_setup.register(project.folder, profile):
+        report(f"  [書込] {google_sa_mcp_setup.MCP_CONFIG_RELPATH} に MCP サーバー「{google_sa_mcp_setup.SERVER_NAME}」を登録しました")
     else:
-        report(f"  [OK] {google_mcp_setup.MCP_CONFIG_RELPATH} は、すでに最新です")
+        report(f"  [OK] {google_sa_mcp_setup.MCP_CONFIG_RELPATH} は、すでに最新です")
     remove_legacy_gdrive_artifacts(project.folder, project.json)
     update_project_mcp_allow(project.json)
     write_google_skill(ask, project.folder, profile)
     finish_git(ask, project.folder, project.git_inited)
-    email = google_mcp_setup.service_account_email(profile)
+    email = google_sa_mcp_setup.service_account_email(profile)
     report("  Drive で使わせたいフォルダ・ファイルを、サービスアカウントに共有してください"
            + (f": {email}" if email else "（メールアドレスは、鍵の client_email）")
            + "（閲覧者=読み取りのみ、コメント可=コメントまで、編集者=編集まで）")
-    warn_if_google_mcp_missing()
+    warn_if_google_sa_mcp_missing()
 
 
 def detach_drive(project: Project) -> None:
-    if google_mcp_setup.unregister(project.folder):
-        report(f"  [削除] {google_mcp_setup.MCP_CONFIG_RELPATH} から MCP サーバー「{google_mcp_setup.SERVER_NAME}」を外しました")
+    if google_sa_mcp_setup.unregister(project.folder):
+        report(f"  [削除] {google_sa_mcp_setup.MCP_CONFIG_RELPATH} から MCP サーバー「{google_sa_mcp_setup.SERVER_NAME}」を外しました")
     remove_project_mcp_allow(project.json)
     remove_google_skill(project.folder)
     report("  [OK] このプロジェクトでは Google Drive 等を使えなくなりました。")
@@ -1417,7 +1417,7 @@ def project_status(prefix: Path, config_dir: Path, pr: dict) -> dict:
     label = "利用可能" if not missing else ("未設定" if len(missing) == 2 else "利用不可")
     optional, warnings = [], []
     if not missing:
-        if google_mcp_setup.current_profile(folder) is None:
+        if google_sa_mcp_setup.current_profile(folder) is None:
             optional.append("Google（Drive・ドキュメント等）")
         if not current_google_profiles(pr["json"], prefix):
             optional.append("Google カレンダー・メール")
@@ -1429,9 +1429,9 @@ def project_status(prefix: Path, config_dir: Path, pr: dict) -> dict:
                 optional.append(name)
     if folder and folder.is_dir() and not commit_check.installed(folder):
         warnings.append("コミット検査のフックがありません（メニューの 2)。別のフックがあるプロジェクトには置きません）")
-    profile = google_mcp_setup.current_profile(folder)
-    if profile and not google_mcp_setup.profile_path(profile).exists():
+    profile = google_sa_mcp_setup.current_profile(folder)
+    if profile and not google_sa_mcp_setup.profile_path(profile).exists():
         warnings.append(f"Google のプロファイルがありません（{profile}）")
     if legacy_gdrive_profile(pr["json"]):
-        warnings.append("旧 Drive CLI（gdrive_cli.py。廃止）の許可が残っています。メニューの 7) で google-mcp に移してください")
+        warnings.append("旧 Drive CLI（gdrive_cli.py。廃止）の許可が残っています。メニューの 7) で google-sa-mcp に移してください")
     return {"label": label, "missing": missing, "optional": optional, "warnings": warnings}

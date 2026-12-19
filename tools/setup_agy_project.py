@@ -58,11 +58,11 @@ Slack ブリッジ経由で動かす agy プロジェクトに要る設定一式
      設定するかを聞く)。
   6. 未設定なら Slack のトークン(env)。
   7. Google Drive・ドキュメント・スプレッドシート・スライド(任意。必須の設定が終わってから。MCP サーバー
-     google-mcp。install.py --with-google-mcp で入れる)を使う場合: プロファイル名を決め、プロファイル
-     (<google-mcp の設定ディレクトリ>/profiles/NAME.json)を、サービスアカウントの鍵(取り込む)か、鍵を出力する
+     google-sa-mcp。install.py --with-google-sa-mcp で入れる)を使う場合: プロファイル名を決め、プロファイル
+     (<google-sa-mcp の設定ディレクトリ>/profiles/NAME.json)を、サービスアカウントの鍵(取り込む)か、鍵を出力する
      コマンドから作る。プロジェクトの .agents/mcp_config.json に、サーバー google
-     (`google-mcp --profile NAME --workspace <プロジェクト>`)を登録し、読み取りのツールの許可
-     (`mcp(google/ツール)`)を、そのプロジェクト自身の permissionGrants にだけ追加する(書き込みのツールは
+     (`google-sa-mcp --profile NAME --workspace <プロジェクト>`)を登録し、読み取りのツールの許可
+     (`mcp(google-sa-mcp/ツール)`)を、そのプロジェクト自身の permissionGrants にだけ追加する(書き込みのツールは
      毎回の承認)。スキル(.agents/skills/google-drive)を生成する。アクセスの範囲は、サービスアカウントに
      共有したものだけ(絞り込みの設定は無い)。旧 Drive CLI(gdrive_cli.py。廃止)の許可・スキルがあれば消し、
      旧プロファイルのサービスアカウントの鍵を引き継ぐ。
@@ -103,7 +103,7 @@ import agy_models  # noqa: E402
 import bridge_config  # noqa: E402
 import claim  # noqa: E402
 import cred_profiles  # noqa: E402
-import google_mcp_setup  # noqa: E402
+import google_sa_mcp_setup  # noqa: E402
 import google_common  # noqa: E402
 import google_policy  # noqa: E402
 import setup_core  # noqa: E402
@@ -462,7 +462,7 @@ def ask_new_credentials(ask: "Prompter", profile: str) -> "dict | None":
     if key_file:
         original = Path(key_file).expanduser()
         key = json.loads(original.read_text(encoding="utf-8"))
-        dest = google_mcp_setup.store_key(profile, key)
+        dest = google_sa_mcp_setup.store_key(profile, key)
         print(f"  [保存] 鍵ファイルを {dest} に保存しました（自分だけが読み書きできる設定）")
         if ask.yes_no(f"元の鍵ファイル（{original}）を削除しますか?（保存済みです。削除すると元に戻せません）", default=False):
             original.unlink()
@@ -485,7 +485,7 @@ def _validate_sa_key_file(v):
         key = json.loads(Path(v).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return f"読めません: {e}"
-    return google_mcp_setup.validate_sa_key(key)
+    return google_sa_mcp_setup.validate_sa_key(key)
 
 
 # --- ブリッジの設定(config.yaml / env) ----------------------------------------------
@@ -812,10 +812,10 @@ class Session:
         if not self.ready():
             return
         ask = self.ask
-        print("-- Google（google-mcp）--")
-        current = google_mcp_setup.current_profile(self.target_dir)
+        print("-- Google（google-sa-mcp）--")
+        current = google_sa_mcp_setup.current_profile(self.target_dir)
         legacy = legacy_gdrive_profile(self.project_json)
-        if gate and not ask.yes_no("Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使いますか?",
+        if gate and not ask.yes_no("Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp）を使いますか?",
                                    default=current is not None or legacy is not None):
             return
         if self.target_dir is None:
@@ -833,12 +833,12 @@ class Session:
     def configure_profile(self, profile: str, legacy: "str | None" = None) -> None:
         """プロファイルの用意(無ければ作る。旧 Drive CLI のものがあれば引き継ぐ)と、このプロジェクトへの登録・許可。"""
         ask = self.ask
-        print(f"  プロファイル: {profile}（{google_mcp_setup.profile_path(profile)}）")
+        print(f"  プロファイル: {profile}（{google_sa_mcp_setup.profile_path(profile)}）")
         others = profile_users(profile, self.project_id)
         if others:
             print(f"  [注意] このプロファイルは {', '.join(others)} と共有です（同じサービスアカウントです）。")
         try:
-            existing = google_mcp_setup.read_profile(profile)
+            existing = google_sa_mcp_setup.read_profile(profile)
         except ValueError as e:
             print(f"  [警告] {e}。直してから再実行してください。")
             return
@@ -848,19 +848,19 @@ class Session:
                 creds = ask_new_credentials(ask, profile)
             if creds is None:
                 return
-            print(f"  [書込] プロファイルを {google_mcp_setup.write_profile(profile, creds)} に保存しました")
+            print(f"  [書込] プロファイルを {google_sa_mcp_setup.write_profile(profile, creds)} に保存しました")
         setup_core.attach_drive(ask, self.current, profile)
 
     def drive_menu(self) -> None:
         """設定済みの Google の更新メニュー。"""
         ask = self.ask
         while True:
-            current = google_mcp_setup.current_profile(self.target_dir)
+            current = google_sa_mcp_setup.current_profile(self.target_dir)
             if not current:
                 return
             others = profile_users(current, self.project_id)
             shared = f"  共有: {', '.join(others)}" if others else ""
-            key = choose(ask, f"Google（google-mcp）— プロファイル {current}{shared}",
+            key = choose(ask, f"Google（google-sa-mcp）— プロファイル {current}{shared}",
                          [("1", "登録・許可・スキルを最新にする"),
                           ("2", "認証情報（サービスアカウントの鍵）を入れ直す"),
                           ("3", "別のプロファイルに切り替える／専用に作り直す"),
@@ -887,11 +887,11 @@ class Session:
         creds = ask_new_credentials(ask, profile)
         if creds is None:
             return
-        path = google_mcp_setup.write_profile(profile, creds)
+        path = google_sa_mcp_setup.write_profile(profile, creds)
         print(f"  [書込] プロファイルを {path} に保存しました")
-        if "file" not in creds and google_mcp_setup.key_path(profile).exists():
-            google_mcp_setup.key_path(profile).unlink()
-            print(f"  [削除] 使わなくなった鍵ファイル {google_mcp_setup.key_path(profile)} を削除しました")
+        if "file" not in creds and google_sa_mcp_setup.key_path(profile).exists():
+            google_sa_mcp_setup.key_path(profile).unlink()
+            print(f"  [削除] 使わなくなった鍵ファイル {google_sa_mcp_setup.key_path(profile)} を削除しました")
         write_google_skill(ask, self.target_dir, profile)
 
     @operation_method("Google のプロファイルの切り替え", atomic=False, redo="プロジェクトのメニューの 7) → 3)")
@@ -900,10 +900,10 @@ class Session:
         own = default_profile_name(self.project_id)
         options, names = [], {}
         if current != own:
-            exists = google_mcp_setup.profile_path(own).exists()
+            exists = google_sa_mcp_setup.profile_path(own).exists()
             options.append(("n", f"このプロジェクト専用のプロファイル（{own}）を{'使う' if exists else '新しく作る'}"))
             names["n"] = own
-        for i, name in enumerate([p for p in google_mcp_setup.list_profiles() if p not in (current, own)], 1):
+        for i, name in enumerate([p for p in google_sa_mcp_setup.list_profiles() if p not in (current, own)], 1):
             users = profile_users(name, self.project_id)
             who = f"「{'」「'.join(users)}」プロジェクト" if users else f"プロファイル {name}"
             options.append((str(i), f"{who}と同じサービスアカウントを使う（{name}）"))
@@ -924,17 +924,17 @@ class Session:
         self.offer_delete_if_unused(current)
 
     def offer_delete_if_unused(self, profile: str) -> None:
-        if profile_users(profile, self.project_id) or google_mcp_setup.current_profile(self.target_dir) == profile:
+        if profile_users(profile, self.project_id) or google_sa_mcp_setup.current_profile(self.target_dir) == profile:
             return
-        if google_mcp_setup.profile_path(profile).exists() and self.ask.yes_no(
+        if google_sa_mcp_setup.profile_path(profile).exists() and self.ask.yes_no(
                 f"プロファイル {profile} はどのプロジェクトからも使われていません。鍵ごと削除しますか?", default=False):
-            for f in google_mcp_setup.delete_profile(profile):
+            for f in google_sa_mcp_setup.delete_profile(profile):
                 print(f"  [削除] {f} を削除しました")
 
     def pick_profile(self, legacy: "str | None" = None) -> str:
         """新しいプロファイルを作るか、他のプロジェクトのプロファイル(同じサービスアカウント)を使うかを選ぶ。"""
         new = default_profile_name(self.project_id)
-        existing = [p for p in google_mcp_setup.list_profiles() if p != new]
+        existing = [p for p in google_sa_mcp_setup.list_profiles() if p != new]
         if not existing:
             return new
         label = f"新しいプロファイルを作る（{new}）"
@@ -947,7 +947,7 @@ class Session:
             who = f"「{'」「'.join(users)}」プロジェクト" if users else f"プロファイル {name}"
             options.append((str(i), f"{who}と同じサービスアカウントを使う（{name}）"))
             names[str(i)] = name
-        key = choose(self.ask, "Google（google-mcp）のプロファイル", options, "n")
+        key = choose(self.ask, "Google（google-sa-mcp）のプロファイル", options, "n")
         return names.get(key, new)
 
     # --- Google カレンダー・メール ---
@@ -1112,7 +1112,7 @@ class Session:
         folder = self.target_dir
         ok_files = bool(folder) and not setup_problems(self.prefix, self.config_dir, folder)
         has_channel = bool(self.project_id and self.channel_entries(self.project_id))
-        has_drive = bool(google_mcp_setup.current_profile(folder))
+        has_drive = bool(google_sa_mcp_setup.current_profile(folder))
         mark = lambda ok: "設定済み" if ok else "未設定"
         entries = self.channel_entries(self.project_id) if self.project_id else []
         group = lambda name: mark(any(e.get(k) for e in entries for k in CHANNEL_GROUPS[name][1]))
@@ -1131,8 +1131,8 @@ class Session:
         else:
             print(f"  プロジェクト: {self.project_name or '未登録'}  {self.target_dir or '(ディレクトリ無し)'}")
         if self.project_json is not None:
-            profile = google_mcp_setup.current_profile(self.target_dir)
-            print(f"  Google（google-mcp）: {'プロファイル ' + profile if profile else '使わない'}")
+            profile = google_sa_mcp_setup.current_profile(self.target_dir)
+            print(f"  Google（google-sa-mcp）: {'プロファイル ' + profile if profile else '使わない'}")
             gp = current_google_profiles(self.project_json, self.prefix)
             print(f"  Google カレンダー・メール: {'プロファイル ' + ', '.join(gp) if gp else '使わない'}")
             cred = current_cred_profile(self.target_dir)

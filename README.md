@@ -84,8 +84,8 @@ Slack ワークスペース（アプリを作れる権限）。`git`、`bubblewr
 ### 2. インストールする
 
 ```sh
-# カレンダー・メールを使わないなら --with-gdrive、Drive 等を使わないなら --with-google-mcp は不要
-curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+# カレンダー・メールを使わないなら --with-gdrive、Drive 等を使わないなら --with-google-sa-mcp は不要
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-sa-mcp
 ```
 
 インストール先は `~/.local/share/agy-slack-bridge`（以下 `<prefix>`）、設定は `~/.config/agy-slack-bridge` です。
@@ -134,7 +134,7 @@ curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/inst
 | `3` Slack チャンネルとの対応づけを設定する | 3-2 の `チャンネル ID` だけ |
 | `4` チャンネルの見た目を設定する | 3-2 の `表示名` `アイコン絵文字` `アイコン画像 URL`。先に項目 `3` が必要 |
 | `5` チャンネルのモデルを設定する | 3-2 の `モデル` `effort`。先に項目 `3` が必要 |
-| `7` Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を設定する | 3-4 |
+| `7` Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp）を設定する | 3-4 |
 | `8` 現在の状態を表示する | |
 | `9` 認証情報（op など）を設定する | 3-5 |
 | `10` Google カレンダー・メールを設定する | 3-6 |
@@ -197,20 +197,20 @@ curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/inst
 
 続けて `owner の Slack ユーザー ID`(Slack のプロフィール → ︙ → 「メンバー ID をコピー」)を聞かれます。**必須です。** 設定しないと、ブリッジは起動しません。
 
-#### 3-4. Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp。任意。使わないなら飛ばす）
+#### 3-4. Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp。任意。使わないなら飛ばす）
 
-Drive、ドキュメント、スプレッドシート、スライドは、別リポジトリの MCP サーバー **google-sa-mcp**（[so5/google-sa-mcp](https://github.com/so5/google-sa-mcp)。サービスアカウント専用。コマンド名は `google-mcp`）で使います。以前の `gdrive_cli.py` は、これに置き換えて廃止しました。
+Drive、ドキュメント、スプレッドシート、スライドは、別リポジトリの MCP サーバー **google-sa-mcp**（[so5/google-sa-mcp](https://github.com/so5/google-sa-mcp)。サービスアカウント専用。コマンド名は `google-sa-mcp`）で使います。以前の `gdrive_cli.py` は、これに置き換えて廃止しました。
 
 - **アクセスの範囲は、Google ドライブの共有で決まります。** サービスアカウント（SA）に共有したものだけが見えます。閲覧者なら読み取りだけ、コメント可ならコメントまで、編集者なら編集までです。ブリッジに、許可フォルダやコマンドの絞り込みの設定はありません（範囲を分けたいときは、プロジェクトごとに SA を分ける）。
 - 削除、共有権限の変更、メールの送信はできません。SA は自分の容量を持たないので、**マイドライブには、ファイルの新規作成とコピーができません**（共有ドライブの中だけ）。人が空のファイルを作って SA に編集者で共有し、エージェントが更新します。
-- 事前にインストーラに `--with-google-mcp` を付けて google-mcp を入れます（専用の venv、既定 `~/.local/share/google-mcp`。`--google-mcp-src` でローカルのディレクトリも指定できます）。google-mcp のインストール先と設定ディレクトリ（`~/.config/google-mcp`）は、エージェントに読み書きさせません（deny）。
-- セットアップは、google-mcp の設定ディレクトリにプロファイル（`profiles/<プロファイル名>.json`）と鍵（`keys/<プロファイル名>.sa.json`、0600）を作り、プロジェクトの `.agents/mcp_config.json` に MCP サーバー `google`（`google-mcp --profile … --workspace <プロジェクト>`）を登録します。読み取りのツールは、そのプロジェクトの許可に入れます。書き込みのツールは、Slack で毎回**承認**を求められます。エージェント向けのスキル `.agents/skills/google-drive/SKILL.md` も書きます。
+- 事前にインストーラに `--with-google-sa-mcp` を付けて google-sa-mcp を入れます（専用の venv、既定 `~/.local/share/google-sa-mcp`。`--google-sa-mcp-src` でローカルのディレクトリも指定できます）。google-sa-mcp のインストール先と設定ディレクトリ（`~/.config/google-sa-mcp`）は、エージェントに読み書きさせません（deny）。
+- セットアップは、google-sa-mcp の設定ディレクトリにプロファイル（`profiles/<プロファイル名>.json`）と鍵（`keys/<プロファイル名>.sa.json`、0600）を作り、プロジェクトの `.agents/mcp_config.json` に MCP サーバー `google-sa-mcp`（`google-sa-mcp --profile … --workspace <プロジェクト>`）を登録します。読み取りのツールは、そのプロジェクトの許可に入れます。書き込みのツールは、Slack で毎回**承認**を求められます。エージェント向けのスキル `.agents/skills/google-drive/SKILL.md` も書きます。
 - プロファイル名は、agy のプロジェクト ID（プロジェクトごとに一意）が自動で付きます。他のプロジェクトのプロファイルがあると、新しく作るか、同じ SA を使うかを選べます（`n`: 新しく作る。番号: そのプロジェクトと同じ SA）。
 
 | 質問 | 答え方 |
 |---|---|
-| `Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使いますか? [y/N]` | 項目 `1`（順に全部）のときだけ聞かれます。使わないなら **N**。使うなら **y** |
-| `サービスアカウントの JSON 鍵のパス` | ダウンロードした鍵ファイルのパス。`<google-mcp の設定ディレクトリ>/keys/<プロファイル名>.sa.json`（0600）に保存され、共有先のメールアドレスが表示される。続けて `元の鍵ファイルを削除しますか?`（既定 N。削除すると元に戻せない）。空欄なら、次の「鍵を標準出力に出すコマンド」で別の保管先を使う |
+| `Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp）を使いますか? [y/N]` | 項目 `1`（順に全部）のときだけ聞かれます。使わないなら **N**。使うなら **y** |
+| `サービスアカウントの JSON 鍵のパス` | ダウンロードした鍵ファイルのパス。`<google-sa-mcp の設定ディレクトリ>/keys/<プロファイル名>.sa.json`（0600）に保存され、共有先のメールアドレスが表示される。続けて `元の鍵ファイルを削除しますか?`（既定 N。削除すると元に戻せない）。空欄なら、次の「鍵を標準出力に出すコマンド」で別の保管先を使う |
 | `鍵（サービスアカウントの JSON）を標準出力に出すコマンド` | 鍵のパスを空欄にしたとき。例: `op read 'op://Vault/Drive key/credential'`、`aws secretsmanager get-secret-value --secret-id NAME --query SecretString --output text`（シェルを通さず直接実行されます） |
 | `` `…` というコマンドが見つかりません。このまま使いますか? [y/N]`` | コマンドが見つからないときだけ表示されます。打ち間違いなら **N** にして、やり直す |
 
@@ -227,7 +227,7 @@ Drive、ドキュメント、スプレッドシート、スライドは、別リ
 > 共有は必要最小限にし、書き込みが要らなければ「閲覧者」で共有してください。漏れたら、Cloud コンソールで
 > その鍵を削除します。より堅く保管したいときは、鍵のパスを空欄にして、パスワードマネージャーなどから取り出すコマンドを使います。
 
-**以前の Drive CLI（`gdrive_cli.py`）から移るとき**: セットアップをもう一度実行し、項目 `7` を選ぶと、旧 Drive CLI の許可・スキルを削除し、旧プロファイル（`<設定ディレクトリ>/gdrive/…`）の SA の鍵を google-mcp のプロファイルに引き継ぎます（OAuth のプロファイルは引き継げません。SA を新しく用意してください）。旧プロファイルの「許可フォルダ」「有効なコマンド」は引き継ぎません（共有で範囲を決めます）。旧プロファイルのファイルは自動では消えないので、移行後に手で削除してください。
+**以前の Drive CLI（`gdrive_cli.py`）から移るとき**: セットアップをもう一度実行し、項目 `7` を選ぶと、旧 Drive CLI の許可・スキルを削除し、旧プロファイル（`<設定ディレクトリ>/gdrive/…`）の SA の鍵を google-sa-mcp のプロファイルに引き継ぎます（OAuth のプロファイルは引き継げません。SA を新しく用意してください）。旧プロファイルの「許可フォルダ」「有効なコマンド」は引き継ぎません（共有で範囲を決めます）。旧プロファイルのファイルは自動では消えないので、移行後に手で削除してください。
 
 **設定済みの Google を更新する**
 

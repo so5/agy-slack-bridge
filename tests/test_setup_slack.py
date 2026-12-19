@@ -10,7 +10,7 @@ import agy_models
 import agy_settings
 import bridge
 import claim
-import google_mcp_setup
+import google_sa_mcp_setup
 import install
 import setup_core
 import setup_slack
@@ -614,10 +614,10 @@ def test_drive_profiles_are_called_by_who_uses_them(mapped, monkeypatch):
     other.mkdir()
     world.project("accountant", other)
     using = {str(other): "0f2b7c1e-shared", str(world.folder): None}
-    monkeypatch.setattr(google_mcp_setup, "list_profiles",
+    monkeypatch.setattr(google_sa_mcp_setup, "list_profiles",
                         lambda: ["id-existing", "0f2b7c1e-shared", "9a9a9a9a-idle", "mine-by-hand"])
-    monkeypatch.setattr(google_mcp_setup, "current_profile", lambda folder: using.get(str(folder)))
-    monkeypatch.setattr(google_mcp_setup, "service_account_email",
+    monkeypatch.setattr(google_sa_mcp_setup, "current_profile", lambda folder: using.get(str(folder)))
+    monkeypatch.setattr(google_sa_mcp_setup, "service_account_email",
                         lambda name: None if name == "9a9a9a9a-idle" else f"sa-{name[:4]}@x.iam.gserviceaccount.com")
 
     def shown():
@@ -722,8 +722,8 @@ def test_the_back_button_is_the_first_block_and_plain_names_are_whole(mapped, mo
     world = mapped
     view = world.channel_op(WORK, "drive")
     assert view["blocks"][0]["block_id"].startswith(setup_slack.NAV_BLOCK)
-    monkeypatch.setattr(google_mcp_setup, "list_profiles", lambda: ["claude-local", "9a9a9a9a-0000-0000-0000-000000000000"])
-    monkeypatch.setattr(google_mcp_setup, "service_account_email", lambda name: None)
+    monkeypatch.setattr(google_sa_mcp_setup, "list_profiles", lambda: ["claude-local", "9a9a9a9a-0000-0000-0000-000000000000"])
+    monkeypatch.setattr(google_sa_mcp_setup, "service_account_email", lambda name: None)
     shown = [o["text"]["text"] for o in _blocks(world.channel_op(WORK, "drive"))["profile"]["element"]["options"]]
     assert "未割当て（claude-local）" in shown and "未割当て（9a9a9a9a）" in shown
 

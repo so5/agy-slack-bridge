@@ -10,7 +10,7 @@ from pathlib import Path
 FAKE_HOME = tempfile.mkdtemp(prefix="agy-test-home-")
 atexit.register(shutil.rmtree, FAKE_HOME, ignore_errors=True)
 for _name in list(os.environ):
-    if _name.startswith(("AGY_", "GOOGLE_MCP_", "SLACK_", "XDG_", "GIT_")):
+    if _name.startswith(("AGY_", "GOOGLE_SA_MCP_", "SLACK_", "XDG_", "GIT_")):
         del os.environ[_name]
 os.environ["HOME"] = FAKE_HOME
 os.environ["AGY_BIN"] = os.path.join(FAKE_HOME, "no-real-agy")        # テストは本物の agy を起動しない
@@ -37,8 +37,8 @@ def _isolated_agy_settings(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(agy_settings, "GLOBAL_SETTINGS_PATH", home / "settings.json")
     monkeypatch.setattr(agy_settings, "GLOBAL_HOOKS_PATH", home / "hooks.json")
     monkeypatch.setattr(agy_settings, "GLOBAL_RULES_DIR", home / "rules")
-    monkeypatch.setenv("GOOGLE_MCP_HOME", str(home / "google-mcp-home"))
-    monkeypatch.setenv("GOOGLE_MCP_CONFIG_DIR", str(home / "google-mcp-config"))
+    monkeypatch.setenv("GOOGLE_SA_MCP_HOME", str(home / "google-sa-mcp-home"))
+    monkeypatch.setenv("GOOGLE_SA_MCP_CONFIG_DIR", str(home / "google-sa-mcp-config"))
 
 
 @pytest.fixture(autouse=True)

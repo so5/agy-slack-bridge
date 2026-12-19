@@ -95,7 +95,7 @@ curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/inst
 指定を渡すときは `sh -s --` の後に書きます。
 
 ```sh
-curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-mcp
+curl -fsSL https://github.com/so5/agy-slack-bridge/releases/latest/download/install.sh | sh -s -- --with-gdrive --with-google-sa-mcp
 ```
 
 中身を読んでから実行したい場合:
@@ -131,7 +131,7 @@ sh install.sh --with-gdrive
 | `--prefix DIR` | インストール先（既定 `~/.local/share/agy-slack-bridge`） |
 | `--config-dir DIR` | 設定ディレクトリ（既定 `~/.config/agy-slack-bridge`） |
 | `--with-gdrive` | Google カレンダー・メールの CLI 用の Google 系パッケージ（PDF 添付用の `pypdf` を含む）も入れる |
-| `--with-google-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-mcp`）に入れる。`--google-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-sa-mcp.git`）を指定する。このインストール先と、google-mcp の設定ディレクトリ（既定 `~/.config/google-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
+| `--with-google-sa-mcp` | Google Drive・ドキュメント・スプレッドシート・スライドの MCP サーバー（google-sa-mcp。別リポジトリ）を、専用の venv（既定 `~/.local/share/google-sa-mcp`）に入れる。`--google-sa-mcp-src SRC` で入手元（git の URL、またはローカルのディレクトリ。既定は `git+https://github.com/so5/google-sa-mcp.git`）を指定する。このインストール先と、google-sa-mcp の設定ディレクトリ（既定 `~/.config/google-sa-mcp`）は、エージェントに読み書きさせない deny の対象になる（このオプションを付けなくても、deny は足す） |
 | `--gitleaks-version X.Y.Z` | 機密情報のコミット検査に使う gitleaks を、この版にする（`~/.local/bin/gitleaks` を置き換える） |
 | `--no-gitleaks` | gitleaks を確認も導入もしない |
 | `--install-deps` / `--no-deps` | 足りない必須の依存を聞かずに入れる / 確認も導入もしない |
@@ -230,7 +230,7 @@ systemd で動かすときの注意:
    機密情報のコミット検査の git フックも置きます（別のフックや `core.hooksPath` があるプロジェクトには置かず、警告します）。
 4. Slack チャンネルとの対応づけ（必須はチャンネル ID だけ。表示名・アイコン・モデルなどの任意項目は、続けるかを聞かれます）。
 5. インストール時に必須の設定（Slack のトークン、owner、プロジェクトの親ディレクトリ。`--all` のとき）。
-6. （任意）Google Drive・ドキュメント・スプレッドシート・スライド（google-mcp）を使うなら、プロファイル（サービスアカウントの鍵）の作成と、
+6. （任意）Google Drive・ドキュメント・スプレッドシート・スライド（google-sa-mcp）を使うなら、プロファイル（サービスアカウントの鍵）の作成と、
    プロジェクトへの MCP の登録・許可。旧 Drive CLI（`gdrive_cli.py`。廃止）からの移行もここで行います。必須の設定が終わってから聞かれます。
 
 何度実行しても安全で、現在の値が既定値として表示されます（Enter で維持、`-` で削除）。設定の変更や修復も
@@ -269,6 +269,26 @@ systemctl --user restart agy-slack-bridge.service
   特に対応は要りません。気になるときは、会話が終わってから更新してください。
 - 古い版のデータを読み替える処理は、アプリには残しません。版をまたぐ更新は、1 つずつの版を順に上げるのではなく、
   最新の版の手順どおりに行ってください。
+
+### google-sa-mcp への改名（この版から）
+
+Google の MCP サーバーの名前が、`google-mcp`（設定ファイルの中の名前は `google`）から **`google-sa-mcp`** に変わりました。
+agy が、ACP 経由で渡された `google` という名前を別名（`google_<数字>`）に変えてしまい、`mcp(google/…)` の恒久許可が
+効かなかったためです。名前を変えたもの: コマンド、パッケージ、インストール先（`~/.local/share/google-sa-mcp`）、設定ディレクトリ
+（`~/.config/google-sa-mcp`）、環境変数（`GOOGLE_SA_MCP_HOME`、`GOOGLE_SA_MCP_CONFIG_DIR`）、`install.py` のオプション
+（`--with-google-sa-mcp`、`--google-sa-mcp-src`）、設定ファイルのサーバー名と許可（`mcp(google-sa-mcp/…)`）。
+
+更新の手順（古い名前を読み替える処理は、アプリには残しません）:
+
+1. 設定ディレクトリを、新しい場所に移します: `mv ~/.config/google-mcp ~/.config/google-sa-mcp`（プロファイルと鍵が入っています。
+   `GOOGLE_MCP_CONFIG_DIR` で場所を変えていた場合は、環境変数の名前を `GOOGLE_SA_MCP_CONFIG_DIR` に変えます）。
+2. `install.py` を、`--with-google-sa-mcp` を付けて実行します（新しい場所に入ります。古い `~/.local/share/google-mcp` は、
+   確認してから消します）。
+3. 各プロジェクトのセットアップをもう一度実行します。`.agents/mcp_config.json` のサーバー名と、恒久許可が新しい名前になります。
+   古い `google` のサーバーと、`mcp(google/…)` の許可は、手で消します。
+
+直すまでの間、Google の MCP は使えないか、毎回確認が出ます。プロファイルの置き場（設定ディレクトリの下の `google/`）は、
+変わりません。
 
 ### 以前の版からの更新（M3.5 より前の版から）
 
@@ -328,6 +348,6 @@ M3.5 の途中の版（`owner` を設定済み）からは、手順 1、3、4、
 | 設定を変えたのに反映されない | ジャーナルに `config.yaml was changed but cannot be used` が無いか。`env` と `setup_command` は再起動が必要 |
 | `/agy-setup` が反応しない | マニフェストにコマンドと `commands`・`groups:write` があり、再インストールしたか。コマンド名が `setup_command` と同じか。owner か。ジャーナル |
 | 安全規則が効いていない | `<prefix>/tools/check_rules.py`（`--ask-agy` で、agy が読んでいるかまで確かめる）。置かれていなければ `install.py` を実行する。ルールファイルには frontmatter（`trigger: always_on`）が必要で、無いとエラーなしで無視される |
-| Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-mcp` で google-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。MCP の設定の問題は、返信の「MCP の設定の一部を使えません」とジャーナルを見る |
+| Google の MCP ツール（`drive_*` など）が使えない | `install.py --with-google-sa-mcp` で google-sa-mcp を入れたか。プロジェクトの `.agents/mcp_config.json` に `google-sa-mcp` があるか（`setup_agy_project.py` の項目 7）。書き込みのツールは、毎回の承認が要る。MCP の設定の問題は、返信の「MCP の設定の一部を使えません」とジャーナルを見る |
 | `setup_agy_project.py` が「インストールされていません」 | 先に `tools/install.py` を実行する |
 | `setup_agy_project.py` が「対話形式のコマンドです」 | 端末（TTY）から実行する |

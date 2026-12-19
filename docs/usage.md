@@ -332,7 +332,7 @@ channels:
     permission_mode: ask            # ask(既定) | relaxed
     sandbox:
       ro: [~/.aws, ~/.config/agy-slack-bridge/credentials]   # 追加で見せる場所(読み取り専用)
-      rw: [~/.config/google-mcp/actions.log]                 # 追加の書き込み可の場所
+      rw: [~/.config/google-sa-mcp/actions.log]                 # 追加の書き込み可の場所
       project_ro: ["*.py"]                                   # プロジェクト内で追加で読み取り専用にする(glob)
 ```
 
