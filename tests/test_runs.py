@@ -216,8 +216,8 @@ def test_mcp_servers_of_the_project_are_passed_to_agy(world):
         "off": {"command": "/bin/off", "disabled": True}}}))
     world.finished(world.start("hi"))
     assert world.received("session/load")[0]["params"]["mcpServers"] == [
-        {"name": "google", "command": "/bin/server", "args": ["-x"], "env": [{"name": "A", "value": "1"}]},
-        {"type": "http", "name": "web", "url": "http://127.0.0.1:1/mcp", "headers": [{"name": "h", "value": "v"}]}]
+        {"name": "google-acp", "command": "/bin/server", "args": ["-x"], "env": [{"name": "A", "value": "1"}]},
+        {"type": "http", "name": "web-acp", "url": "http://127.0.0.1:1/mcp", "headers": [{"name": "h", "value": "v"}]}]
 
 
 # --- permissions ---------------------------------------------------------------------------
@@ -249,7 +249,7 @@ def test_a_conversation_grant_is_answered_by_the_bridge_and_only_there(world, tm
     world.finished(other)
 
 
-@pytest.mark.parametrize("prompt,entry", [("mcp x", "mcp(google/docs_create)"), ("write /tmp/o.txt", "write_file(/tmp/o.txt)")])
+@pytest.mark.parametrize("prompt,entry", [("mcp x", "mcp(google-acp/docs_create)"), ("write /tmp/o.txt", "write_file(/tmp/o.txt)")])
 def test_grant_forms_of_other_tools(world, prompt, entry):
     (world.root / ".agents" / "mcp_config.json").write_text('{"mcpServers": {"google": {"command": "g"}}}')
     thread = world.start(prompt)
@@ -262,6 +262,7 @@ def test_mcp_through_call_mcp_tool_is_named_and_can_be_allowed_for_the_conversat
     thread = world.start("lazymcp google docs_create")
     wait(lambda: world.slack.buttons("perm_conversation"))
     assert "MCP google/docs_create" in world.slack.text() and '"title": "t"' in world.slack.text()
+    assert "google-acp" not in world.slack.text()
     world.click("perm_conversation")
     world.finished(thread)
     assert world.store.has_grant(world.store.get("C1", thread), "mcp(google/docs_create)")
@@ -1053,3 +1054,12 @@ def test_one_project_in_two_channels_does_not_start(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "CONFIG_PATH", path)
     with pytest.raises(SystemExit, match="1 対 1"):
         bridge.load_channel_map()
+
+
+def test_acp_name_of_a_server_is_hidden_from_people_and_kept_in_the_grant(world):
+    thread = world.start("lazymcp google-sa-mcp-acp sheets_read")
+    wait(lambda: world.slack.buttons("perm_conversation"))
+    assert "MCP google-sa-mcp/sheets_read" in world.slack.text() and "-acp" not in world.slack.text()
+    world.click("perm_conversation")
+    world.finished(thread)
+    assert world.store.has_grant(world.store.get("C1", thread), "mcp(google-sa-mcp-acp/sheets_read)")

@@ -295,7 +295,7 @@ To update (the app keeps no code that reads the old names):
 2. Run `install.py` with `--with-google-sa-mcp` (it installs to the new place; delete the old `~/.local/share/google-mcp` after
    checking).
 3. Run the setup of each project again. The server name in `.agents/mcp_config.json` and the permanent allows get the new
-   names. Remove the old `google` server and the `mcp(google/...)` allows by hand.
+   names. Remove the old `google` server and the `mcp(google/...)` allows by hand. Two allows are written, `mcp(google-sa-mcp/...)` and `mcp(google-sa-mcp-acp/...)` (the second is the one used through the bridge).
 
 Until this is done, the Google MCP is unavailable or asks every time. The profile directory (`google/` under the config
 directory) does not change.

@@ -816,10 +816,10 @@ def update_project_mcp_allow(project_json: Path) -> None:
 
 def remove_project_mcp_allow(project_json: Path) -> None:
     """このプロジェクトの許可から、google サーバーのエントリを全部外す(読み取り・書き込みとも)。"""
-    head = f"mcp({google_sa_mcp_setup.SERVER_NAME}/"
+    heads = tuple(f"mcp({name}/" for name in google_sa_mcp_setup.server_names())
     data = load_json(project_json)
     allow = ((data.get("permissionGrants") or {}).get("permissionGrants") or {}).get("allow")
-    gone = [e for e in (allow or []) if e.startswith(head)]
+    gone = [e for e in (allow or []) if e.startswith(heads)]
     for e in gone:
         allow.remove(e)
         report(f"  [削除] 「{e}」を許可する設定を削除しました")

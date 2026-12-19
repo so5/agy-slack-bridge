@@ -219,6 +219,20 @@ def tool_path(tool_call: dict) -> "str | None":
     return locations[0].get("path") if locations else None
 
 
+# agy は、ACP で渡された MCP サーバーの名前が、プロジェクトの `.agents/mcp_config.json` のキーと同じだと、
+# `<名前>_<8桁>` に変えてしまい、`mcp(名前/ツール)` の許可が合わなくなる。ブリッジは、渡す名前に接尾辞を付けて、
+# 重ならないようにする。人に見せるときは、接尾辞を取る。
+ACP_SUFFIX = "-acp"
+
+
+def acp_server_name(key: str) -> str:
+    return f"{key}{ACP_SUFFIX}"
+
+
+def shown_server_name(name: str) -> str:
+    return name[:-len(ACP_SUFFIX)] if name.endswith(ACP_SUFFIX) and len(name) > len(ACP_SUFFIX) else name
+
+
 def mcp_target(name: str, server_names) -> "tuple[str, str] | None":
     """`mcp_<server>_<tool>` を (server, tool) に分ける。server 名にも tool 名にも `_` があり得るので、
     渡した server 名と突き合わせて、一通りに決まるときだけ返す。"""
@@ -241,8 +255,8 @@ def describe_permission(tool_call: dict, server_names=()) -> "tuple[str | None, 
         detail = json.dumps(arguments, ensure_ascii=False) if arguments else ""
         # 「mcp(server/tool)」として一通りに読めない名前は、覚えられる形にしない
         if all(isinstance(v, str) and re.fullmatch(r"[^/()\s]+", v) for v in (server, tool)):
-            return f"mcp({server}/{tool})", f"MCP {server}/{tool}", detail
-        return None, f"MCP {server}/{tool}", json.dumps(rest, ensure_ascii=False)
+            return f"mcp({server}/{tool})", f"MCP {shown_server_name(server)}/{tool}", detail
+        return None, f"MCP {shown_server_name(str(server))}/{tool}", json.dumps(rest, ensure_ascii=False)
     if name == "run_command" and isinstance(command, str) and command:
         return f"command({command})", command, ""
     path = tool_path(tool_call)
@@ -256,7 +270,7 @@ def describe_permission(tool_call: dict, server_names=()) -> "tuple[str | None, 
     if name.startswith("mcp_"):
         target = mcp_target(name, server_names)
         if target:
-            return f"mcp({target[0]}/{target[1]})", f"MCP {target[0]}/{target[1]}", detail
+            return f"mcp({target[0]}/{target[1]})", f"MCP {shown_server_name(target[0])}/{target[1]}", detail
         return None, f"MCP {name}", detail
     return None, f"{name}: {tool_call.get('title') or ''}".rstrip(": "), detail
 
@@ -269,7 +283,8 @@ def _pairs(mapping) -> list:
 
 def load_mcp_servers(root: Path) -> "tuple[list, list[str]]":
     """プロジェクトの `.agents/mcp_config.json`(agy の形)を、ACP の mcpServers の形にする。
-    ACP の agy は、このファイルを自分では読まない。(渡す値, 使えなかったものの説明)"""
+    ACP の agy は、このファイルを自分では読まない(渡したものだけを使う)。渡す名前は、キーに接尾辞を付ける。
+    (渡す値, 使えなかったものの説明)"""
     path = root / ".agents" / "mcp_config.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -288,10 +303,10 @@ def load_mcp_servers(root: Path) -> "tuple[list, list[str]]":
             continue
         url = cfg.get("serverUrl") or cfg.get("url") or cfg.get("httpUrl")
         if cfg.get("command"):
-            out.append({"name": name, "command": cfg["command"], "args": [str(a) for a in cfg.get("args") or []],
+            out.append({"name": acp_server_name(name), "command": cfg["command"], "args": [str(a) for a in cfg.get("args") or []],
                         "env": _pairs(cfg.get("env"))})
         elif url:
-            out.append({"type": "sse" if cfg.get("type") == "sse" else "http", "name": name, "url": url,
+            out.append({"type": "sse" if cfg.get("type") == "sse" else "http", "name": acp_server_name(name), "url": url,
                         "headers": _pairs(cfg.get("headers"))})
         else:
             problems.append(f"MCP {name}: command も URL もありません")

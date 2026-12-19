@@ -17,6 +17,7 @@ import os
 import re
 from pathlib import Path
 
+import agy_acp
 import agy_settings
 import safe_files
 
@@ -46,8 +47,13 @@ def binary() -> Path:
     return mcp_home() / ".venv" / "bin" / "google-sa-mcp"
 
 
+def server_names() -> tuple:
+    """許可に書くサーバー名: agy を直接使うとき(設定ファイルのキー)と、ブリッジ経由(ACP で渡す名前)。"""
+    return SERVER_NAME, agy_acp.acp_server_name(SERVER_NAME)
+
+
 def allow_entries() -> list:
-    return [f"mcp({SERVER_NAME}/{t})" for t in READ_TOOLS]
+    return [f"mcp({name}/{t})" for name in server_names() for t in READ_TOOLS]
 
 
 def server_entry(profile: str, workspace: Path) -> dict:
@@ -195,7 +201,8 @@ def skill_text(profile: str, skill_mark: str, skill_name: str, when: str, sa_ema
     out = ["---", f"name: {skill_name}", f"description: {when}に使う。MCP ツール（サーバー名 {SERVER_NAME}）の使い方と、守ること。",
            "---", skill_mark, "",
            "# Google Drive・ドキュメント・スプレッドシート・スライド", "",
-           f"MCP サーバー `{SERVER_NAME}` のツール（`drive_*`、`docs_*`、`sheets_*`、`slides_*`）を使う。コマンドは書かない。",
+           f"MCP サーバー `{SERVER_NAME}` のツール（`drive_*`、`docs_*`、`sheets_*`、`slides_*`）を使う。コマンドは書かない。"
+           f"（Slack のブリッジ経由では、サーバー名が `{agy_acp.acp_server_name(SERVER_NAME)}` と見えることがある。同じものである。）",
            "- **読み取りのツール**（`drive_list` `drive_search` `drive_meta` `drive_read` `drive_download` `drive_export_pdf`"
            " `drive_comments_list` `docs_read` `sheets_info` `sheets_read` `slides_read`）は、承認なしで使える。",
            "- **書き込みのツール**は、実行のたびにユーザーの承認が要る。承認が要るツールと、要らないツールを、"

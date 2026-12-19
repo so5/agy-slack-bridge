@@ -892,7 +892,7 @@ def test_google_registration_writes_profile_key_server_allow_and_skill(env):
     assert srv["env"] == {"GOOGLE_SA_MCP_CONFIG_DIR": str(cfgdir)}            # a non-default config dir is passed on
     # only read tools are allowed, only in this project's grants
     allow = mcp_allow(env)
-    assert allow == [f"mcp(google-sa-mcp/{t})" for t in google_sa_mcp_setup.READ_TOOLS] and len(allow) == 11
+    assert allow == [f"mcp({n}/{t})" for n in ("google-sa-mcp", "google-sa-mcp-acp") for t in google_sa_mcp_setup.READ_TOOLS] and len(allow) == 22
     assert not any(w in e for e in allow for w in ("update", "upload", "comment_add", "create", "write", "move", "copy"))
     assert "allow" not in settings(env)["permissions"]
     skill = (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
@@ -956,7 +956,7 @@ def test_google_menu_detach_removes_server_allow_and_skill_and_offers_to_delete_
     ask = _drive_menu(env, {"選択": ["1", "7", "4", "q"], "削除しますか": "y"})
     assert google_sa_mcp_setup.current_profile(env.target) is None
     assert "google-sa-mcp" not in json.loads((env.target / ".agents/mcp_config.json").read_text())["mcpServers"]
-    assert not any(e.startswith("mcp(google-sa-mcp/") for e in
+    assert not any(e.startswith("mcp(google-sa-mcp") for e in
                    json.loads(project_json(env).read_text()).get("permissionGrants", {}).get("permissionGrants", {}).get("allow", []))
     assert not (env.target / ".agents/skills/google-drive/SKILL.md").exists()
     assert not google_sa_mcp_setup.profile_path(name).exists() and not google_sa_mcp_setup.key_path(name).exists()

@@ -98,7 +98,7 @@ class Session:
             self.ask(prompt_id, {**call, "name": "call_mcp_tool", "kind": "execute", "title": f"MCP Tool {tool}",
                                  "args": args, "rawInput": args})
         elif word == "mcp":
-            self.ask(prompt_id, {**call, "name": "mcp_google_docs_create", "kind": "other", "title": "Run",
+            self.ask(prompt_id, {**call, "name": "mcp_google-acp_docs_create", "kind": "other", "title": "Run",
                                  "rawInput": {"title": rest}})
         elif word == "write":
             self.ask(prompt_id, {**call, "name": "write_file", "kind": "edit", "title": rest,

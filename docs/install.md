@@ -285,7 +285,7 @@ agy が、ACP 経由で渡された `google` という名前を別名（`google_
 2. `install.py` を、`--with-google-sa-mcp` を付けて実行します（新しい場所に入ります。古い `~/.local/share/google-mcp` は、
    確認してから消します）。
 3. 各プロジェクトのセットアップをもう一度実行します。`.agents/mcp_config.json` のサーバー名と、恒久許可が新しい名前になります。
-   古い `google` のサーバーと、`mcp(google/…)` の許可は、手で消します。
+   古い `google` のサーバーと、`mcp(google/…)` の許可は、手で消します。許可は `mcp(google-sa-mcp/…)` と `mcp(google-sa-mcp-acp/…)` の 2 通りが入ります（ブリッジ経由は後者）。
 
 直すまでの間、Google の MCP は使えないか、毎回確認が出ます。プロファイルの置き場（設定ディレクトリの下の `google/`）は、
 変わりません。

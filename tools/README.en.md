@@ -142,7 +142,7 @@ The bridge itself does not create any permission that applies across all project
 to share regardless of project). `allow` is written only to the target project's own
 `permissionGrants`.
 
-MCP permissions have the form `mcp(google-sa-mcp/tool)` and are granted per tool (only read tools are permanently allowed; write tools require approval every time). The profile (`--profile`) is fixed in the project's `.agents/mcp_config.json` registration, which the agent cannot rewrite (per-project deny), so it cannot choose another project's service account. google-sa-mcp's install directory and config directory (keys, profiles) are machine-wide denies written by `install.py`. The range of access is only what is shared with the service account.
+MCP permissions have the form `mcp(google-sa-mcp/tool)` and are granted per tool (only read tools are permanently allowed; write tools require approval every time). Through the bridge (ACP), agy renames a server whose name equals the key in the config file, so the bridge passes the name with `-acp` added. Both `mcp(google-sa-mcp/tool)` (agy used directly) and `mcp(google-sa-mcp-acp/tool)` (through the bridge) are written as allows. The `-acp` is hidden in what people see. The profile (`--profile`) is fixed in the project's `.agents/mcp_config.json` registration, which the agent cannot rewrite (per-project deny), so it cannot choose another project's service account. google-sa-mcp's install directory and config directory (keys, profiles) are machine-wide denies written by `install.py`. The range of access is only what is shared with the service account.
 
 ### Google Calendar and Mail
 
