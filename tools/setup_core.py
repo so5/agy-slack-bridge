@@ -19,6 +19,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))        # agents/
 import access  # noqa: E402
 import agy_models  # noqa: E402
 import agy_settings  # noqa: E402
@@ -31,6 +32,7 @@ import google_skills  # noqa: E402
 import safe_files  # noqa: E402
 import sandbox  # noqa: E402
 from agy_settings import ensure_list_entries, load_json, save_json  # noqa: E402
+from agents.agy.projects import AgyProjects  # noqa: E402
 from report import report  # noqa: E402
 
 
@@ -516,55 +518,28 @@ def setup_problems(prefix: Path, config_dir: Path, folder: "Path | None") -> "li
     return problems
 
 
+def agent_projects() -> AgyProjects:
+    """The agent's window for its project registry and per-project grants (agents/base.py: AgentProjects).
+    Only agy in M4. Read at each call, so a test (or a changed AGY_PROJECTS_DIR) is followed."""
+    return AgyProjects(AGY_PROJECTS_DIR, os.environ.get("AGY_BIN", "agy"))
+
+
 def find_agy_project_json(target_dir: Path) -> "Path | None":
-    target_uri = f"file://{target_dir}"
-    if not AGY_PROJECTS_DIR.is_dir():
-        return None
-    for p in AGY_PROJECTS_DIR.glob("*.json"):
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        for res in (data.get("projectResources") or {}).get("resources", []):
-            uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri")
-            if uri and uri.rstrip("/") == target_uri.rstrip("/"):
-                return p
-    return None
+    return agent_projects().find_project(target_dir)
 
 
 def project_folder(data: dict) -> "Path | None":
-    for res in (data.get("projectResources") or {}).get("resources", []):
-        uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri")
-        if uri and uri.startswith("file://"):
-            return Path(uri[len("file://"):])
-    return None
+    return agent_projects().folder_of(data)
 
 
 def list_agy_projects() -> list[dict]:
     """agy に登録済みのプロジェクト(名前順)。folder は無いこともある(ワークスペース無し)。"""
-    found = []
-    for p in sorted(AGY_PROJECTS_DIR.glob("*.json")) if AGY_PROJECTS_DIR.is_dir() else []:
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        if isinstance(data, dict) and data.get("id"):
-            found.append({"id": data["id"], "name": data.get("name") or data["id"],
-                          "folder": project_folder(data), "json": p})
-    return sorted(found, key=lambda x: x["name"])
+    return agent_projects().list_projects()
 
 
 def register_agy_project(target_dir: Path) -> None:
-    """`agy --new-project` はカレントディレクトリをプロジェクトとして登録する
-    (名前はそのディレクトリ名)。モデルを 1 回呼ぶので、未ログインだと -p は失敗するが、
-    登録自体は済む。結果は呼び出し側が find_agy_project_json で確かめる。"""
-    agy = os.environ.get("AGY_BIN", "agy")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SLACK_")}      # ブリッジのトークンは渡さない
-    try:
-        subprocess.run([agy, "--new-project", "-p", "hi", "--print-timeout", "120s"], env=env,
-                       stdin=subprocess.DEVNULL, cwd=target_dir, capture_output=True, text=True, timeout=180)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        report(f"  [警告] agy の実行に失敗しました: {e}")
+    """agy にプロジェクトとして登録する。結果は呼び出し側が find_agy_project_json で確かめる。"""
+    agent_projects().register_project(target_dir, report)
 
 
 def default_profile_name(project_id: str) -> str:
@@ -645,8 +620,7 @@ def remove_old_gdrive_rules(target_dir: Path) -> None:
 
 
 def current_google_profiles(project_json: Path, prefix: Path) -> list[str]:
-    grants = ((load_json(project_json).get("permissionGrants") or {}).get("permissionGrants") or {})
-    return google_skills.attached_profiles(grants.get("allow", []), prefix)
+    return google_skills.attached_profiles(agent_projects().allowed(project_json), prefix)
 
 
 def google_profile_path(config_dir: Path, profile: str) -> Path:
@@ -665,15 +639,10 @@ def read_google_policy(config_dir: Path, profile: str) -> "dict | None":
 def update_project_google_allow(project_json: Path, prefix: Path, profile: str, commands, write_mode: str) -> None:
     """読み取り系(と、write_mode が allow のとき書き込み系)の許可を、そのプロジェクト自身の
     permissionGrants にだけ入れる。以前入れた、いまは入れないはずのエントリは取り除く。"""
-    data = load_json(project_json)
-    grants = data.setdefault("permissionGrants", {}).setdefault("permissionGrants", {})
     want = google_skills.allow_entries(prefix, profile, commands, write_mode)
-    added = ensure_list_entries(grants, "allow", want)
-    stale = [e for e in google_skills.all_possible_entries(prefix, profile) if e not in want and e in grants.get("allow", [])]
-    for e in stale:
-        grants["allow"].remove(e)
-    if added or stale:
-        save_json(project_json, data)
+    now = agent_projects().allowed(project_json)
+    stale = [e for e in google_skills.all_possible_entries(prefix, profile) if e not in want and e in now]
+    added, stale = agent_projects().add_allow(project_json, want, remove=stale)
     short = lambda e: e[len("command("):-1] if e.startswith("command(") else e
     for e in added:
         report(f"  [追加] 「{short(e)}」の実行を、このプロジェクトのエージェントに許可する設定を作成しました")
@@ -684,14 +653,9 @@ def update_project_google_allow(project_json: Path, prefix: Path, profile: str, 
 
 
 def remove_project_google_allow(project_json: Path, prefix: Path, profile: str) -> None:
-    data = load_json(project_json)
-    allow = ((data.get("permissionGrants") or {}).get("permissionGrants") or {}).get("allow")
-    gone = [e for e in google_skills.all_possible_entries(prefix, profile) if e in (allow or [])]
+    _, gone = agent_projects().add_allow(project_json, [], remove=google_skills.all_possible_entries(prefix, profile))
     for e in gone:
-        allow.remove(e)
         report(f"  [削除] 「{e[len('command('):-1]}」の実行を許可する設定を削除しました")
-    if gone:
-        save_json(project_json, data)
 
 
 def write_google_skills(ask: "Confirm", target_dir: "Path | None", prefix: Path, config_dir: Path,
@@ -805,11 +769,7 @@ def mcp_allow_entries() -> list:
 def update_project_mcp_allow(project_json: Path) -> None:
     """読み取りのツールの許可を、そのプロジェクト自身の permissionGrants にだけ入れる。
     書き込みのツールは入れない(毎回の承認)。"""
-    data = load_json(project_json)
-    grants = data.setdefault("permissionGrants", {}).setdefault("permissionGrants", {})
-    added = ensure_list_entries(grants, "allow", mcp_allow_entries())
-    if added:
-        save_json(project_json, data)
+    added, _ = agent_projects().add_allow(project_json, mcp_allow_entries())
     for e in added:
         report(f"  [追加] 「{e}」を、このプロジェクトのエージェントに許可する設定を作成しました")
 
@@ -817,14 +777,10 @@ def update_project_mcp_allow(project_json: Path) -> None:
 def remove_project_mcp_allow(project_json: Path) -> None:
     """このプロジェクトの許可から、google サーバーのエントリを全部外す(読み取り・書き込みとも)。"""
     heads = tuple(f"mcp({name}/" for name in google_sa_mcp_setup.server_names())
-    data = load_json(project_json)
-    allow = ((data.get("permissionGrants") or {}).get("permissionGrants") or {}).get("allow")
-    gone = [e for e in (allow or []) if e.startswith(heads)]
+    _, gone = agent_projects().add_allow(project_json, [],
+                                         remove=[e for e in agent_projects().allowed(project_json) if e.startswith(heads)])
     for e in gone:
-        allow.remove(e)
         report(f"  [削除] 「{e}」を許可する設定を削除しました")
-    if gone:
-        save_json(project_json, data)
 
 
 def profile_users(profile: str, exclude_id: "str | None" = None) -> list:

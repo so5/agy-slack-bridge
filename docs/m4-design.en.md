@@ -259,3 +259,15 @@ The differences between ACP protocol versions (v1, v2) are kept inside `agents/a
 ## 13. Production
 
 M4 carries the same features as M3.5 on top of the agent abstraction, so it is also run in production like M3.5 (dogfooding). When the M4 implementation is done, the ops side is asked to apply it.
+
+## 14. Implementation status (2026-12-20)
+
+The seven steps of chapter 10 are implemented (all tests pass). Differences from the design:
+
+- `agents/acp.py` holds the generic ACP part (`AcpClient`, `AcpError`, `kill_process_tree`, `option_id`). `tools/agy_acp.py` keeps only what is agy-specific (reading permissions, MCP config, models) and re-exports the generic part (so the setup side can still call it by today's names).
+- `agents/agy/backend.py` has `AgyBackend` (`create_conversation`, `open`, `load_mcp_servers`) and `AgySession` (turns agy's words into `TextEvent`, `ToolEvent`, `Permission`, `Closed`). `agents/agy/projects.py` has `AgyProjects` (the registry and permanent grants), used through `setup_core.agent_projects()`.
+- `policy.py` (repo root) is `ChannelPolicy`. It checks the settings `agent`, `auth`, `kind`, `instructors`, `approvers` and refuses, with a reason, what is outside M4. Buttons are checked as `APPROVE` and messages as `INSTRUCT`, through `Bridge.allowed(role=…)`.
+- `ThreadRun`, `CheckRun` and `InvestigateRun` see only `AgentSession` events. The permission modes are `MODE_ASK`, `MODE_ACCEPT_EDITS`, `MODE_ALLOW_ALL`.
+- `threads.agent` was added (an existing DB gets the column at start, default `agy`). A thread goes on with the agent that started it.
+- `tests/test_agents.py` has contract tests for a backend and a test that runs a whole thread on a made-up, non-agy backend.
+- Not implemented (M5): `api_key`, loading `instructors` and `approvers`, shared channels.

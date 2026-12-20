@@ -145,3 +145,31 @@ class AgentBackend(ABC):
     @abstractmethod
     def conversation_dir(self, conversation_id: str) -> Optional[Path]:
         """その会話の作業用の置き場（図の画像や、生成物が置かれる）。無ければ None。"""
+
+
+class AgentProjects(ABC):
+    """セットアップ側の窓口: エージェントの、プロジェクトの登録簿と、プロジェクトごとの設定（恒久の許可など）。
+    画面（Slack の対話）と、チャンネルの設定の書き込みは、エージェントに依らないので、ここには入れない。"""
+
+    @abstractmethod
+    def list_projects(self) -> list:
+        """登録済みのプロジェクト（名前順）。{"id", "name", "folder"（無いこともある）, "json"}。"""
+
+    @abstractmethod
+    def find_project(self, folder: Path) -> Optional[Path]:
+        """そのフォルダのプロジェクトの設定（`list_projects()` の "json"）。なければ None。"""
+
+    @abstractmethod
+    def folder_of(self, data: dict) -> Optional[Path]: ...
+
+    @abstractmethod
+    def register_project(self, folder: Path, report: Callable[[str], None]) -> None:
+        """そのフォルダを、プロジェクトとして登録する。結果は、`find_project` で確かめる。"""
+
+    @abstractmethod
+    def allowed(self, project: Path) -> list:
+        """恒久の許可（`remember_key` の形）の、今の一覧。"""
+
+    @abstractmethod
+    def add_allow(self, project: Path, entries: list, remove: list = ()) -> "tuple[list, list]":
+        """恒久の許可を足し、`remove` を外す。(足したもの, 外したもの)。"""

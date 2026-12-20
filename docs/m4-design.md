@@ -259,3 +259,15 @@ ACP のプロトコルのバージョン（v1、v2）の差は、`agents/acp.py`
 ## 13. 本番への適用
 
 M4 は、M3.5 と同じ機能を、エージェントの抽象化の上に載せ替えたものなので、M3.5 のように、本番で試す（ドッグフーディング）。M4 の実装が終わったら、運用の担当に、本番への適用を依頼する。
+
+## 14. 実装の状況（2026-12-20）
+
+10 章の 7 段階を、実装した（テストは全部通る）。設計との違いは次のとおり。
+
+- `agents/acp.py` に、ACP の共通部分（`AcpClient`、`AcpError`、`kill_process_tree`、`option_id`）を移した。`tools/agy_acp.py` は、agy 固有の部分（許可の読み方、MCP の設定、モデル）だけを持ち、共通部分を再公開する（セットアップの側から、今の名前で呼べるように）。
+- `agents/agy/backend.py` が `AgyBackend`（`create_conversation`、`open`、`load_mcp_servers`）と `AgySession`（agy の言葉から、`TextEvent`、`ToolEvent`、`Permission`、`Closed` への変換）。`agents/agy/projects.py` が `AgyProjects`（登録簿と恒久の許可）。`setup_core.agent_projects()` から使う。
+- `policy.py`（リポジトリ直下）が `ChannelPolicy`。設定の項目 `agent`、`auth`、`kind`、`instructors`、`approvers` を検査し、M4 の範囲外は理由を示して断る。ボタンの操作は `APPROVE`、メッセージは `INSTRUCT` として、`Bridge.allowed(role=…)` から検査する。
+- `ThreadRun`、`CheckRun`、`InvestigateRun` は、`AgentSession` のイベントだけを見る。許可の方式は `MODE_ASK`、`MODE_ACCEPT_EDITS`、`MODE_ALLOW_ALL`。
+- `threads.agent` を足した（既存の DB には、起動時に列を足し、既定値は `agy`）。スレッドは、始めたエージェントで続く。
+- `tests/test_agents.py` に、バックエンドの契約のテストと、agy ではない偽のバックエンドで、スレッドの最初から最後までを動かすテストがある。
+- 未実装（M5）: `api_key`、`instructors` と `approvers` の読み込み、共有チャンネル。

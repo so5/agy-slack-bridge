@@ -180,3 +180,19 @@ def test_a_thread_goes_on_with_the_agent_that_started_it(world, monkeypatch):
     thread = world.start("hi")
     world.finished(thread)
     assert world.store.get_agent("C1", thread) == "agy" and seen == ["agy"]
+
+
+def test_agy_projects_add_and_remove_grants_in_the_project_json(tmp_path):
+    from agents.agy.projects import AgyProjects
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    folder = tmp_path / "work"
+    folder.mkdir()
+    (projects / "p1.json").write_text('{"id": "p1", "name": "P", "projectResources": {"resources": '
+                                      f'[{{"folderUri": "file://{folder}"}}]}}}}')
+    window = AgyProjects(projects)
+    assert [p["id"] for p in window.list_projects()] == ["p1"] and window.find_project(folder) == projects / "p1.json"
+    assert window.folder_of({"projectResources": {"resources": [{"folderUri": f"file://{folder}"}]}}) == folder
+    assert window.add_allow(projects / "p1.json", ["command(a)", "mcp(x-acp/t)"]) == (["command(a)", "mcp(x-acp/t)"], [])
+    assert window.add_allow(projects / "p1.json", ["command(a)"], remove=["mcp(x-acp/t)", "nope"]) == ([], ["mcp(x-acp/t)"])
+    assert window.allowed(projects / "p1.json") == ["command(a)"]
