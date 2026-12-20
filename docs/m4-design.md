@@ -1,6 +1,6 @@
 # M4 設計: エージェントの抽象化（M5 の拡張を前提に）
 
-状態: **設計案（実装は、指示があるまで始めません）**。English: [m4-design.en.md](m4-design.en.md)
+状態: **実装中（2026-12-20 に、実装の指示あり）**。English: [m4-design.en.md](m4-design.en.md)
 
 ## 1. 目的と範囲
 
@@ -227,10 +227,35 @@ ACP のプロトコルのバージョン（v1、v2）の差は、`agents/acp.py`
 6. `AgentProjects` を作り、`setup_*` の agy 固有の書き込みを、移す。
 7. 2 つ目の偽のバックエンド（許可の形が agy と違うもの）を、テストの中に作り、ブリッジが agy の文字列に依存していないことを確かめる。
 
-## 11. 残っている確認事項
+## 11. 実機で確認した結果（2026-12-20、LXD のコンテナ、通常ログインのみ）
 
-- `claude-agent-acp` が、`.claude/settings.json` の許可ルールと `CLAUDE.md` を読むか。`codex-acp` の許可の質問の形、ツールの形、bwrap の中での動作。
+`@agentclientprotocol/claude-agent-acp` 0.118.1 と `@agentclientprotocol/codex-acp` 2.16.1 を、ブリッジを通さずに ACP で直接動かして確かめた。**設計を変える必要が出たものはない。** 次の違いは、バックエンドの中で吸収する。
+
+| 項目 | Claude Code | Codex | バックエンドでの扱い |
+|---|---|---|---|
+| ACP | v1。`session/load`、`resume`、`close`、`fork`、`list` に対応 | 同じ | agy と同じ `load` の流れを使える |
+| MCP | http、sse、acp | http、acp（sse は無し） | `mcpServers` を渡す今の方式のまま |
+| 認証 | `authMethods` は空。先に CLI でログインしておく前提。未ログインは `auth/status_update` が `unauthenticated` | `api-key` と `chat-gpt` | M4 は、ログイン済みを前提にする。API キーは M5 |
+| 許可モードの初期値 | `auto`（質問が出ない） | `agent`（質問が出ない） | **ブリッジが、開いた直後に、明示的にモードを設定する**（Claude は `default`） |
+| モード | `default`、`acceptEdits`、`plan`、`auto`。`session/set_mode` で変える | `read-only`、`workspace-write`、`agent`、`agent-full-access`。`session/set_mode` で変える | `Capabilities` に、モードの名前の対応を持たせる |
+| 許可の質問 | 選択肢は `allow_once`、`allow_always`、`reject_once`。`allow_always` の名前は、アダプターが付ける | 今回は再現できなかった（`read-only` では、質問なしで失敗した） | `Permission` に変換。Codex の質問の形は、実装のときに、もう一度確かめる |
+| 恒久の許可 | アダプターが、`.claude/settings.json` に書く。`.claude/settings.json` の許可ルールは、効く | 未確認 | `AgentProjects` の窓口 |
+| 指示ファイル | `CLAUDE.md` を読む | 未確認 | `AgentProjects` の窓口 |
+| シェルの形 | `kind: execute`、出力は `rawOutput` | `kind: execute`、出力は text でなく `_meta.terminal_output_delta` と `terminal_exit` | 出力の取り出しは、バックエンドの中 |
+| モデルと effort | 設定項目（`model`） | 設定項目（`model`、`reasoning_effort`） | `Capabilities` |
+
+- **bwrap の中でも、どちらも動いた**（`--ro-bind / /` で、プロジェクトだけ書き込み可）。プロジェクト内への書き込みは成功し、範囲外への書き込みは `Read-only file system` で失敗した。Codex の自前のサンドボックスと、bwrap の併用も問題なかった。
+- **どちらも、端末の実行をクライアントに頼む `terminal/*` を、1 回も出さなかった。** 隔離の境界は、ブリッジが包んだプロセスの中にとどまる。
+- 認証の情報は、アダプターを動かすユーザのホームに保存される。ブリッジは、読まない、写さない（2 章の原則のまま）。
+
+## 12. 残っている確認事項
+
+- Codex の許可の質問（`request_permission`）の形。`read-only` で書き込みが失敗した後に、質問が出る経路があるか。
+- Codex が読む指示ファイル（`AGENTS.md`）と、恒久の許可の保存先。
 - ACP v2 への移行（`session/load` が `session/resume` に変わる）の時期と、agy の対応。
-- Codex の自前のサンドボックスを、ブリッジの bwrap の中で動かせるか。
-- `api_key` の、エージェントから見えない渡し方（4.5）。
+- `api_key` の、エージェントから見えない渡し方（4.5）。M5 の項目。
 - 1 人の owner が `login` のプロジェクトを使うことが、各社の規約に合うか（sogo さんの判断）。
+
+## 13. 本番への適用
+
+M4 は、M3.5 と同じ機能を、エージェントの抽象化の上に載せ替えたものなので、M3.5 のように、本番で試す（ドッグフーディング）。M4 の実装が終わったら、運用の担当に、本番への適用を依頼する。

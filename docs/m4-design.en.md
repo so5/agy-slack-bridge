@@ -1,6 +1,6 @@
 # M4 design: abstracting the agent (with the M5 extensions in mind)
 
-Status: **design proposal (implementation does not start until it is instructed)**. 日本語: [m4-design.md](m4-design.md)
+Status: **in implementation (go given 2026-12-20)**. 日本語: [m4-design.md](m4-design.md)
 
 ## 1. Goal and scope
 
@@ -227,10 +227,35 @@ The differences between ACP protocol versions (v1, v2) are kept inside `agents/a
 6. Make `AgentProjects` and move the agy-specific writes of `setup_*` behind it.
 7. Make a second fake backend in the tests (with permission forms different from agy's) and check that the bridge does not depend on agy's strings.
 
-## 11. Open points
+## 11. Results of the hands-on check (2026-12-20, LXD container, normal login only)
 
-- Whether `claude-agent-acp` reads the permission rules in `.claude/settings.json` and `CLAUDE.md`. The permission question forms and tool forms of `codex-acp`, and how it runs inside bwrap.
+`@agentclientprotocol/claude-agent-acp` 0.118.1 and `@agentclientprotocol/codex-acp` 2.16.1 were run directly over ACP, without the bridge. **Nothing required a change to the design.** The following differences are absorbed inside the backends.
+
+| Item | Claude Code | Codex | Handling in the backend |
+|---|---|---|---|
+| ACP | v1; supports `session/load`, `resume`, `close`, `fork`, `list` | same | the same `load` flow as agy can be used |
+| MCP | http, sse, acp | http, acp (no sse) | keep passing `mcpServers` as today |
+| Auth | `authMethods` is empty; log in with the CLI first. Not logged in → `auth/status_update` says `unauthenticated` | `api-key` and `chat-gpt` | M4 assumes an already logged-in agent; API keys are M5 |
+| Initial permission mode | `auto` (no questions) | `agent` (no questions) | **the bridge sets the mode explicitly right after opening** (`default` for Claude) |
+| Modes | `default`, `acceptEdits`, `plan`, `auto`; changed with `session/set_mode` | `read-only`, `workspace-write`, `agent`, `agent-full-access`; changed with `session/set_mode` | `Capabilities` holds the mode-name mapping |
+| Permission question | options `allow_once`, `allow_always`, `reject_once`; the adapter names `allow_always` | could not be reproduced (in `read-only` the write failed without a question) | convert to `Permission`; re-check Codex's question form during implementation |
+| Permanent permission | the adapter writes `.claude/settings.json`; allow rules in it take effect | not checked | window in `AgentProjects` |
+| Instruction file | reads `CLAUDE.md` | not checked | window in `AgentProjects` |
+| Shell shape | `kind: execute`, output in `rawOutput` | `kind: execute`, output in `_meta.terminal_output_delta` and `terminal_exit`, not text | extraction inside the backend |
+| Model and effort | config option (`model`) | config options (`model`, `reasoning_effort`) | `Capabilities` |
+
+- **Both ran inside bwrap** (`--ro-bind / /`, only the project writable). Writes inside the project worked; writes outside failed with `Read-only file system`. Codex's own sandbox together with bwrap was fine.
+- **Neither issued `terminal/*`** (asking the client to run a terminal) even once. The isolation boundary stays inside the process the bridge wraps.
+- Credentials are stored in the home of the user running the adapter. The bridge neither reads nor copies them (principles in chapter 2 unchanged).
+
+## 12. Open points
+
+- The form of Codex's `request_permission`; whether a question path exists after a write fails in `read-only`.
+- The instruction file Codex reads (`AGENTS.md`) and where its permanent permissions are saved.
 - When ACP v2 arrives (`session/load` becomes `session/resume`), and when agy follows.
-- Whether Codex's own sandbox can run inside the bridge's bwrap.
-- How to pass an `api_key` so the agent cannot see it (4.5).
+- How to pass an `api_key` so the agent cannot see it (4.5). An M5 item.
 - Whether one owner using a `login` project fits each vendor's terms (sogo's judgment).
+
+## 13. Production
+
+M4 carries the same features as M3.5 on top of the agent abstraction, so it is also run in production like M3.5 (dogfooding). When the M4 implementation is done, the ops side is asked to apply it.
