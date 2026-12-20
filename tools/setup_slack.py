@@ -32,6 +32,7 @@ LOADING = "models_loading"
 BACK_ACTION = "setup_back"      # 「戻る」ボタン
 NAV_BLOCK = "setup_nav"
 ADMIN_REPLACE_ACTION = "setup_admin_replace"
+ADMIN_REPLACE_CANCEL_ACTION = "setup_admin_replace_cancel"
 MAX_DIALOGS = 50                # 履歴を覚えておく画面の数
 NONE = "-"                      # 「使わない」「指定しない」の選択肢
 MAX_OPTIONS = 100
@@ -88,8 +89,24 @@ def _text(block: str, label: str, current: "str | None" = None, optional: bool =
 
 
 def _section(text: str) -> "list[dict]":
-    return [{"type": "section", "text": {"type": "mrkdwn", "text": text[i:i + 2900]}}
-            for i in range(0, max(len(text), 1), 2900)]
+    """Slack の section は 3000 字まで。分けるときは、行の途中を避ける(書式が壊れる)。"""
+    parts, rest = [], text
+    while len(rest) > 2900:
+        cut = rest.rfind("\n", 0, 2900)
+        cut = cut if cut > 0 else 2900
+        parts.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    parts.append(rest)
+    return [{"type": "section", "text": {"type": "mrkdwn", "text": part}} for part in parts]
+
+
+def _sandbox_lines(sandbox: dict) -> "list[str]":
+    """sandbox の設定を、キーごとの行にする。パスは `で囲む(`~` が 2 つあると、打ち消し線の記法になる)。"""
+    lines = ["・sandbox（変更は端末で）:"]
+    for key, value in sandbox.items():
+        items = value if isinstance(value, list) else [value]
+        lines.append(f"　　{key}: " + ", ".join("`" + str(v).replace("`", "'") + "`" for v in items))
+    return lines
 
 
 def _view(name: str, title: str, blocks: list, state: dict, submit: "str | None" = "次へ") -> dict:
@@ -300,7 +317,9 @@ class SetupCommands:
         text = "管理チャンネルが見つかりません（削除またはアーカイブされています）。このチャンネルを新しい管理チャンネルにしますか?"
         button = {"type": "button", "action_id": ADMIN_REPLACE_ACTION, "style": "primary",
                   "text": _plain("管理チャンネルにする"), "value": json.dumps({"channel": channel})}
-        self._post(channel, text, _section(text) + [{"type": "actions", "elements": [button]}])
+        cancel = {"type": "button", "action_id": ADMIN_REPLACE_CANCEL_ACTION,
+                  "text": _plain("やめる"), "value": json.dumps({"channel": channel})}
+        self._post(channel, text, _section(text) + [{"type": "actions", "elements": [button, cancel]}])
         respond("管理チャンネルが見つかりません。このチャンネルに、確認のボタンを出しました。")
         return None
 
@@ -320,6 +339,16 @@ class SetupCommands:
             return None
         return self._job("管理チャンネルの登録", lambda: core.claim(self.config_path, None, channel, self.prefix),
                          record=channel)
+
+    def handle_admin_replace_cancel(self, body: dict):
+        """「やめる」ボタン。質問を閉じる(管理チャンネルは変えない)。"""
+        self.host.reload_config()
+        channel, user = (body.get("channel") or {}).get("id"), (body.get("user") or {}).get("id")
+        ts = (body.get("message") or {}).get("ts")
+        if not self.host.owner or user != self.host.owner or not channel or not ts:
+            return None
+        self.client.chat_update(channel=channel, ts=ts, blocks=[], text="管理チャンネルは変えませんでした。")
+        return None
 
     def _set_admin_channel(self, user: str, channel: str, respond):
         """owner はいるが管理チャンネルが無い(以前の版からの更新)。実行した非公開チャンネルにする。"""
@@ -627,9 +656,9 @@ class SetupCommands:
                           f"カレンダー・メール: {', '.join(core.current_google_profiles(record['json'], self.prefix)) or 'なし'}",
                           f"認証情報: {core.current_cred_profile(folder) or 'なし'}"]
             facts.append("ツール: " + (", ".join(t for t in entry.get("tools") or [] if t in catalog) or "なし"))
+            lines += [f"　・{fact}" for fact in facts]
             if entry.get("sandbox"):
-                facts.append(f"sandbox（変更は端末で）: {json.dumps(entry['sandbox'], ensure_ascii=False)}")
-            lines.append("　" + "、".join(facts))
+                lines += _sandbox_lines(entry["sandbox"])
             if record:
                 lines += [f"　:warning: {p}" for p in core.setup_problems(self.prefix, self.config_dir, folder)]
         mapped = {e.get("project") for e in self.host.channel_map.values()}

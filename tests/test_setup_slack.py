@@ -2,6 +2,7 @@
 directories only."""
 import json
 import subprocess
+import threading
 
 import pytest
 import yaml
@@ -436,6 +437,10 @@ def test_the_first_dialog_waits_for_the_model_list(mapped, monkeypatch):
     monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: MODELS)
     job()
     assert "effort:pro" in _blocks(world.slack.updated_views[-1])
+    for t in threading.enumerate():                  # a late background fetch must not refill the cache
+        if t is not threading.current_thread() and t.daemon:
+            t.join(3)
+    monkeypatch.setattr(agy_models, "run_agy_models", lambda agy: [])
     (world.cfg / agy_models.CACHE_NAME).unlink()
     world.submit(response["view"], display_name="N", icon_emoji="")                  # sent while still loading
     entry = world.channels()[WORK]
@@ -809,3 +814,33 @@ def test_a_project_has_one_channel(mapped):
     assert "errors" not in again
     with pytest.raises(setup_core.SetupError, match="1 対 1"):
         setup_core.write_channel(world.config, "C0OTHER9", {"project": "id-existing"})
+
+
+def test_the_replacement_question_has_a_cancel_button_that_changes_nothing(world, monkeypatch):
+    _admin_gone(world, monkeypatch)
+    world.command(channel=NEW)
+    post, _ = _admin_button(world)
+    cancel = post["blocks"][-1]["elements"][1]
+    assert cancel["action_id"] == setup_slack.ADMIN_REPLACE_CANCEL_ACTION
+    body = {"channel": {"id": NEW}, "user": {"id": OWNER}, "message": {"ts": "1.0"}, "actions": [cancel]}
+    world.setup.handle_admin_replace_cancel({**body, "user": {"id": "U0OTHER"}})
+    assert not world.slack.updates
+    world.setup.handle_admin_replace_cancel(body)
+    assert world.slack.updates[-1]["blocks"] == [] and world.settings()["admin_channel"] == ADMIN
+
+
+def test_status_is_one_line_per_item_and_sandbox_paths_are_code(mapped):
+    world = mapped
+    world.setup.host.channel_map[WORK]["sandbox"] = {"ro": ["~/.aws", "~/.config/rclone"], "rw": ["~/work"]}
+    lines = world.setup.status_text().splitlines()
+    assert sum(l.startswith("　・") for l in lines) >= 5
+    assert any(l.startswith("　・権限:") for l in lines) and any(l.startswith("　・モデル:") for l in lines)
+    assert "　　ro: `~/.aws`, `~/.config/rclone`" in lines and "　　rw: `~/work`" in lines
+    assert "{" not in world.setup.status_text()
+
+
+def test_a_long_text_is_cut_between_lines_not_inside_one():
+    text = "\n".join(f"line {i} " + "x" * 90 for i in range(60))
+    blocks = setup_slack._section(text)
+    assert len(blocks) > 1 and "\n".join(b["text"]["text"] for b in blocks) == text
+    assert all(len(b["text"]["text"]) <= 2900 for b in blocks)

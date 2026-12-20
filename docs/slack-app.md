@@ -57,3 +57,11 @@
 1. <https://api.slack.com/apps> でアプリを開き、**OAuth & Permissions** の Bot Token Scopes に `channels:read` と
    `groups:read` を足します（または **App Manifest** に、新しい `slack-app-manifest.yaml` の内容を反映します）。
 2. 表示に従って、ワークスペースに**再インストール**します。Bot トークンが変わった場合は、`env` を更新します。
+3. **Event Subscriptions** の **Subscribe to bot events** に、`channel_deleted`、`channel_archive`、`group_deleted`、
+   `group_archive` を足して保存します（管理チャンネルが削除・アーカイブされたときに、owner に DM で知らせるためです。
+   保存だけで、再インストールの案内が出ないことがあります）。
+4. **App Home** の **Show Tabs** で、**Messages Tab** をオンにし、**Allow users to send Slash commands and messages
+   from the messages tab** は**オフ**（読み取り専用）にします。DM の通知を、ボットの「メッセージ」タブで読めるようになります。
+
+`slack-app-manifest.yaml` は、**アプリを新しく作るためのひな形**です。既に作ったアプリには、自動では反映されません。
+上の 3、4 は、既存のアプリでは手で設定するか、**App Manifest** の編集画面に、ひな形の該当する部分を反映してください。

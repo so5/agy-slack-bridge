@@ -2616,6 +2616,11 @@ def register_setup(app, bridge: "Bridge") -> "setup_slack.SetupCommands":
         ack()
         later(setup.handle_admin_replace(body))
 
+    @app.action(setup_slack.ADMIN_REPLACE_CANCEL_ACTION)
+    def handle_admin_replace_cancel(ack, body):  # noqa: ANN001 - Bolt signature
+        ack()
+        later(setup.handle_admin_replace_cancel(body))
+
     @app.action("setup_commit")
     def handle_commit(ack, body):  # noqa: ANN001 - Bolt signature
         ack()
