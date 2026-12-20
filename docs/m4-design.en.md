@@ -64,18 +64,20 @@ class AgentBackend:
     capabilities: Capabilities
     auth: AuthSpec
 
-    def create_conversation(project: ProjectRef, spec: CreateSpec) -> str
+    def create_conversation(project: ProjectRef, spec: CreateSpec) -> "str | None"   # optional (see the note below)
     def open(spec: OpenSpec, sink: EventSink) -> AgentSession
     def list_models() -> list[ModelInfo]
     def sandbox_needs(auth: AuthChoice) -> SandboxNeeds   # the ro/rw paths the agent needs to run
     def projects() -> AgentProjects                       # the window for the setup side (4.3)
 ```
 
+**How a conversation is created (a difference found in the survey):** with agy, `session/new` of `agy acp` creates a conversation that does not belong to the project, so the conversation is created first with `agy -p` and opened with `session/load`. In standard ACP, `session/new` returns the conversation ID, so other agents **get the ID when they open**. Therefore `create_conversation` is optional (it may return `None`), and `open()` with `conversation_id=None` creates a new conversation and **returns its ID in `AgentSession.conversation_id`**. The bridge stores the ID after opening (the agy backend still creates first and then opens, as today).
+
 **OpenSpec (the conditions for opening a session)**
 
 | Item | Meaning |
 |---|---|
-| conversation_id | the conversation to continue |
+| conversation_id | the conversation to continue; `None` creates a new one |
 | root | the project folder |
 | edit_policy | `ASK`, `RELAXED`, `ASK_ALL` (ask for everything; for checks) |
 | model, effort | if given |
@@ -134,7 +136,7 @@ M4 implements agy only. Other agents have different places to write (`.claude/se
 
 The backend declares what it can do; the bridge does not offer what is not declared (it hides buttons and refuses settings).
 
-`persistent_allow` (can write permanent allows), `edit_policies` (the usable edit policies), `mcp_servers` (can be given MCP servers), `models`, `effort`, `resume`, `cancel`, `auth_methods` (`login`, `api_key`)
+`separate_create` (the conversation must be created separately before opening; agy), `persistent_allow` (can write permanent allows), `edit_policies` (the usable edit policies), `mcp_servers` (can be given MCP servers), `models`, `effort`, `resume`, `cancel`, `auth_methods` (`login`, `api_key`)
 
 ### 4.5 AuthSpec
 
@@ -218,7 +220,7 @@ The differences between ACP protocol versions (v1, v2) are kept inside `agents/a
 ## 10. Steps (the existing tests all pass at the end of each step)
 
 1. Make the types (`agents/base.py`) and write contract tests with `fake_agy` as the reference backend.
-2. Make `AgyBackend`, and route the agy-specific parts of `ThreadRun` (`_setup`, `_on_update`, `_on_request`, `create_conversation`) through the backend. The same for `CheckRun` and `InvestigateRun`.
+2. Make `AgyBackend` (creating a conversation follows the form where `open()` returns the ID; the order of storing stays as today), and route the agy-specific parts of `ThreadRun` (`_setup`, `_on_update`, `_on_request`, `create_conversation`) through the backend. The same for `CheckRun` and `InvestigateRun`.
 3. Switch to `Permission` and `remember_key`. The stored strings do not change.
 4. Make `ChannelPolicy` and the window for approval checks. Read the settings (`agent`, `auth`, `kind`, `instructors`, `approvers`) and refuse values outside M4.
 5. Add `threads.agent`.

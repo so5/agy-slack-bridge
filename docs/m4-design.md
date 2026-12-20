@@ -64,18 +64,20 @@ class AgentBackend:
     capabilities: Capabilities
     auth: AuthSpec
 
-    def create_conversation(project: ProjectRef, spec: CreateSpec) -> str
+    def create_conversation(project: ProjectRef, spec: CreateSpec) -> "str | None"   # 任意（下の注）
     def open(spec: OpenSpec, sink: EventSink) -> AgentSession
     def list_models() -> list[ModelInfo]
     def sandbox_needs(auth: AuthChoice) -> SandboxNeeds   # エージェントが動くために要る ro/rw のパス
     def projects() -> AgentProjects                       # セットアップ側の窓口（4.3）
 ```
 
+**会話の作り方（調査で分かった違い）:** agy は、`agy acp` の `session/new` が、プロジェクトに属さない会話を作ってしまうので、`agy -p` で先に会話を作り、`session/load` で開く。ACP の標準では、`session/new` が会話 ID を返すので、ほかのエージェントは、**開いたときに ID が決まる**。そのため、`create_conversation` は任意とし（`None` を返してよい）、`open()` に `conversation_id=None` を渡すと、新しい会話を作って、**`AgentSession.conversation_id` で ID を返す**。ブリッジは、開いたあとに ID を保存する（agy のバックエンドは、今と同じく、先に作ってから開く）。
+
 **OpenSpec（セッションを開く条件）**
 
 | 項目 | 内容 |
 |---|---|
-| conversation_id | 続きの会話 |
+| conversation_id | 続きの会話。`None` なら、新しい会話を作る |
 | root | プロジェクトのフォルダ |
 | edit_policy | `ASK`（質問する）、`RELAXED`（緩和）、`ASK_ALL`（すべて質問。確認用） |
 | model、effort | 指定があれば |
@@ -134,7 +136,7 @@ M4 の実装は、agy だけ。他のエージェントは、`.claude/settings.j
 
 バックエンドが、使える機能を宣言し、ブリッジは、宣言のないものを出さない（ボタンを隠す、設定を断る）。
 
-`persistent_allow`（恒久の許可を書ける）、`edit_policies`（使える編集の方針）、`mcp_servers`（MCP を渡せる）、`models`、`effort`、`resume`（会話の再開）、`cancel`、`auth_methods`（`login`、`api_key`）
+`separate_create`（開く前に、会話を別に作る必要がある。agy）、`persistent_allow`（恒久の許可を書ける）、`edit_policies`（使える編集の方針）、`mcp_servers`（MCP を渡せる）、`models`、`effort`、`resume`（会話の再開）、`cancel`、`auth_methods`（`login`、`api_key`）
 
 ### 4.5 AuthSpec（認証の記述）
 
@@ -218,7 +220,7 @@ ACP のプロトコルのバージョン（v1、v2）の差は、`agents/acp.py`
 ## 10. 進め方（各段階で、既存のテストを全部通す）
 
 1. 型を作る（`agents/base.py`）と、`fake_agy` を基準のバックエンドとして、契約のテストを書く。
-2. `AgyBackend` を作り、`ThreadRun` の agy 固有の部分（`_setup`、`_on_update`、`_on_request`、`create_conversation`）を、バックエンド経由にする。`CheckRun` と `InvestigateRun` も同じ。
+2. `AgyBackend` を作り（会話の作成は、`open()` が ID を返す形に合わせる。保存の順序は、今のとおり）、`ThreadRun` の agy 固有の部分（`_setup`、`_on_update`、`_on_request`、`create_conversation`）を、バックエンド経由にする。`CheckRun` と `InvestigateRun` も同じ。
 3. `Permission` と `remember_key` に切り替える。保存する文字列は、変えない。
 4. `ChannelPolicy` と承認の検査の窓口を作る。設定の項目（`agent`、`auth`、`kind`、`instructors`、`approvers`）を読み、M4 の範囲外の値を断る。
 5. `threads.agent` を足す。
