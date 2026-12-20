@@ -897,6 +897,7 @@ def test_google_registration_writes_profile_key_server_allow_and_skill(env):
     assert "allow" not in settings(env)["permissions"]
     skill = (env.target / ".agents/skills/google-drive/SKILL.md").read_text()
     assert skill.startswith("---\nname: google-drive\n") and "sa@proj.iam.gserviceaccount.com" in skill
+    assert "`pdftotext <ファイル> -`" in skill and "`read_file` では読めない" in skill        # how to read a saved PDF
     assert "SECRETKEY" not in skill
     assert ".agents/skills/google-drive/SKILL.md" in (env.target / ".agents/rules/skills-first.md").read_text()
     assert google_sa_mcp_setup.current_profile(env.target) == pid
