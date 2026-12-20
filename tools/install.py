@@ -64,6 +64,7 @@ Slack から登録するためのコード(`/agy-setup claim <コード>`)を表
     <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
     <prefix>/release.json        (入れた版)
     <prefix>/tools/              (setup_agy_project.py, google_sa_mcp_setup.py ...。chef/ は写さない)
+    <prefix>/agents/             (エージェントの層。docs/m4-design.md)
     <prefix>/.venv/
     <prefix>/systemd/agy-slack-bridge.service   (このインストール先を指す unit)
 
@@ -100,7 +101,7 @@ DEFAULT_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
 ROOT_FILES = ["bridge.py", "requirements.txt", "requirements-gdrive.txt",
               "config.example.yaml", "env.example", "slack-app-manifest.yaml", "LICENSE"]
 # ディレクトリごと同期するもの(インストール先に残った古いファイルは消す)。
-SYNC_DIRS = ["tools"]
+SYNC_DIRS = ["tools", "agents"]
 IGNORED_NAMES = {"__pycache__", ".pytest_cache"}
 ROOT_ONLY = {"chef"}                     # tools/ の直下で、root の場所にだけ置くもの(以前の版の写しは消える)
 INSTALL_COMMAND_ENV = "AGY_INSTALL_COMMAND"      # install.sh が、もう一度実行する方法を入れる

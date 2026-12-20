@@ -3,6 +3,7 @@ import sys
 import pytest
 
 import bridge
+from agents.agy.backend import _stdout_tail
 
 
 def test_startup_fails_fast_with_a_clear_message_when_agy_is_not_runnable(monkeypatch):
@@ -15,8 +16,8 @@ def test_startup_fails_fast_with_a_clear_message_when_agy_is_not_runnable(monkey
 
 
 def test_stdout_tail_empty_and_truncated():
-    assert bridge._stdout_tail("") == "(empty)"
-    assert len(bridge._stdout_tail("x" * 10000)) == 6000
+    assert _stdout_tail("") == "(empty)"
+    assert len(_stdout_tail("x" * 10000)) == 6000
 
 
 _ERR = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 17h2m45s."

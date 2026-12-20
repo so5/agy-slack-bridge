@@ -517,7 +517,7 @@ def cut_off(world, monkeypatch, prompt="steps", until="実行中"):
     run = world.run(thread)
     monkeypatch.setattr(bridge, "SHUTTING_DOWN", threading.Event())
     bridge.SHUTTING_DOWN.set()
-    run.agy.kill()
+    run.session.kill()
     run.done.wait(10)
     monkeypatch.setattr(bridge, "SHUTTING_DOWN", threading.Event())
     world.before = len(world.slack.posts)

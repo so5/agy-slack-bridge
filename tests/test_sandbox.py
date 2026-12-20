@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import agy_acp
 import bridge
 import sandbox
 import setup_core
@@ -226,7 +227,7 @@ def test_real_timeout_kill_reaches_inside_the_sandbox(world):
                         prefix=world.prefix, config_dir=world.config, state_db=world.config / "s", home=world.home)
     child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.5)
-    bridge._kill_process_tree(child.pid)
+    agy_acp.kill_process_tree(child.pid)
     child.communicate(timeout=10)
     time.sleep(2)
     assert not marker.exists()

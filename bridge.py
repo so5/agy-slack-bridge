@@ -45,7 +45,6 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 import access  # noqa: E402
-import agy_acp  # noqa: E402
 import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
 import file_snapshot  # noqa: E402
@@ -53,7 +52,10 @@ import sandbox  # noqa: E402
 import run_log  # noqa: E402
 import setup_slack  # noqa: E402
 import tool_catalog  # noqa: E402
-from agy_acp import kill_process_tree as _kill_process_tree  # noqa: E402
+from agents import registry as agent_registry  # noqa: E402
+from agents.base import (ALLOW, CANCEL, MODE_ACCEPT_EDITS, MODE_ALLOW_ALL, MODE_ASK, REJECT,  # noqa: E402
+                         AgentError, Closed, ModelUnavailable, OpenSpec, Permission, PromptResult, TextEvent,
+                         ToolEvent)
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -1112,14 +1114,6 @@ def _without_attached(blocks: list, attached: set) -> list:
     return result
 
 
-def _stdout_tail(stdout: str, lines: int = 20, max_chars: int = 6000) -> str:
-    """Trailing slice of agy's stdout for crash diagnostics."""
-    tail = "\n".join((stdout or "").splitlines()[-lines:])
-    if not tail.strip():
-        return "(empty)"
-    return tail[-max_chars:]
-
-
 def _sandboxed(cmd: list, root: Optional[Path], sandbox_cfg: Optional[dict], read_only: bool = False) -> list:
     """agy's command wrapped in bwrap (tools/sandbox.py). Raises sandbox.SandboxError: agy is
     never run without it."""
@@ -1134,41 +1128,6 @@ SANDBOX_FAILED_PREFIX = "隔離(bwrap)を用意できないため agy を実行�
 # What is sent to agy to create a conversation tied to the project: `agy acp` itself can only
 # create them in the built-in CLI project (which is the web UI's), so one short headless turn
 # makes the conversation, and ACP loads it.
-CONVERSATION_SEED_TEXT = "これは会話を始めるための準備です。ツールは使わず、「OK」とだけ返してください。"
-
-
-def create_conversation(project_id: str, root: Path, channel_cfg: dict) -> str:
-    """A new agy conversation belonging to `project_id`. Raises RuntimeError."""
-    cmd = [AGY_BIN, "-p", CONVERSATION_SEED_TEXT, "--project", project_id,
-           "--output-format", "stream-json", "--print-timeout", "0"]
-    if channel_cfg.get("model"):
-        cmd += ["--model", channel_cfg["model"]]
-    if channel_cfg.get("effort"):
-        cmd += ["--effort", channel_cfg["effort"]]
-    boxed = _sandboxed(cmd, root, tool_catalog.channel_sandbox(channel_cfg))
-    child = subprocess.Popen(boxed, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, cwd=str(root))
-    try:
-        out, err = child.communicate(timeout=AGY_CREATE_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(child.pid)
-        child.communicate()
-        raise RuntimeError(f"agy did not create a conversation within {AGY_CREATE_TIMEOUT_SEC}s")
-    result = None
-    for line in out.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            result = event.get("result") or {}
-    if child.returncode != 0 or not result or result.get("status") != "SUCCESS" or not result.get("conversation_id"):
-        log.error("creating a conversation failed (exit %s); last stdout:\n%s", child.returncode, _stdout_tail(out))
-        reason = (result or {}).get("error") or err.strip()[-2000:] or f"exit {child.returncode}"
-        raise RuntimeError(f"agy could not create a conversation: {reason}")
-    return result["conversation_id"]
-
-
 def _text_to_section_blocks(text: str, chunk_size: int = 2900) -> list[dict]:
     """Slack section blocks cap out around 3000 chars; split long replies
     into several sections rather than truncating them."""
@@ -1312,10 +1271,10 @@ class ThreadRun:
         self._guard = threading.Lock()
         self._offered = 0               # prompts offered and not yet taken off the queue
         self._closing = False
-        self.agy: "Optional[agy_acp.AcpClient]" = None
-        self.session_id: Optional[str] = None
+        self.backend = agent_registry.get_backend(
+            binary=AGY_BIN, brain_dir=AGY_BRAIN_DIR, create_timeout=AGY_CREATE_TIMEOUT_SEC)
+        self.session = None             # the agent's open conversation (agents.base.AgentSession)
         self.root: Optional[Path] = None
-        self.mcp_names: list = []
         self.outstanding: dict = {}     # token -> prompt text sent and not yet answered
         self.held: list = []            # messages that cannot be passed on yet
         self.held_until = 0.0
@@ -1417,11 +1376,12 @@ class ThreadRun:
             return
         self.segment += 1
         images: list = []
-        mermaid_dir = AGY_BRAIN_DIR / self.conversation_id / "scratch" / "mermaid" / f"{self.id}-{self.segment}"
-        if _stays_inside(mermaid_dir, AGY_BRAIN_DIR):
+        work_dir = self.backend.conversation_dir(self.conversation_id)
+        mermaid_dir = work_dir / "scratch" / "mermaid" / f"{self.id}-{self.segment}" if work_dir else None
+        if mermaid_dir and _stays_inside(mermaid_dir, work_dir):
             shown, images = _extract_and_render_mermaid(raw, mermaid_dir)
         else:
-            log.warning("not rendering mermaid: %s points outside the brain dir", mermaid_dir)
+            log.warning("not rendering mermaid: %s points outside the conversation's work dir", mermaid_dir)
             shown = raw
         text = self._mask(markdown_to_mrkdwn(shown))
         md_groups = None
@@ -1475,58 +1435,38 @@ class ThreadRun:
             text, self.buffer = _safe_split(self.buffer)
         self._post_agent_text(text)
 
-    # --- agy ---
+    # --- the agent ---
     def _setup(self) -> None:
         root = _project_root(self.project_id)
         if root is None or not root.is_dir():
             raise RuntimeError(f"project directory of {self.project_id} not found")
         self.root = root
-        conversation_id = self.given_conversation or self.store.get(self.channel_id, self.thread_key)
-        if not conversation_id:
-            conversation_id = create_conversation(self.project_id, root, self.cfg)
-            self.store.put(self.channel_id, self.thread_key, conversation_id, self.project_id)
-        self.conversation_id = conversation_id
-
-        # relaxed: agy asks nothing. The boundary is the sandbox, which both modes run in.
-        cmd = [AGY_BIN, "acp"] + (["--dangerously-skip-permissions"] if self.relaxed else [])
         servers, problems = self._mcp_servers(root)
         if problems:
             self._post(":warning: MCP の設定の一部を使えません:\n" + "\n".join(f"- {p}" for p in problems))
-        self.mcp_names = [s["name"] for s in servers]
-        log.info("starting agy acp for project=%s conversation=%s", self.project_id, conversation_id)
-        self.agy = agy_acp.AcpClient(self._wrap(cmd, root), cwd=str(root))
-        self.agy.call("initialize", {"protocolVersion": agy_acp.PROTOCOL_VERSION, "clientCapabilities": {
-            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
-        # Loading replays the conversation's history as updates, all before the response: nothing
-        # listens until then, so none of it is posted again.
-        listen = lambda: setattr(self.agy, "listener", lambda *event: self.events.put(event))  # noqa: E731
-        session = self.agy.call("session/load", {"sessionId": conversation_id, "cwd": str(root),
-                                                 "mcpServers": servers}, on_result=listen)
-        self.session_id = conversation_id
-        self.store.put(self.channel_id, self.thread_key, conversation_id, self.project_id)
-        self._set_mode()
-        model_id, problem = agy_acp.resolve_model(session, self.model, self.effort)
-        if problem:
-            raise ModelUnavailable(problem)
-        if model_id:
-            self.agy.call("session/set_model", {"sessionId": self.session_id, "modelId": model_id})
+        spec = OpenSpec(self.project_id, root, self.given_conversation or self.store.get(self.channel_id, self.thread_key),
+                        self._mode(), self.model, self.effort, servers, lambda argv: self._wrap(argv, root))
+        if not spec.conversation_id and self.backend.capabilities.separate_create:
+            spec.conversation_id = self.backend.create_conversation(spec)
+            self.store.put(self.channel_id, self.thread_key, spec.conversation_id, self.project_id)
+        self.conversation_id = spec.conversation_id
+        log.info("starting %s for project=%s conversation=%s", self.backend.name, self.project_id, self.conversation_id)
+        self.session = self.backend.open(spec, lambda event: self.events.put(("agent", event)))
+        self.conversation_id = self.session.conversation_id
+        self.store.put(self.channel_id, self.thread_key, self.conversation_id, self.project_id)
         # before the first prompt: what is there now is not something this run made
-        self.snapshot = file_snapshot.Snapshot(_upload_roots(self.project_id, conversation_id),
+        self.snapshot = file_snapshot.Snapshot(_upload_roots(self.project_id, self.conversation_id),
                                                UPLOADABLE_EXTS, UPLOAD_MAX_BYTES)
 
     # what a check after a restart (CheckRun) does differently
     def _mcp_servers(self, root: Path) -> "tuple[list, list[str]]":
-        return agy_acp.load_mcp_servers(root)
+        return self.backend.load_mcp_servers(root)
 
     def _wrap(self, cmd: list, root: Path) -> list:
         return _sandboxed(cmd, root, tool_catalog.channel_sandbox(self.cfg))
 
-    def _set_mode(self) -> None:
-        if not self.relaxed:
-            try:
-                self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "accept-edits"})
-            except agy_acp.AcpError as exc:     # stays in the mode that asks more
-                log.warning("session/set_mode accept-edits failed: %s", exc)
+    def _mode(self) -> str:
+        return MODE_ALLOW_ALL if self.relaxed else MODE_ACCEPT_EDITS
 
     def _mark_begin(self) -> None:
         with self._guard:
@@ -1536,19 +1476,16 @@ class ThreadRun:
     def _mark_end(self) -> None:
         self.store.end_run(self.channel_id, self.thread_key)
 
-    def _record(self, call_id: Optional[str], tool_call: dict, status: str, force: bool = False) -> None:
+    def _record(self, call_id: Optional[str], describe: str, status: str, force: bool = False) -> None:
         """Keeps what the agent does, to tell it after a restart without asking the agent."""
         if not call_id or SHUTTING_DOWN.is_set():
             return      # what agy says while being stopped is not how the operation ended
-        describe = ""
-        if tool_call.get("name"):
-            describe = self._mask(agy_acp.describe_permission(tool_call, self.mcp_names)[1])
+        describe = self._mask(describe) if describe else ""
         self.store.record_op(self.channel_id, self.thread_key, call_id, describe, status, force)
 
     def _send_prompt(self, text: str) -> None:
         token = uuid.uuid4().hex
-        self.agy.request("session/prompt", {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
-                         lambda result, error: self.events.put(("prompt_done", token, result, error)))
+        self.session.send(text, lambda result: self.events.put(("prompt_done", token, result)))
         self.outstanding[token] = text
         self.stopped = False
 
@@ -1569,23 +1506,22 @@ class ThreadRun:
             text, self.held = "\n\n".join(self.held), []
             self._send_prompt(text)
 
-    def _on_prompt_done(self, token: str, result: Optional[dict], error: Optional[dict]) -> None:
+    def _on_prompt_done(self, token: str, result: PromptResult) -> None:
         text = self.outstanding.pop(token, None)
         if text is None:
             return
-        if not self.outstanding and not (error and agy_acp.BUSY_ERROR_TEXT in agy_acp.error_message(error)):
+        if not self.outstanding and not (result.error and result.busy):
             self._expire_questions(":information_source: ターンが終わったため、この確認は無効です")
-        if error is not None:
-            message = agy_acp.error_message(error)
-            if agy_acp.BUSY_ERROR_TEXT in message:     # sent just as a question arrived
+        if result.error is not None:
+            if result.busy:     # sent just as a question arrived
                 self.held.append(text)
                 self.held_until = time.monotonic() + HELD_RETRY_SEC
                 return
-            log.error("session/prompt failed: %s", message)
+            log.error("session/prompt failed: %s", result.error)
             self._flush()
-            self._report_problem(_agy_failure_text(message, self.model, self.conversation_id), message)
+            self._report_problem(_agy_failure_text(result.error, self.model, self.conversation_id), result.error)
             return
-        reason = (result or {}).get("stopReason")
+        reason = result.stop_reason
         log.info("prompt ended: stopReason=%s still running=%d", reason, len(self.outstanding))
         if self.outstanding:
             return      # superseded by a follow-up message, which carries the work on
@@ -1594,65 +1530,49 @@ class ThreadRun:
             self._report_problem(f":warning: agy のターンが途中で終わりました（{reason}）。「続けて」と返信すると続けられます。",
                                  str(reason))
 
-    def _on_update(self, session_id: str, update: dict) -> None:
-        if session_id != self.session_id:
-            return
-        kind = update.get("sessionUpdate")
-        if kind == "agent_message_chunk":
-            text = (update.get("content") or {}).get("text") or ""
-            if not text:
-                return
-            if self.paragraph_break and self.buffer and not self.buffer.endswith("\n"):
-                self.buffer += "\n\n"
-            self.paragraph_break = False
-            self.buffer += text
-            self.last_chunk = time.monotonic()
-            self.denied_note = None
-        elif kind in ("tool_call", "tool_call_update"):
-            self.paragraph_break = True
-            call_id, status = update.get("toolCallId"), update.get("status")
-            self._record(call_id, update, run_log.completed_status(update.get("rawOutput")) if status == "completed"
-                         else run_log.FAILED if status == "failed" else run_log.STARTED)
-            if status == "failed" and call_id not in self.denied_calls:
-                output = update.get("rawOutput")
-                reason = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else ""
-                if update.get("name") == "read_file" and reason.strip() == "file does not exist":
-                    log.info("agy tried to read a file that is not there: %s", self._mask(str(update.get("title"))))
-                    return      # looking around, not something that went wrong
-                if self.stopped and "deny rule" not in reason.lower():
-                    return      # cut off by the stop: not something that went wrong
-                self.failures[call_id] = (update, reason.split("\nDo not attempt to circumvent")[0].strip()[:500])
-            elif status == "completed":
-                command = (update.get("rawInput") or {}).get("CommandLine")
-                for key, (failed, _) in list(self.failures.items()):
-                    if key == call_id or (command and (failed.get("rawInput") or {}).get("CommandLine") == command):
-                        del self.failures[key]      # the same command got through later
+    def _on_text(self, text: str) -> None:
+        if self.paragraph_break and self.buffer and not self.buffer.endswith("\n"):
+            self.buffer += "\n\n"
+        self.paragraph_break = False
+        self.buffer += text
+        self.last_chunk = time.monotonic()
+        self.denied_note = None
 
-    def _answer(self, rpc_id, option: Optional[str]) -> None:
-        outcome = {"outcome": "selected", "optionId": option} if option else {"outcome": "cancelled"}
-        self.agy.respond(rpc_id, {"outcome": outcome})
+    def _on_tool(self, event: ToolEvent) -> None:
+        self.paragraph_break = True
+        call_id = event.call_id
+        self._record(call_id, event.describe, run_log.completed_status(event.output) if event.state == "completed"
+                     else run_log.FAILED if event.state == "failed" else run_log.STARTED)
+        if event.state == "failed" and call_id not in self.denied_calls:
+            if event.benign:
+                log.info("the agent tried to read a file that is not there: %s", self._mask(event.describe))
+                return      # looking around, not something that went wrong
+            if self.stopped and not event.blocked:
+                return      # cut off by the stop: not something that went wrong
+            self.failures[call_id] = (event, event.reason)
+        elif event.state == "completed":
+            for key, (failed, _) in list(self.failures.items()):
+                if key == call_id or (event.command and failed.command == event.command):
+                    del self.failures[key]      # the same command got through later
 
-    def _on_request(self, rpc_id, method: str, params: dict) -> None:
-        if method != "session/request_permission":
-            log.warning("agy asked for %s, which the bridge does not support", method)
-            self.agy.respond(rpc_id, error={"code": -32601, "message": "not supported"})
+    def _answer(self, permission: Permission, decision: str) -> None:
+        self.session.answer(permission, decision)
+
+    def _on_permission(self, permission: Permission) -> None:
+        if not permission.session_matches or self.stop_deadline is not None:
+            self._answer(permission, CANCEL)
             return
-        tool_call, options = params.get("toolCall") or {}, params.get("options") or []
-        allow, reject = agy_acp.option_id(options, "allow_once"), agy_acp.option_id(options, "reject_once")
-        if params.get("sessionId") != self.session_id or self.stop_deadline is not None:
-            self._answer(rpc_id, None)
-            return
-        if not allow or not reject:
-            log.error("permission request without allow_once/reject_once: %r", options)
-            self._answer(rpc_id, None)
+        if not permission.can_allow or not permission.can_reject:
+            log.error("permission request without an allow and a reject option")
+            self._answer(permission, CANCEL)
             self._flush()
             self._post(":x: agy の許可の確認の形が想定と違うため、許可せずに取り消しました。運用担当に知らせてください。")
             return
-        entry, describe, detail = agy_acp.describe_permission(tool_call, self.mcp_names)
-        call_id = tool_call.get("toolCallId")
+        entry, describe, detail = permission.remember_key, permission.describe, permission.detail
+        call_id = permission.call_id
         if entry and self.store.has_grant(self.conversation_id, entry):
             log.info("allowed by a grant of this conversation: %r", entry)
-            self._answer(rpc_id, allow)
+            self._answer(permission, ALLOW)
             return
         refused = bool(entry) and entry in _USER_DENIED.get(self.conversation_id, set())
         shown = _slack_escape(self._mask(f"`{describe}`" if "\n" not in describe else f"```{describe}```"))
@@ -1660,8 +1580,8 @@ class ThreadRun:
             asked = _REFUSAL_ASKED.setdefault(self.conversation_id, set())
             if entry in asked:
                 self.denied_calls.add(call_id)
-                self._record(call_id, tool_call, run_log.DENIED, force=True)
-                self._answer(rpc_id, reject)
+                self._record(call_id, describe, run_log.DENIED, force=True)
+                self._answer(permission, REJECT)
                 self._flush()
                 self.denied_note = shown
                 self._post(f":no_entry_sign: 先ほどあなたが拒否したため、自動で拒否しました: {shown}")
@@ -1679,13 +1599,13 @@ class ThreadRun:
         if ts is None:              # nobody can answer it: refuse
             self.denied_calls.add(call_id)
             self.denied_note = shown
-            self._record(call_id, tool_call, run_log.DENIED, force=True)
-            self._answer(rpc_id, reject)
+            self._record(call_id, describe, run_log.DENIED, force=True)
+            self._answer(permission, REJECT)
             self._post(f":x: 許可の確認を Slack に出せなかったため、拒否しました: {shown[:500]}")
             return
-        self.pending[request_id] = {"rpc": rpc_id, "allow": allow, "reject": reject, "entry": entry,
-                                    "shown": shown, "text": text, "ts": ts, "call": call_id}
-        self._record(call_id, tool_call, run_log.WAITING, force=True)
+        self.pending[request_id] = {"permission": permission, "entry": entry, "shown": shown, "text": text,
+                                    "ts": ts, "call": call_id, "describe": describe}
+        self._record(call_id, describe, run_log.WAITING, force=True)
         self._retire_notice()       # the question has its own stop button
 
     def _on_decision(self, request_id: str, choice: str) -> None:
@@ -1697,15 +1617,15 @@ class ThreadRun:
             _remember_user_denial(self.conversation_id, [entry])
             self.denied_calls.add(question["call"])
             self.denied_note = shown
-            self._record(question["call"], {}, run_log.DENIED, force=True)
-            self._answer(question["rpc"], question["reject"])
+            self._record(question["call"], "", run_log.DENIED, force=True)
+            self._answer(question["permission"], REJECT)
             outcome = ":no_entry_sign: 拒否しました"
         else:
             _forget_user_denial(self.conversation_id, [entry])
             if choice == "conversation" and entry:
                 self.store.add_grant(self.conversation_id, entry)
-            self._record(question["call"], {}, run_log.STARTED, force=True)
-            self._answer(question["rpc"], question["allow"])
+            self._record(question["call"], "", run_log.STARTED, force=True)
+            self._answer(question["permission"], ALLOW)
             outcome = ":white_check_mark: " + ("この会話では許可しました" if choice == "conversation" and entry
                                                else "今回だけ許可しました")
         log.info("permission %s: %r", choice, entry or shown)
@@ -1725,7 +1645,7 @@ class ThreadRun:
         log.info("stop requested for conversation=%s", self.conversation_id)
         for question in self.pending.values():
             self.denied_calls.add(question["call"])
-            self._answer(question["rpc"], None)
+            self._answer(question["permission"], CANCEL)
         self._expire_questions(":octagonal_sign: 停止したため取り消しました")
         self.denied_note = None
         if self.held:
@@ -1735,7 +1655,7 @@ class ThreadRun:
             self._post(":information_source: 渡す前だったメッセージは、agy に渡していません。必要なら送り直してください。")
         self.stop_deadline = time.monotonic() + CANCEL_GRACE_SEC
         self.stopped = True
-        self.agy.notify("session/cancel", {"sessionId": self.session_id})
+        self.session.cancel()
         self._flush()               # what the agent had said so far goes above the post about the stop
         asked = ":octagonal_sign: 停止を指示しました。"
         if self.notice_ts and not self.posted_since_notice and self._update(self.notice_ts, asked):
@@ -1764,21 +1684,27 @@ class ThreadRun:
                 self._offered -= 1
             self.first_handled = True
             self._on_message(*args)
-        elif kind == "update":
-            self._on_update(*args)
-        elif kind == "request":
-            self._on_request(*args)
+        elif kind == "agent":
+            self._on_agent_event(*args)
         elif kind == "prompt_done":
             self._on_prompt_done(*args)
         elif kind == "decision":
             self._on_decision(*args)
         elif kind == "stop":
             self._on_stop()
-        elif kind == "closed":
+
+    def _on_agent_event(self, event) -> None:
+        if isinstance(event, TextEvent):
+            self._on_text(event.text)
+        elif isinstance(event, ToolEvent):
+            self._on_tool(event)
+        elif isinstance(event, Permission):
+            self._on_permission(event)
+        elif isinstance(event, Closed):
             with self._guard:
                 waiting = self._offered
             if self.outstanding or self.held or waiting:
-                raise agy_acp.AcpError(f"agy acp が終了しました: {self.agy.stderr_tail()}")
+                raise AgentError(f"agy acp が終了しました: {self.session.stderr_tail()}")
 
     def _tick(self) -> None:
         now = time.monotonic()
@@ -1791,7 +1717,7 @@ class ThreadRun:
                 self._flush()
                 self._post(":x: agy が停止に応答しないため、強制終了しました。")
                 self.reported = True
-                self.agy.kill()
+                self.session.kill()
                 self.outstanding, self.held = {}, []
                 return
         self._release_held(now)
@@ -1847,10 +1773,9 @@ class ThreadRun:
     def _report_failures(self) -> None:
         if self.failures:
             lines, blocked = [], []
-            for tool_call, reason in self.failures.values():
-                _, describe, _ = agy_acp.describe_permission(tool_call, self.mcp_names)
-                (blocked if "deny rule" in reason.lower() else lines).append(
-                    f"- `{describe}`" + (f" — {reason}" if reason else ""))
+            for event, reason in self.failures.values():
+                (blocked if event.blocked else lines).append(
+                    f"- `{event.describe or '?'}`" + (f" — {reason}" if reason else ""))
             if blocked:
                 self._post(self._mask(":no_entry_sign: 次の操作は拒否ルール（`permissions.deny`）で禁止されているため"
                                       "実行できません:\n" + "\n".join(dict.fromkeys(blocked))))
@@ -1891,7 +1816,7 @@ class ThreadRun:
         self.reported = True
 
     def _fail(self, exc: Exception) -> None:
-        if SHUTTING_DOWN.wait(SHUTDOWN_SETTLE_SEC if isinstance(exc, agy_acp.AcpError) else 0):
+        if SHUTTING_DOWN.wait(SHUTDOWN_SETTLE_SEC if isinstance(exc, AgentError) else 0):
             return
         try:
             self._flush()
@@ -1915,8 +1840,8 @@ class ThreadRun:
         with self._guard:
             self._closing = True
         try:
-            if self.agy:
-                self.agy.close()
+            if self.session:
+                self.session.close()
         except Exception:
             log.exception("could not close agy")
         if not SHUTTING_DOWN.is_set():
@@ -1961,9 +1886,8 @@ class CheckRun(ThreadRun):
     def _wrap(self, cmd: list, root: Path) -> list:
         return _sandboxed(cmd, root, tool_catalog.channel_sandbox(self.cfg), read_only=True)
 
-    def _set_mode(self) -> None:
-        # a conversation may carry the mode its last run set; without "default" there is no check
-        self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "default"})
+    def _mode(self) -> str:
+        return MODE_ASK         # a conversation may carry the mode its last run set: without asking there is no check
 
     def _mark_begin(self) -> None:
         pass                        # not a run to resume: the interruption record covers a restart
@@ -1971,22 +1895,19 @@ class CheckRun(ThreadRun):
     def _mark_end(self) -> None:
         pass
 
-    def _record(self, call_id, tool_call, status, force=False) -> None:
+    def _record(self, call_id, describe, status, force=False) -> None:
         pass
 
-    def _on_request(self, rpc_id, method: str, params: dict) -> None:
-        if (method == "session/request_permission" and params.get("sessionId") == self.session_id
-                and self.stop_deadline is None):
-            tool_call = params.get("toolCall") or {}
-            reject = agy_acp.option_id(params.get("options") or [], "reject_once")
-            entry, describe, _ = agy_acp.describe_permission(tool_call, self.mcp_names)
-            if reject and not (entry and self.store.has_grant(self.conversation_id, entry)):
-                log.info("refused during a check after a restart: %r", self._mask(entry or describe))
-                self.denied_calls.add(tool_call.get("toolCallId"))
+    def _on_permission(self, permission: Permission) -> None:
+        if permission.session_matches and self.stop_deadline is None and permission.can_reject:
+            key = permission.remember_key
+            if not (key and self.store.has_grant(self.conversation_id, key)):
+                log.info("refused during a check after a restart: %r", self._mask(key or permission.describe))
+                self.denied_calls.add(permission.call_id)
                 self.refused = True
-                self._answer(rpc_id, reject)
+                self._answer(permission, REJECT)
                 return
-        super()._on_request(rpc_id, method, params)
+        super()._on_permission(permission)
 
     def _flush(self, final: bool = True) -> None:
         """Nothing is posted along the way: _finish_report posts the report."""
@@ -1995,8 +1916,8 @@ class CheckRun(ThreadRun):
         pass                        # the report is two lines for someone who asked for nothing
 
     def _report_failures(self) -> None:
-        for tool_call, reason in self.failures.values():
-            log.info("failed during a check after a restart: %s", self._mask(f"{tool_call.get('rawInput')} {reason}"))
+        for event, reason in self.failures.values():
+            log.info("failed during a check after a restart: %s", self._mask(f"{event.describe} {reason}"))
         self.failures = {}
 
     def _report_problem(self, text: str, error: str) -> None:
@@ -2034,9 +1955,8 @@ class InvestigateRun(ThreadRun):
     def give(self, prompt: str) -> None:
         ThreadRun.offer(self, prompt)
 
-    def _set_mode(self) -> None:
-        # without "default" file edits could pass unasked: no investigation then
-        self.agy.call("session/set_mode", {"sessionId": self.session_id, "modeId": "default"})
+    def _mode(self) -> str:
+        return MODE_ASK         # otherwise file edits could pass unasked: no investigation then
 
     def _mark_begin(self) -> None:
         pass                        # the interruption record covers a restart
@@ -2059,10 +1979,6 @@ class InvestigateRun(ThreadRun):
     def _finish_report(self) -> None:
         super()._finish_report()
         self.ok = not (self.problem or self.stopped or self.denied_note)
-
-
-class ModelUnavailable(RuntimeError):
-    """The channel's model / effort cannot be set: do not silently use another one."""
 
 
 class Runs:
