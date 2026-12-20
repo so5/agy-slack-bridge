@@ -38,9 +38,9 @@ def config_problem(cfg: dict, require_owner: bool = True) -> "str | None":
 
 
 def refusal(client, channel_id: str, actor: "str | None", *, owner: str, self_id: str,
-            allowed_bots=(), require_actor: bool = True) -> "str | None":
+            allowed_bots=(), require_actor: bool = True, actor_ok: "bool | None" = None) -> "str | None":
     """反応してはいけない理由。反応してよければ None。`require_actor=False` は、指示した人のいない投稿。"""
-    if require_actor and actor != owner:
+    if require_actor and not (actor == owner if actor_ok is None else actor_ok):
         return f"owner ではない利用者の操作です: {actor!r}"
     try:
         channel = client.conversations_info(channel=channel_id)["channel"]

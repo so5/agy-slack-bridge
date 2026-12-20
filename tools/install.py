@@ -61,7 +61,7 @@ settings.json には、インストール先と設定ディレクトリを agy �
 Slack から登録するためのコード(`/agy-setup claim <コード>`)を表示します。
 
 インストール先のレイアウトはリポジトリと同じです:
-    <prefix>/bridge.py, requirements*.txt, config.example.yaml, env.example
+    <prefix>/bridge.py, policy.py, requirements*.txt, config.example.yaml, env.example
     <prefix>/release.json        (入れた版)
     <prefix>/tools/              (setup_agy_project.py, google_sa_mcp_setup.py ...。chef/ は写さない)
     <prefix>/agents/             (エージェントの層。docs/m4-design.md)
@@ -98,7 +98,7 @@ DEFAULT_PREFIX = Path("~/.local/share/agy-slack-bridge").expanduser()
 DEFAULT_CONFIG_DIR = Path("~/.config/agy-slack-bridge").expanduser()
 
 # リポジトリ直下から、そのままコピーするファイル。
-ROOT_FILES = ["bridge.py", "requirements.txt", "requirements-gdrive.txt",
+ROOT_FILES = ["bridge.py", "policy.py", "requirements.txt", "requirements-gdrive.txt",
               "config.example.yaml", "env.example", "slack-app-manifest.yaml", "LICENSE"]
 # ディレクトリごと同期するもの(インストール先に残った古いファイルは消す)。
 SYNC_DIRS = ["tools", "agents"]

@@ -138,3 +138,45 @@ def test_the_bridge_runs_a_thread_on_a_backend_that_is_not_agy(world, monkeypatc
     assert world.slack.buttons("perm_once", 1) is None and world.slack.buttons("perm_conversation", 1) is None
     assert OtherBackend.opened[1][0].conversation_id == "other-conv-1"
     assert OtherBackend.opened[1][1].decisions == [ALLOW]
+
+
+# --- ChannelPolicy, and the agent a thread keeps ----------------------------------------------------
+
+def test_channel_settings_beyond_m4_are_refused_with_a_reason():
+    ok = {"project": "p1"}
+    assert bridge._channel_problem(ok) is None and bridge._channel_problem({**ok, "agent": "agy", "auth": "login",
+                                                                          "kind": "home"}) is None
+    for setting, text in (({"agent": "codex"}, "agent"), ({"auth": "api_key"}, "auth"), ({"kind": "shared"}, "kind"),
+                          ({"instructors": ["U1"]}, "instructors"), ({"approvers": ["U1"]}, "approvers")):
+        assert text in bridge._channel_problem({**ok, **setting})
+
+
+def test_only_the_owner_instructs_and_approves():
+    channel = bridge.policy.ChannelPolicy.from_entry({"project": "p1"})
+    assert channel.may(bridge.policy.APPROVE, "U0OWNER", "U0OWNER") and channel.may(bridge.policy.INSTRUCT, "U0OWNER", "U0OWNER")
+    assert not channel.may(bridge.policy.APPROVE, "U0OTHER", "U0OWNER")
+
+
+def test_a_thread_records_its_agent_and_old_databases_get_the_column(tmp_path):
+    import sqlite3
+    old = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(old)
+    db.execute("CREATE TABLE threads (channel_id TEXT NOT NULL, thread_ts TEXT NOT NULL, conversation_id TEXT NOT NULL, "
+               "project_id TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')), "
+               "PRIMARY KEY (channel_id, thread_ts))")
+    db.execute("INSERT INTO threads (channel_id, thread_ts, conversation_id, project_id) VALUES ('C1', '1.0', 'c', 'p')")
+    db.commit()
+    db.close()
+    store = bridge.ThreadStore(old)
+    assert store.get_agent("C1", "1.0") == "agy" and store.get_agent("C1", "9.0") is None
+    store.put("C1", "2.0", "c2", "p", "other")
+    assert store.get_agent("C1", "2.0") == "other"
+
+
+def test_a_thread_goes_on_with_the_agent_that_started_it(world, monkeypatch):
+    seen = []
+    real = bridge.agent_registry.get_backend
+    monkeypatch.setattr(bridge.agent_registry, "get_backend", lambda name="agy", **k: (seen.append(name), real("agy", **k))[1])
+    thread = world.start("hi")
+    world.finished(thread)
+    assert world.store.get_agent("C1", thread) == "agy" and seen == ["agy"]

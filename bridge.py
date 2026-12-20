@@ -52,6 +52,7 @@ import sandbox  # noqa: E402
 import run_log  # noqa: E402
 import setup_slack  # noqa: E402
 import tool_catalog  # noqa: E402
+import policy  # noqa: E402
 from agents import registry as agent_registry  # noqa: E402
 from agents.base import (ALLOW, CANCEL, MODE_ACCEPT_EDITS, MODE_ALLOW_ALL, MODE_ASK, REJECT,  # noqa: E402
                          AgentError, Closed, ModelUnavailable, OpenSpec, Permission, PromptResult, TextEvent,
@@ -474,6 +475,9 @@ def _channel_problem(entry: dict) -> Optional[str]:
     mode = entry.get("permission_mode", "ask")
     if mode not in PERMISSION_MODES:
         return f"permission_mode は {' か '.join(PERMISSION_MODES)} です: {mode!r}"
+    problem = policy.ChannelPolicy.problem(entry)
+    if problem:
+        return problem
     if entry.get("project") == WEB_UI_PROJECT:
         return f"project に {WEB_UI_PROJECT} は使えません（agy の Web UI 専用です）。agy のプロジェクトを指定してください"
     tools = entry.get("tools")
@@ -535,6 +539,7 @@ class ThreadStore:
                 conversation_id TEXT NOT NULL,
                 project_id TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                agent TEXT NOT NULL DEFAULT 'agy',
                 PRIMARY KEY (channel_id, thread_ts)
             )""",
             """CREATE TABLE IF NOT EXISTS conversation_grants (
@@ -596,6 +601,8 @@ class ThreadStore:
             )""",
         ):
             self._conn.execute(ddl)
+        if "agent" not in [r[1] for r in self._conn.execute("PRAGMA table_info(threads)")]:
+            self._conn.execute("ALTER TABLE threads ADD COLUMN agent TEXT NOT NULL DEFAULT 'agy'")
         if "requests" not in [r[1] for r in self._conn.execute("PRAGMA table_info(interruptions)")]:
             self._conn.execute("ALTER TABLE interruptions ADD COLUMN requests TEXT NOT NULL DEFAULT '[]'")
         self._conn.commit()
@@ -614,15 +621,21 @@ class ThreadStore:
                           (channel_id, thread_ts))
         return rows[0][0] if rows else None
 
-    def put(self, channel_id: str, thread_ts: str, conversation_id: str, project_id: str) -> None:
+    def get_agent(self, channel_id: str, thread_ts: str) -> Optional[str]:
+        """The agent that started this thread's conversation (None: not a thread of ours yet)."""
+        rows = self._read("SELECT agent FROM threads WHERE channel_id=? AND thread_ts=?", (channel_id, thread_ts))
+        return rows[0][0] if rows else None
+
+    def put(self, channel_id: str, thread_ts: str, conversation_id: str, project_id: str,
+            agent: str = agent_registry.DEFAULT) -> None:
         self._write(
-            """INSERT INTO threads (channel_id, thread_ts, conversation_id, project_id, updated_at)
-               VALUES (?, ?, ?, ?, datetime('now'))
+            """INSERT INTO threads (channel_id, thread_ts, conversation_id, project_id, agent, updated_at)
+               VALUES (?, ?, ?, ?, ?, datetime('now'))
                ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
                  conversation_id=excluded.conversation_id,
                  project_id=excluded.project_id,
                  updated_at=excluded.updated_at""",
-            (channel_id, thread_ts, conversation_id, project_id))
+            (channel_id, thread_ts, conversation_id, project_id, agent))
 
     def add_grant(self, conversation_id: str, entry: str) -> None:
         self._write("INSERT OR IGNORE INTO conversation_grants (conversation_id, entry) VALUES (?, ?)",
@@ -1271,8 +1284,10 @@ class ThreadRun:
         self._guard = threading.Lock()
         self._offered = 0               # prompts offered and not yet taken off the queue
         self._closing = False
+        # a thread goes on with the agent that started it, even if the channel's setting changed since
+        self.agent = store.get_agent(channel_id, thread_key) or policy.ChannelPolicy.from_entry(channel_cfg).agent
         self.backend = agent_registry.get_backend(
-            binary=AGY_BIN, brain_dir=AGY_BRAIN_DIR, create_timeout=AGY_CREATE_TIMEOUT_SEC)
+            self.agent, binary=AGY_BIN, brain_dir=AGY_BRAIN_DIR, create_timeout=AGY_CREATE_TIMEOUT_SEC)
         self.session = None             # the agent's open conversation (agents.base.AgentSession)
         self.root: Optional[Path] = None
         self.outstanding: dict = {}     # token -> prompt text sent and not yet answered
@@ -1448,12 +1463,12 @@ class ThreadRun:
                         self._mode(), self.model, self.effort, servers, lambda argv: self._wrap(argv, root))
         if not spec.conversation_id and self.backend.capabilities.separate_create:
             spec.conversation_id = self.backend.create_conversation(spec)
-            self.store.put(self.channel_id, self.thread_key, spec.conversation_id, self.project_id)
+            self.store.put(self.channel_id, self.thread_key, spec.conversation_id, self.project_id, self.agent)
         self.conversation_id = spec.conversation_id
         log.info("starting %s for project=%s conversation=%s", self.backend.name, self.project_id, self.conversation_id)
         self.session = self.backend.open(spec, lambda event: self.events.put(("agent", event)))
         self.conversation_id = self.session.conversation_id
-        self.store.put(self.channel_id, self.thread_key, self.conversation_id, self.project_id)
+        self.store.put(self.channel_id, self.thread_key, self.conversation_id, self.project_id, self.agent)
         # before the first prompt: what is there now is not something this run made
         self.snapshot = file_snapshot.Snapshot(_upload_roots(self.project_id, self.conversation_id),
                                                UPLOADABLE_EXTS, UPLOAD_MAX_BYTES)
@@ -2095,12 +2110,14 @@ class Bridge:
             self.apply_config(cfg, channel_map)
             log.info("config.yaml reloaded: %d channels", len(self.channel_map))
 
-    def allowed(self, channel_id: str, actor: Optional[str], what: str, require_actor: bool = True) -> bool:
+    def allowed(self, channel_id: str, actor: Optional[str], what: str, require_actor: bool = True,
+                role: str = policy.INSTRUCT) -> bool:
         if not self.owner:
             log.warning("not reacting to %s in %s: no owner yet (claim the bridge first)", what, channel_id)
             return False
+        actor_ok = policy.ChannelPolicy.from_entry(self.channel_map.get(channel_id)).may(role, actor, self.owner)
         reason = access.refusal(self.client, channel_id, actor, owner=self.owner, self_id=self.self_user_id,
-                                allowed_bots=self.allowed_bots, require_actor=require_actor)
+                                allowed_bots=self.allowed_bots, require_actor=require_actor, actor_ok=actor_ok)
         if reason:
             log.warning("not reacting to %s in %s: %s", what, channel_id, reason)
         return reason is None
@@ -2233,7 +2250,7 @@ class Bridge:
         if channel_id not in self.channel_map:
             return
         clicker = (body.get("user") or {}).get("id")
-        if not self.allowed(channel_id, clicker, "a button"):
+        if not self.allowed(channel_id, clicker, "a button", role=policy.APPROVE):
             return
         try:
             value = json.loads(body["actions"][0]["value"])
