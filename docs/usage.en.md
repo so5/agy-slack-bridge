@@ -99,6 +99,7 @@ where permissions are stored is in [permissions.en.md](permissions.en.md).
   that merely asking for a list of files does not send their content to Slack. Files that were already there and are
   unchanged, and anything beyond the 5, are not attached: a "<name> を添付" (attach) button appears under the reply (a
   menu from 4 files on).
+  - The agent is told so by the shared rule (`tools/tool-usage-rules.md`): saving a file is enough, the bridge attaches it. Asked to "show the file", it saves it and says it will be attached.
   - This compares against a record (content hashes of the files of the uploadable types) taken before agy gets the
     request; the wording of the request is not interpreted. What cannot be recorded (inside `.git`, `node_modules`,
     `.venv` and the like, or when there are very many files) get a button. A file under a new name is attached as

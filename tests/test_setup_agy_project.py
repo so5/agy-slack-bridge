@@ -1119,3 +1119,14 @@ def test_the_core_sets_a_project_up_without_asking_for_text_or_printing(env, cap
 def test_the_core_never_reads_from_the_terminal():
     source = Path(setup_core.__file__).read_text(encoding="utf-8")
     assert not re.search(r"\binput\(|getpass|sys\.exit|(?<![\w.])print\(", source)
+
+
+def test_the_shared_rule_tells_the_agent_that_a_saved_file_is_attached_and_agrees_with_the_bridge():
+    import bridge
+    rule = (Path(__file__).resolve().parent.parent / "tools" / "tool-usage-rules.md").read_text(encoding="utf-8")
+    usage = (Path(__file__).resolve().parent.parent / "docs" / "usage.md").read_text(encoding="utf-8")
+    assert "自動で Slack の返信に添付" in rule and "「できません」と答えずに" in rule
+    assert "新しい名前で保存し直して" in rule and "同じ名前で中身が" in rule
+    assert f"{bridge.UPLOAD_MAX_BYTES // (1024 * 1024)}MB" in rule and f"{bridge.UPLOAD_AUTO_MAX} 件" in rule
+    assert f"{bridge.UPLOAD_MAX_BYTES // (1024 * 1024)}MB" in usage and f"{bridge.UPLOAD_AUTO_MAX} 件" in usage
+    assert "新しく作られた・中身が変わったファイルだけ" in usage and "新しく作られたか、中身が変わった" in rule
