@@ -740,6 +740,35 @@ def test_an_investigation_cut_off_by_a_restart_only_brings_the_buttons_back(worl
     assert world.store.interruptions()[0]["ops"] == record["ops"]
 
 
+def _forward_event(**extra):
+    att = {"is_share": True, "is_msg_unfurl": True, "author_name": "Taro", "from_url": "https://x.slack.com/archives/C1/p1",
+           "text": "仕様はこちら\n2行目", "message_blocks": [{}],
+           "files": [{"name": "spec.pdf", "url_private": "https://files.slack.com/spec.pdf"}], **extra}
+    return {"text": "読んで", "attachments": [{"title": "a link", "text": "unfurl body"}, att]}
+
+
+def test_a_forwarded_message_brings_its_files_and_quoted_text(world, monkeypatch, caplog):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "x")
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", lambda req, timeout: io.BytesIO(b"pdf"))
+    note, notice = bridge._save_slack_attachments(_forward_event(), "p1", "2.0")
+    assert notice is None
+    assert "転送された添付" in note and "inbox/2.0/spec.pdf" in note
+    assert (world.root / "inbox/2.0/spec.pdf").read_bytes() == b"pdf"
+    assert "> 仕様はこちら\n> 2行目" in note and "Taro" in note and "https://x.slack.com/archives/C1/p1" in note
+    assert "unfurl body" not in note
+    with caplog.at_level("INFO"):
+        bridge._log_event_shape({**_forward_event(), "files": []})
+    assert "attachments=2" in caplog.text and "message_blocks" in caplog.text and "仕様はこちら" not in caplog.text
+
+
+def test_a_plain_link_unfurl_is_ignored_and_a_broken_forward_is_reported():
+    assert bridge._save_slack_attachments({"attachments": [{"title": "t", "text": "x"}]}, "p1", "3.0") == (None, None)
+    note, notice = bridge._save_slack_attachments({"attachments": ["odd", {"is_share": True, "text": "t", "files": "x"}]},
+                                                  "p1", "3.0")
+    assert "転送されたメッセージ" in note and "読み取れませんでした" in notice
+    assert bridge._save_slack_attachments({"attachments": "odd"}, "p1", "3.0")[1]
+
+
 def test_attachments_as_received_and_agent_files_are_not_sent_back(world, monkeypatch):
     class Response(io.BytesIO):
         pass

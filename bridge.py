@@ -945,6 +945,52 @@ def _stays_inside(path: Path, root: Path) -> bool:
     return base in real.parents
 
 
+FORWARD_QUOTE_MAX_CHARS = 4000
+
+
+def _forwarded(event: dict) -> "tuple[list[dict], list[str], int]":
+    """What a forwarded Slack message carries: (its files, quotes of its text, number of entries
+    that could not be read). A forward arrives as event["attachments"][i] with is_share (or
+    message_blocks) set and the original's files/text inside; a link unfurl is in the same list but
+    is not a forward, and is ignored. An entry that has files but looks like neither is still taken."""
+    raw = event.get("attachments")
+    if not raw:
+        return [], [], 0
+    if not isinstance(raw, list):
+        return [], [], 1
+    files, quotes, unreadable = [], [], 0
+    for att in raw:
+        if not isinstance(att, dict):
+            unreadable += 1
+            continue
+        att_files = att.get("files")
+        if att_files is not None and not isinstance(att_files, list):
+            unreadable += 1
+            att_files = None
+        is_forward = bool(att.get("is_share") or att.get("message_blocks") or att_files)
+        if not is_forward:
+            continue
+        files.extend(f for f in (att_files or []) if isinstance(f, dict))
+        body = att.get("text") or att.get("fallback") or ""
+        if isinstance(body, str) and body.strip():
+            who = att.get("author_name") or att.get("author_subname") or ""
+            link = att.get("from_url") or att.get("original_url") or ""
+            head = "転送されたメッセージ" + (f"（投稿者: {who}）" if who else "") + (f" {link}" if link else "")
+            body = body.strip()[:FORWARD_QUOTE_MAX_CHARS]
+            quotes.append(head + ":\n" + "\n".join("> " + line for line in body.splitlines()))
+    return files, quotes, unreadable
+
+
+def _log_event_shape(event: dict) -> None:
+    """Keys and counts only - never text, tokens or URLs - so a format difference can be traced later."""
+    atts = event.get("attachments")
+    files = event.get("files")
+    shapes = [sorted(a.keys()) if isinstance(a, dict) else type(a).__name__
+              for a in (atts if isinstance(atts, list) else [])]
+    log.info("event keys=%s files=%s attachments=%s attachment_keys=%s", sorted(event.keys()),
+             len(files) if isinstance(files, list) else 0, len(atts) if isinstance(atts, list) else 0, shapes)
+
+
 def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
                             received: "Optional[Callable[[str], None]]" = None) -> tuple[Optional[str], Optional[str]]:
     """Downloads a message's Slack attachments into this project's
@@ -954,9 +1000,13 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
     work around it. Only files.slack.com URLs are fetched, with the bot
     token, so the token is never sent anywhere else. Filenames are reduced
     to their basename, so an attachment can't escape the inbox."""
-    files = event.get("files") or []
+    own = event.get("files")
+    fwd_files, quotes, unreadable = _forwarded(event)
+    files = [*(own if isinstance(own, list) else []), *fwd_files]
+    unreadable_notice = (":warning: 転送されたメッセージの一部を読み取れませんでした。"
+                         "添付や本文が抜けている可能性があります。") if unreadable else None
     if not files:
-        return None, None
+        return ("\n\n".join(quotes) or None), unreadable_notice
     root = _project_root(project_id)
     if not root:
         return None, "添付ファイルの保存先となるプロジェクトが見つからず、添付は取得できなかった。"
@@ -966,7 +1016,8 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
     if not _stays_inside(dest_dir, root):
         return None, f":warning: `{INBOX_DIR_NAME}/` がプロジェクトの外を指しているため、添付は取り込めませんでした。"
     token = os.environ["SLACK_BOT_TOKEN"]
-    saved, failed = [], []
+    saved, failed, saved_fwd = [], [], []
+    fwd_ids = {id(f) for f in fwd_files}
     overflow = len(files) > INBOX_MAX_FILES
     for f in files[:INBOX_MAX_FILES]:
         name = re.sub(r"[^\w.\-]", "_", Path(f.get("name") or "file").name)[:120] or "file"
@@ -993,16 +1044,20 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
                 out.write(data)
             if received:
                 received(hashlib.sha256(data).hexdigest())
-            saved.append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
+            (saved_fwd if id(f) in fwd_ids else saved).append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
         except Exception:
             log.exception("failed to download Slack attachment %s", name)
             failed.append(name)
     parts = []
     if saved:
         parts.append("添付ファイル（プロジェクト直下の相対パス）: " + ", ".join(saved))
+    if saved_fwd:
+        parts.append("転送された添付（プロジェクト直下の相対パス）: " + ", ".join(saved_fwd))
     if failed:
         parts.append("取得できなかった添付: " + ", ".join(failed))
     agent_note = "\n".join(parts) or None
+    if quotes:
+        agent_note = "\n\n".join([*([agent_note] if agent_note else []), *quotes])
 
     notice = None
     if overflow or failed:
@@ -1013,6 +1068,8 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
             reasons.append("サイズ超過または取得失敗: " + ", ".join(failed))
         notice = (":warning: 添付の一部を取り込めませんでした（" + "／".join(reasons) + "）。\n"
                   + ATTACHMENT_OVERFLOW_HINT.format(files=INBOX_MAX_FILES, mb=INBOX_MAX_BYTES // (1024 * 1024)))
+    if unreadable_notice:
+        notice = f"{notice}\n{unreadable_notice}" if notice else unreadable_notice
     return agent_note, notice
 
 
@@ -2187,6 +2244,7 @@ class Bridge:
 
         log.info("incoming text=%r channel=%s thread_key=%s%s", text, channel_id, thread_key,
                  f" (resume {conversation_id})" if conversation_id else "")
+        _log_event_shape(event)
         attachment_note, attachment_notice = _save_slack_attachments(
             event, project_id, thread_key, lambda digest: self.store.add_received(project_id, digest))
         if attachment_note:
