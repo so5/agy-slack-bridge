@@ -299,6 +299,8 @@ def test_an_mcp_server_the_sandbox_hides_is_reported_and_a_sandbox_with_its_plac
     home = Path.home()
     monkeypatch.setenv("GOOGLE_SA_MCP_HOME", str(home / ".local" / "share" / "google-sa-mcp"))
     monkeypatch.setenv("GOOGLE_SA_MCP_CONFIG_DIR", str(home / ".config" / "google-sa-mcp"))
+    project = home / "work" / "proj"                                  # under the home: hidden unless bound
+    (project / "sub").mkdir(parents=True, exist_ok=True)
     binary = gsm.binary()
     binary.parent.mkdir(parents=True, exist_ok=True)
     binary.write_text("#!/bin/sh\n")
@@ -306,13 +308,16 @@ def test_an_mcp_server_the_sandbox_hides_is_reported_and_a_sandbox_with_its_plac
     gsm.write_profile("p1", {"command": ["aws", "secretsmanager", "get-secret-value"]})
     (gsm.mcp_config_dir() / "actions.log").write_text("")
     servers = [{"name": agy_acp.acp_server_name("google-sa-mcp"), "command": str(binary),
-                "args": ["--profile", "p1", "--workspace", str(tmp_path)], "env": []}]
-    problems = bridge._hidden_mcp_problems(servers, None)
+                "args": ["--profile", "p1", "--workspace", str(project)], "env": []}]
+    problems = bridge._hidden_mcp_problems(servers, None, project)
     assert len(problems) == 1 and "google-sa-mcp" in problems[0]
     for place in (str(binary), str(home / ".aws"), str(gsm.mcp_config_dir() / "actions.log")):
         assert place in problems[0]
+    assert str(project) not in problems[0]                            # --workspace: the run's own directory
     needs = {k: [str(p) for p in v] for k, v in gsm.sandbox_needs("p1").items()}
-    assert bridge._hidden_mcp_problems(servers, needs) == []
+    assert bridge._hidden_mcp_problems(servers, needs, project) == []
     only_read = {"ro": needs["ro"] + needs["rw"]}                     # the log must be writable, not just visible
-    assert "actions.log" in bridge._hidden_mcp_problems(servers, only_read)[0]
-    assert bridge._hidden_mcp_problems([{"name": "x-acp", "command": "/usr/bin/true", "args": [], "env": []}], None) == []
+    assert "actions.log" in bridge._hidden_mcp_problems(servers, only_read, project)[0]
+    assert bridge._hidden_mcp_problems([{"name": "x-acp", "command": "/usr/bin/true", "args": [], "env": []}], None, project) == []
+    inside = [{"name": "x-acp", "command": "/usr/bin/true", "args": [str(project / "sub")], "env": []}]
+    assert bridge._hidden_mcp_problems(inside, None, project) == []

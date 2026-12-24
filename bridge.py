@@ -944,10 +944,12 @@ ATTACHMENT_OVERFLOW_HINT = (
 _HIDDEN_MCP_TOLD: set = set()       # (channel, thread, what): the same warning is told once per thread
 
 
-def _hidden_mcp_problems(servers: list, sandbox_cfg: "dict | None") -> "list[str]":
+def _hidden_mcp_problems(servers: list, sandbox_cfg: "dict | None", root: Path) -> "list[str]":
     """MCP サーバーが動くために要る場所のうち、sandbox の中から見えないもの(起動に失敗して、エージェントには
     「ツールが無い」としか見えない)。サーバーごとの説明。コマンドと、環境変数・引数の絶対パス、google-sa-mcp なら
-    そのプロファイルが要る場所(~/.aws など)を調べる。"""
+    そのプロファイルが要る場所(~/.aws など)を調べる。
+    プロジェクトのディレクトリ(`root`)とその中は、sandbox が作業場所として見せるので数えない(--workspace など)。"""
+    project = Path(os.path.realpath(root))
     problems = []
     for server in servers:
         if not server.get("command"):
@@ -963,7 +965,7 @@ def _hidden_mcp_problems(servers: list, sandbox_cfg: "dict | None") -> "list[str
             paths += needs.get("ro", [])
             write_paths = needs.get("rw", [])
         lost = [str(p) for p in dict.fromkeys(str(x) for x in paths) if isinstance(p, str) and os.path.isabs(p)
-                and sandbox.hidden_from(p, sandbox_cfg)]
+                and not Path(os.path.realpath(p)).is_relative_to(project) and sandbox.hidden_from(p, sandbox_cfg)]
         lost += [str(p) for p in write_paths if sandbox.hidden_from(p, {"ro": (sandbox_cfg or {}).get("rw")})]
         if lost:
             problems.append(f"{name}: 隔離の中から見えない場所があります: " + ", ".join(dict.fromkeys(lost)))
@@ -1545,7 +1547,7 @@ class ThreadRun:
             raise RuntimeError(f"project directory of {self.project_id} not found")
         self.root = root
         servers, problems = self._mcp_servers(root)
-        hidden = _hidden_mcp_problems(servers, tool_catalog.channel_sandbox(self.cfg))
+        hidden = _hidden_mcp_problems(servers, tool_catalog.channel_sandbox(self.cfg), root)
         if hidden and (self.channel_id, self.thread_key, tuple(hidden)) not in _HIDDEN_MCP_TOLD:
             _HIDDEN_MCP_TOLD.add((self.channel_id, self.thread_key, tuple(hidden)))
             self._post(":warning: MCP を起動できないかもしれません:\n" + "\n".join(f"- {p}" for p in hidden)
