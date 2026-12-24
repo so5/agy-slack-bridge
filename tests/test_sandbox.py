@@ -292,3 +292,27 @@ def test_real_gitleaks_cannot_be_replaced(world):
     for bad in (f"echo y > {local}/bin/gitleaks", f"mv {local}/bin {local}/old", f"mv {local} {w.home}/old"):
         assert sh(w, bad).returncode != 0, bad
     assert (local / "bin" / "gitleaks").read_text() == "real"
+
+
+def test_an_mcp_server_the_sandbox_hides_is_reported_and_a_sandbox_with_its_places_is_not(tmp_path, monkeypatch):
+    import google_sa_mcp_setup as gsm
+    home = Path.home()
+    monkeypatch.setenv("GOOGLE_SA_MCP_HOME", str(home / ".local" / "share" / "google-sa-mcp"))
+    monkeypatch.setenv("GOOGLE_SA_MCP_CONFIG_DIR", str(home / ".config" / "google-sa-mcp"))
+    binary = gsm.binary()
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text("#!/bin/sh\n")
+    (home / ".aws").mkdir(exist_ok=True)
+    gsm.write_profile("p1", {"command": ["aws", "secretsmanager", "get-secret-value"]})
+    (gsm.mcp_config_dir() / "actions.log").write_text("")
+    servers = [{"name": agy_acp.acp_server_name("google-sa-mcp"), "command": str(binary),
+                "args": ["--profile", "p1", "--workspace", str(tmp_path)], "env": []}]
+    problems = bridge._hidden_mcp_problems(servers, None)
+    assert len(problems) == 1 and "google-sa-mcp" in problems[0]
+    for place in (str(binary), str(home / ".aws"), str(gsm.mcp_config_dir() / "actions.log")):
+        assert place in problems[0]
+    needs = {k: [str(p) for p in v] for k, v in gsm.sandbox_needs("p1").items()}
+    assert bridge._hidden_mcp_problems(servers, needs) == []
+    only_read = {"ro": needs["ro"] + needs["rw"]}                     # the log must be writable, not just visible
+    assert "actions.log" in bridge._hidden_mcp_problems(servers, only_read)[0]
+    assert bridge._hidden_mcp_problems([{"name": "x-acp", "command": "/usr/bin/true", "args": [], "env": []}], None) == []

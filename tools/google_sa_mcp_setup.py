@@ -113,6 +113,32 @@ def unregister(target_dir: Path) -> bool:
     return True
 
 
+def sandbox_needs(profile: str) -> "dict[str, list[Path]]":
+    """チャンネルの隔離(sandbox)の中で動かすために要る、読み取り(ro)と書き込み(rw)の場所。隔離はホームを空に
+    するので、実行ファイル(venv)、プロファイル、鍵を取るコマンドが使う認証情報(`aws` なら ~/.aws。
+    プロファイルの credentials.paths があればそれも)が見えないと、MCP が起動しない。存在しない場所は入れない
+    (bwrap が起動できなくなる)。書き込みは、操作の記録 actions.log だけ。"""
+    config_dir = mcp_config_dir()
+    ro = [mcp_home(), config_dir]
+    try:
+        creds = (read_profile(profile) or {}).get("credentials") or {}
+    except ValueError:
+        creds = {}
+    if isinstance(creds, dict):
+        command = creds.get("command")
+        if isinstance(command, list) and command and Path(str(command[0])).name == "aws":
+            ro.append(Path.home() / ".aws")
+        if isinstance(creds.get("file"), str):
+            ro.append(Path(creds["file"]).expanduser())
+        ro += [Path(p).expanduser() for p in creds.get("paths") or [] if isinstance(p, str)]
+    seen: "list[Path]" = []
+    for path in ro:
+        if path.exists() and not any(path == s or s in path.parents for s in seen):
+            seen = [s for s in seen if path not in s.parents] + [path]
+    log_file = config_dir / "actions.log"
+    return {"ro": seen, "rw": [log_file] if log_file.exists() else []}
+
+
 # --- プロファイルと鍵 ------------------------------------------------------------
 
 def profile_path(name: str) -> Path:

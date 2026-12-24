@@ -88,6 +88,18 @@ def search_path(env_path: "str | None" = None, home: "Path | None" = None) -> st
     return os.pathsep.join(parts if local in parts else [*parts, local])
 
 
+def hidden_from(path: "Path | str", cfg: "dict | None", home: "Path | None" = None) -> bool:
+    """`path`(あれば)が、この `sandbox` 設定のもとで、隔離の中から見えないか。設定の ro / rw に含まれていれば見える。"""
+    if not os.path.exists(path) or visible(path, home):
+        return False
+    real = Path(os.path.realpath(path))
+    for key in ("ro", "rw"):
+        for value in (cfg or {}).get(key) or []:
+            if isinstance(value, str) and _within(real, Path(os.path.realpath(os.path.expanduser(value)))):
+                return False
+    return True
+
+
 def _forms(path: Path) -> "set[Path]":
     return {Path(os.path.abspath(path)), Path(os.path.realpath(path))}
 

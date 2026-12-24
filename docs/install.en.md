@@ -356,6 +356,7 @@ From an intermediate M3.5 version (owner already set), do steps 1, 3, 4 and 6.
 | `RESOURCE_EXHAUSTED` | Model quota used up. Change `model` in `config.yaml` to another family and restart |
 | Permission buttons appear | Normal. Answer with the buttons; add what is needed permanently to the project's permission file |
 | "隔離(bwrap)を用意できないため agy を実行しません" (cannot set up the sandbox) | Read the reason shown: is `bwrap` there, do the paths in `sandbox` exist, is there a `~/.gemini/antigravity-cli/settings.json` (`install.py` creates it)? |
+| The thread says "MCP may not start" (「MCP を起動できないかもしれません」) | The MCP's executable, its config, or the credentials its key command needs (such as `~/.aws`) are not visible from the channel's `sandbox`. Set up Google Drive etc. again with `/agy-setup` in the admin channel and they are added; by hand, add them to `sandbox.ro` (`actions.log` to `rw`) |
 | agy fails with "Read-only file system" | It wrote to a read-only place of the sandbox ("Isolation (bwrap) and permission_mode" in [usage.en.md](usage.en.md)) |
 | A commit is stopped with "検査ができません" (cannot check) | gitleaks is missing. Run `install.py --gitleaks-version X.Y.Z`, or put it at `~/.local/bin/gitleaks` by hand ("Secret check on commits" in [usage.en.md](usage.en.md)) |
 | A config change has no effect | Look for `config.yaml was changed but cannot be used` in the journal. `env` and `setup_command` need a restart |

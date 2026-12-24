@@ -344,6 +344,7 @@ M3.5 の途中の版（`owner` を設定済み）からは、手順 1、3、4、
 | `RESOURCE_EXHAUSTED` | モデルの利用枠切れ。`config.yaml` の `model` を別系統のモデルに変えて再起動する |
 | 許可を求めるボタンが出る | 正常な動作。ボタンで答える。恒久的に必要なら、プロジェクトの許可ファイルに足す |
 | 「隔離(bwrap)を用意できないため agy を実行しません」 | 表示された理由を確認する。`bwrap` の有無、`sandbox` に指定したパスの存在、`~/.gemini/antigravity-cli/settings.json` の有無（`install.py` が作る） |
+| スレッドに「MCP を起動できないかもしれません」と出る | MCP の実行ファイルや設定、鍵を取るための認証情報（`~/.aws` など）が、チャンネルの `sandbox` から見えていない。管理チャンネルの `/agy-setup` で Google Drive 等を設定し直すと足される。手で書くなら `sandbox.ro` に足す（`actions.log` は `rw`） |
 | agy の操作が「Read-only file system」で失敗する | 隔離の読み取り専用の場所への書き込み（[usage.md](usage.md) の「隔離(bwrap)と permission_mode」） |
 | コミットが「検査ができません」で止まる | gitleaks が無い。`install.py --gitleaks-version X.Y.Z`、または手で `~/.local/bin/gitleaks` に入れる（[usage.md](usage.md) の「機密情報のコミット検査」） |
 | 設定を変えたのに反映されない | ジャーナルに `config.yaml was changed but cannot be used` が無いか。`env` と `setup_command` は再起動が必要 |

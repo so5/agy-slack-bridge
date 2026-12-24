@@ -1009,32 +1009,14 @@ def _tilde(path: Path) -> str:
 
 
 def google_sandbox_needs(profile: str) -> "dict[str, list[str]]":
-    """google-sa-mcp をチャンネルの隔離(sandbox)の中で動かすために要る、読み取り(ro)と書き込み(rw)の場所。
-    隔離はホームを空にするので、実行ファイル(venv)、プロファイル、鍵を取るコマンドが使う認証情報
-    (`aws` なら ~/.aws。プロファイルの credentials.paths があればそれも)が見えないと、MCP が起動しない。
-    存在しない場所は入れない(bwrap が起動できなくなる)。書き込みは、操作の記録 actions.log だけ。"""
+    """google-sa-mcp をチャンネルの隔離(sandbox)の中で動かすために要る、読み取り(ro)と書き込み(rw)の場所
+    (google_sa_mcp_setup.sandbox_needs)。操作の記録 actions.log は、まだ無ければ作る(書き込みで足す場所は、
+    あらかじめ在る必要がある)。"""
     config_dir = google_sa_mcp_setup.mcp_config_dir()
-    ro = [google_sa_mcp_setup.mcp_home(), config_dir]
-    try:
-        creds = (google_sa_mcp_setup.read_profile(profile) or {}).get("credentials") or {}
-    except ValueError:
-        creds = {}
-    if isinstance(creds, dict):
-        command = creds.get("command")
-        if isinstance(command, list) and command and Path(str(command[0])).name == "aws":
-            ro.append(Path.home() / ".aws")
-        if isinstance(creds.get("file"), str):
-            ro.append(Path(creds["file"]).expanduser())
-        ro += [Path(p).expanduser() for p in creds.get("paths") or [] if isinstance(p, str)]
     log_file = config_dir / "actions.log"
     if config_dir.is_dir() and not log_file.exists():
-        fd = os.open(log_file, os.O_WRONLY | os.O_CREAT, 0o600)
-        os.close(fd)
-    seen: "list[Path]" = []
-    for path in ro:
-        if path.exists() and not any(path == s or s in path.parents for s in seen):
-            seen = [s for s in seen if path not in s.parents] + [path]
-    return {"ro": [_tilde(p) for p in seen], "rw": [_tilde(log_file)] if log_file.exists() else []}
+        os.close(os.open(log_file, os.O_WRONLY | os.O_CREAT, 0o600))
+    return {k: [_tilde(p) for p in v] for k, v in google_sa_mcp_setup.sandbox_needs(profile).items()}
 
 
 def _merge_sandbox(current: "dict | None", needs: "dict[str, list[str]]") -> "dict":

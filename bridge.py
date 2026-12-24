@@ -45,6 +45,8 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 import access  # noqa: E402
+import agy_acp  # noqa: E402
+import google_sa_mcp_setup  # noqa: E402
 import agy_settings  # noqa: E402
 import cred_profiles  # noqa: E402
 import file_snapshot  # noqa: E402
@@ -939,6 +941,35 @@ ATTACHMENT_OVERFLOW_HINT = (
 )
 
 
+_HIDDEN_MCP_TOLD: set = set()       # (channel, thread, what): the same warning is told once per thread
+
+
+def _hidden_mcp_problems(servers: list, sandbox_cfg: "dict | None") -> "list[str]":
+    """MCP サーバーが動くために要る場所のうち、sandbox の中から見えないもの(起動に失敗して、エージェントには
+    「ツールが無い」としか見えない)。サーバーごとの説明。コマンドと、環境変数・引数の絶対パス、google-sa-mcp なら
+    そのプロファイルが要る場所(~/.aws など)を調べる。"""
+    problems = []
+    for server in servers:
+        if not server.get("command"):
+            continue
+        name = agy_acp.shown_server_name(server["name"])
+        paths = [server["command"], *(a for a in server.get("args") or [] if isinstance(a, str)),
+                 *(e.get("value") for e in server.get("env") or [] if isinstance(e, dict))]
+        write_paths: list = []
+        if name == google_sa_mcp_setup.SERVER_NAME:
+            args = server.get("args") or []
+            profile = args[args.index("--profile") + 1] if "--profile" in args and args.index("--profile") + 1 < len(args) else None
+            needs = google_sa_mcp_setup.sandbox_needs(profile) if profile else {}
+            paths += needs.get("ro", [])
+            write_paths = needs.get("rw", [])
+        lost = [str(p) for p in dict.fromkeys(str(x) for x in paths) if isinstance(p, str) and os.path.isabs(p)
+                and sandbox.hidden_from(p, sandbox_cfg)]
+        lost += [str(p) for p in write_paths if sandbox.hidden_from(p, {"ro": (sandbox_cfg or {}).get("rw")})]
+        if lost:
+            problems.append(f"{name}: 隔離の中から見えない場所があります: " + ", ".join(dict.fromkeys(lost)))
+    return problems
+
+
 def _stays_inside(path: Path, root: Path) -> bool:
     """Whether `path` (which may not exist yet) resolves to somewhere under `root`."""
     real, base = Path(os.path.realpath(path)), Path(os.path.realpath(root))
@@ -1514,6 +1545,12 @@ class ThreadRun:
             raise RuntimeError(f"project directory of {self.project_id} not found")
         self.root = root
         servers, problems = self._mcp_servers(root)
+        hidden = _hidden_mcp_problems(servers, tool_catalog.channel_sandbox(self.cfg))
+        if hidden and (self.channel_id, self.thread_key, tuple(hidden)) not in _HIDDEN_MCP_TOLD:
+            _HIDDEN_MCP_TOLD.add((self.channel_id, self.thread_key, tuple(hidden)))
+            self._post(":warning: MCP を起動できないかもしれません:\n" + "\n".join(f"- {p}" for p in hidden)
+                       + "\nチャンネルの `sandbox` に足す必要があります（Google の場合は、管理チャンネルの `/agy-setup` で"
+                         "Google Drive 等を設定し直すと足されます）。")
         if problems:
             self._post(":warning: MCP の設定の一部を使えません:\n" + "\n".join(f"- {p}" for p in problems))
         spec = OpenSpec(self.project_id, root, self.given_conversation or self.store.get(self.channel_id, self.thread_key),
