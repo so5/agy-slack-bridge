@@ -713,6 +713,15 @@ def test_an_investigation_that_did_not_get_through_can_be_asked_for_again(world,
     assert labels(world) == ["続きをやる", "やめる", "調査する"]
 
 
+def test_a_tool_that_fails_during_an_investigation_does_not_break_it(world, monkeypatch, caplog):
+    offered(world, monkeypatch)
+    monkeypatch.setenv("FAKE_AGY_INVESTIGATE", "fail step-z")
+    with caplog.at_level("INFO"):
+        world.click("resume_investigate")
+        until(lambda: labels(world) == ["続きをやる", "やめる"])
+    assert "failed during an investigation" in caplog.text and "失敗した" in world.slack.everything()
+
+
 def test_a_reply_during_an_investigation_waits_and_takes_over(world, monkeypatch):
     thread = offered(world, monkeypatch)
     monkeypatch.setenv("FAKE_AGY_INVESTIGATE", "ask cat out")

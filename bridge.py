@@ -2079,8 +2079,8 @@ class InvestigateRun(ThreadRun):
         pass                        # the record stays that of the interrupted run
 
     def _report_failures(self) -> None:
-        for tool_call, reason in self.failures.values():
-            log.info("failed during an investigation: %s", self._mask(f"{tool_call.get('rawInput')} {reason}"))
+        for event, reason in self.failures.values():
+            log.info("failed during an investigation: %s", self._mask(f"{event.describe} {reason}"))
         self.failures = {}
 
     def _report_problem(self, text: str, error: str) -> None:
