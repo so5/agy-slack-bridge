@@ -239,6 +239,7 @@ in order without showing the menu.
 5. Asks for the settings installing needs (Slack tokens, owner, projects directory; with `--all`).
 6. (Optional) For Google Drive, Docs, Sheets and Slides (google-sa-mcp): creates the profile (the service-account key) and registers the MCP
    server in the project with its permissions. Moving from the former Drive CLI (`gdrive_cli.py`, removed) is also done here. Asked after the required setup is done.
+   If this project has a channel in config.yaml, its `sandbox` (`ro` / `rw`) also gets the places the MCP needs (the install directory, the config directory, `~/.aws` for a profile whose key is fetched with `aws`, and write access to `actions.log`); nothing already there is added again. With no channel, what to add is printed.
 
 It is idempotent: the current values are the defaults (Enter keeps, `-` clears), so changing or
 repairing a setup is the same command. Details in [tools/README.en.md](../tools/README.en.md).

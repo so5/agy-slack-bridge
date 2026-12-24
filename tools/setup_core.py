@@ -1003,6 +1003,77 @@ def place_files(ask: "Confirm", project: Project, prefix: Path, config_dir: Path
     agy_settings.update_settings(project_deny_rules(target_dir), [str(target_dir)])
 
 
+def _tilde(path: Path) -> str:
+    home = Path.home()
+    return "~/" + str(path.relative_to(home)) if home in path.parents else str(path)
+
+
+def google_sandbox_needs(profile: str) -> "dict[str, list[str]]":
+    """google-sa-mcp をチャンネルの隔離(sandbox)の中で動かすために要る、読み取り(ro)と書き込み(rw)の場所。
+    隔離はホームを空にするので、実行ファイル(venv)、プロファイル、鍵を取るコマンドが使う認証情報
+    (`aws` なら ~/.aws。プロファイルの credentials.paths があればそれも)が見えないと、MCP が起動しない。
+    存在しない場所は入れない(bwrap が起動できなくなる)。書き込みは、操作の記録 actions.log だけ。"""
+    config_dir = google_sa_mcp_setup.mcp_config_dir()
+    ro = [google_sa_mcp_setup.mcp_home(), config_dir]
+    try:
+        creds = (google_sa_mcp_setup.read_profile(profile) or {}).get("credentials") or {}
+    except ValueError:
+        creds = {}
+    if isinstance(creds, dict):
+        command = creds.get("command")
+        if isinstance(command, list) and command and Path(str(command[0])).name == "aws":
+            ro.append(Path.home() / ".aws")
+        if isinstance(creds.get("file"), str):
+            ro.append(Path(creds["file"]).expanduser())
+        ro += [Path(p).expanduser() for p in creds.get("paths") or [] if isinstance(p, str)]
+    log_file = config_dir / "actions.log"
+    if config_dir.is_dir() and not log_file.exists():
+        fd = os.open(log_file, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+    seen: "list[Path]" = []
+    for path in ro:
+        if path.exists() and not any(path == s or s in path.parents for s in seen):
+            seen = [s for s in seen if path not in s.parents] + [path]
+    return {"ro": [_tilde(p) for p in seen], "rw": [_tilde(log_file)] if log_file.exists() else []}
+
+
+def _merge_sandbox(current: "dict | None", needs: "dict[str, list[str]]") -> "dict":
+    """current に、needs のうち見えていない場所だけを足す(すでに含む場所があれば足さない)。"""
+    merged = {k: (list(v) if isinstance(v, list) else v) for k, v in (current or {}).items()}
+    for key, paths in needs.items():
+        have = [Path(os.path.expanduser(v)) for v in merged.get(key) or [] if isinstance(v, str)]
+        if key == "ro":                     # 書き込み可で見えていれば、読み取りも足りている
+            have += [Path(os.path.expanduser(v)) for v in merged.get("rw") or [] if isinstance(v, str)]
+        add = [p for p in paths if not any(Path(os.path.expanduser(p)) == h or h in Path(os.path.expanduser(p)).parents
+                                           for h in have)]
+        if add:
+            merged[key] = [*(merged.get(key) or []), *add]
+    return merged
+
+
+def ensure_google_sandbox(project: Project, profile: str) -> None:
+    """このプロジェクトを使うチャンネルの `sandbox` に、google-sa-mcp が動くための場所を足す(あれば足さない)。
+    書けない・チャンネルが無いときは、足す内容を表示する。"""
+    needs = google_sandbox_needs(profile)
+    config_path = _INSTALL["config_dir"] / "config.yaml"
+    entries = {c: e for c, e in channels_of(_INSTALL["config_dir"]).items() if (e or {}).get("project") == project.id}
+    shown = "、".join(f"{k}: {', '.join(v)}" for k, v in needs.items() if v)
+    if not entries:
+        report(f"  [注意] このプロジェクトのチャンネルが config.yaml にありません。チャンネルを作ったら、sandbox に次を足してください（{shown}）")
+        return
+    for channel, entry in entries.items():
+        entry = dict(entry or {})
+        merged = _merge_sandbox(entry.get("sandbox"), needs)
+        if merged == (entry.get("sandbox") or {}):
+            report(f"  [OK] チャンネル {channel} の sandbox は、google-sa-mcp に足りています")
+            continue
+        try:
+            write_channel(config_path, channel, {**entry, "sandbox": merged})
+            report(f"  [書込] チャンネル {channel} の sandbox に google-sa-mcp の場所を足しました（{shown}）")
+        except (SetupError, OSError) as exc:
+            report(f"  [警告] チャンネル {channel} の sandbox に書けませんでした（{exc}）。次を足してください（{shown}）")
+
+
 def attach_drive(ask: "Confirm", project: Project, profile: str) -> None:
     """用意済みの google-sa-mcp のプロファイルを、このプロジェクトに登録して許可する。"""
     if google_sa_mcp_setup.register(project.folder, profile):
@@ -1012,6 +1083,7 @@ def attach_drive(ask: "Confirm", project: Project, profile: str) -> None:
     remove_legacy_gdrive_artifacts(project.folder, project.json)
     update_project_mcp_allow(project.json)
     write_google_skill(ask, project.folder, profile)
+    ensure_google_sandbox(project, profile)
     finish_git(ask, project.folder, project.git_inited)
     email = google_sa_mcp_setup.service_account_email(profile)
     report("  Drive で使わせたいフォルダ・ファイルを、サービスアカウントに共有してください"

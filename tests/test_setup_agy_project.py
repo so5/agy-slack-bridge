@@ -873,6 +873,36 @@ def test_google_setup_rejects_a_token_file_without_a_refresh_token_and_can_delet
     assert not (env.target.parent / "token.json").exists()           # the source was deleted on request
 
 
+def test_enabling_google_adds_what_the_mcp_needs_to_the_channels_sandbox(env, monkeypatch):
+    home = Path(os.environ["HOME"])
+    (home / ".aws").mkdir(exist_ok=True)
+    run(env, Scripted({"チャンネル ID": "C0TEST123"}))
+    mcp_home = google_sa_mcp_setup.mcp_home()
+    (mcp_home / ".venv").mkdir(parents=True)
+    run(env, Scripted(mcp_answers(env)))
+    pid = pname(env)
+    cfgdir = google_sa_mcp_setup.mcp_config_dir()
+    sb = channels(env)["C0TEST123"]["sandbox"]
+    assert sb["rw"] == [setup_core._tilde(cfgdir / "actions.log")] and (cfgdir / "actions.log").is_file()
+    assert setup_core._tilde(mcp_home) in sb["ro"] and setup_core._tilde(cfgdir) in sb["ro"]
+    assert not any(".aws" in v for v in sb["ro"])                        # the key is a file: no command, no ~/.aws
+    # a profile whose key comes from `aws secretsmanager` needs ~/.aws; what is already there is not added twice
+    google_sa_mcp_setup.write_profile(pid, {"command": ["aws", "secretsmanager", "get-secret-value"]})
+    needs = setup_core.google_sandbox_needs(pid)
+    assert "~/.aws" in needs["ro"] or str(home / ".aws") in needs["ro"]
+    merged = setup_core._merge_sandbox({"ro": [str(home / ".aws"), "/opt/x"]}, needs)
+    assert merged["ro"].count(str(home / ".aws")) == 1 and "/opt/x" in merged["ro"]
+    again = setup_core._merge_sandbox(sb, setup_core.google_sandbox_needs(pid))
+    assert again["rw"] == sb["rw"]
+    assert setup_core._merge_sandbox(again, setup_core.google_sandbox_needs(pid)) == again
+
+
+def test_enabling_google_without_a_channel_says_what_to_add_to_the_sandbox(env, capsys):
+    google_sa_mcp_setup.mcp_home().mkdir(parents=True)
+    run(env, Scripted(mcp_answers(env)))
+    assert "sandbox に次を足してください" in capsys.readouterr().out
+
+
 # --- google-sa-mcp registration (tests of the new Google item) -----------------------------------
 
 def test_google_registration_writes_profile_key_server_allow_and_skill(env):
