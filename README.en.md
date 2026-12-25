@@ -7,7 +7,9 @@ can talk to your agy agents from Slack.
 
 - Each Slack channel maps 1:1 to one agy project.
 - A message that **@-mentions the bot** starts a conversation; the reply is posted in a thread.
-  Follow-up replies inside the thread need no mention.
+  Follow-up replies inside the thread need no mention. When you mention it in a reply under a
+  thread that has no conversation yet (a bot notification, say), agy also gets the text and files
+  of the message being replied to.
 - When something needs permission, Slack shows **permission buttons** in the middle of the run, and answering continues the same turn, even from a phone.
 - Long tasks post their progress; replies sent meanwhile join the same conversation, and a stop button cancels.
 - Only you (the configured owner) can instruct it, and it reacts only in private channels where the owner is alone.

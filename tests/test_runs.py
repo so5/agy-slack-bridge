@@ -34,6 +34,7 @@ class Slack:
         self.members = {"C1": [OWNER, SELF]}
         self.private = {"C1": True}
         self.broken = False
+        self.parents, self.fetched = {}, []
         self._lock = threading.Lock()
 
     def chat_postMessage(self, **kw):
@@ -41,6 +42,10 @@ class Slack:
             ts = f"{len(self.posts) + 1}.0"
             self.posts.append({**kw, "ts": ts})
         return {"ts": ts}
+
+    def conversations_replies(self, channel, ts, limit):
+        self.fetched.append(ts)
+        return {"messages": [self.parents[ts]] if ts in self.parents else []}
 
     def chat_update(self, **kw):
         self.updates.append(kw)
@@ -776,6 +781,50 @@ def test_a_plain_link_unfurl_is_ignored_and_a_broken_forward_is_reported():
                                                   "p1", "3.0")
     assert "転送されたメッセージ" in note and "読み取れませんでした" in notice
     assert bridge._save_slack_attachments({"attachments": "odd"}, "p1", "3.0")[1]
+
+
+def test_the_first_mention_under_a_bot_post_brings_that_post_and_its_files(world, monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "x")
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", lambda req, timeout: io.BytesIO(b"png"))
+    world.slack.parents["50.0"] = {
+        "ts": "50.0", "subtype": "bot_message", "username": "batch", "text": "夜間バッチ",
+        "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "取込エラー 3件"}}],
+        "attachments": [{"title": "詳細", "fields": [{"title": "行", "value": "12"}]}],
+        "files": [{"name": "image.png", "url_private": "https://files.slack.com/a.png"},
+                  {"name": "image.png", "url_private": "https://files.slack.com/b.png"}]}
+    world.message("これは読まなくていい", thread="50.0")    # a reply alone still starts nothing
+    assert world.slack.fetched == [] and not world.slack.posts
+
+    world.message(f"<@{SELF}> 調査して", thread="50.0")
+    world.finished("50.0")
+    (sent,) = world.received("session/prompt")
+    prompt = json.dumps(sent["params"], ensure_ascii=False)
+    for expected in ("調査して", "batch", "> 夜間バッチ", "> 取込エラー 3件", "> 詳細", "> 行: 12",
+                     "inbox/50.0/image.png", "inbox/50.0/2_image.png"):
+        assert expected in prompt
+    assert (world.root / "inbox/50.0/2_image.png").exists()
+
+    world.message("続き", thread="50.0")    # an activated thread: the post is not handed over again
+    world.finished("50.0")
+    assert world.slack.fetched == ["50.0"]
+    assert "取込エラー" not in json.dumps(world.received("session/prompt")[-1]["params"], ensure_ascii=False)
+
+
+def test_the_thread_is_told_when_its_first_message_cannot_be_read(world):
+    world.message(f"<@{SELF}> 調査して", thread="60.0")
+    world.finished("60.0")
+    assert "元のメッセージを取得できなかった" in world.slack.text()
+    assert len(world.received("session/prompt")) == 1
+
+
+def test_a_persons_message_is_quoted_once_and_link_previews_are_left_out():
+    files, quote = bridge._parent_message({
+        "user": "U1", "text": "見て https://example.com",
+        "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+            {"type": "text", "text": "見て "}, {"type": "link", "url": "https://example.com"}]}]}],
+        "attachments": [{"original_url": "https://example.com", "text": "preview body"}]})
+    assert files == [] and quote.count("見て") == 1 and "<@U1>" in quote and "preview body" not in quote
+    assert bridge._parent_message({"text": ""}) == ([], None)
 
 
 def test_attachments_as_received_and_agent_files_are_not_sent_back(world, monkeypatch):

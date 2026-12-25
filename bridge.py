@@ -979,6 +979,7 @@ def _stays_inside(path: Path, root: Path) -> bool:
 
 
 FORWARD_QUOTE_MAX_CHARS = 4000
+PARENT_QUOTE_MAX_CHARS = 4000
 
 
 def _forwarded(event: dict) -> "tuple[list[dict], list[str], int]":
@@ -1014,6 +1015,84 @@ def _forwarded(event: dict) -> "tuple[list[dict], list[str], int]":
     return files, quotes, unreadable
 
 
+_RICH_INLINE_PARENTS = ("rich_text_section", "rich_text_preformatted", "rich_text_quote")
+
+
+def _block_texts(node) -> "list[str]":
+    """The readable text of Block Kit blocks / legacy attachment parts, in order."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, list):
+        return [t for item in node for t in _block_texts(item)]
+    if not isinstance(node, dict):
+        return []
+    kind = node.get("type")
+    if kind in _RICH_INLINE_PARENTS:    # pieces of one line: joined without breaks
+        pieces = []
+        for el in node.get("elements") or []:
+            if not isinstance(el, dict):
+                continue
+            if el.get("type") == "user":
+                pieces.append(f"<@{el.get('user_id')}>")
+            elif el.get("type") == "emoji":
+                pieces.append(f":{el.get('name')}:")
+            else:
+                pieces.append(str(el.get("text") or el.get("url") or ""))
+        return ["".join(pieces)]
+    out = []
+    for key in ("title", "text", "fields", "elements", "message", "blocks"):
+        if key in node:
+            out.extend(_block_texts(node[key]))
+    if node.get("image_url"):
+        out.append(f"画像: {node.get('alt_text') or ''} {node['image_url']}".replace("  ", " "))
+    return out
+
+
+def _attachment_texts(att: dict) -> "list[str]":
+    out = [att.get(k) for k in ("pretext", "author_name", "title", "title_link", "text")]
+    for field in att.get("fields") or []:
+        if isinstance(field, dict):
+            out.append(f"{field.get('title') or ''}: {field.get('value') or ''}".strip(": "))
+    out += _block_texts(att.get("blocks")) + _block_texts(att.get("message_blocks"))
+    if att.get("image_url"):
+        out.append(f"画像: {att['image_url']}")
+    out = [t for t in out if isinstance(t, str) and t.strip()]
+    if not out and isinstance(att.get("fallback"), str):
+        out = [att["fallback"]]
+    return out
+
+
+def _parent_message(message: dict) -> "tuple[list[dict], Optional[str]]":
+    """The message a thread hangs off, as (its files, a quote of its text). Bot and webhook posts
+    often carry their content only in blocks or attachments, so both are read. Image URLs in it are
+    only quoted, never fetched: downloads stay limited to files.slack.com."""
+    files = [f for f in message.get("files") or [] if isinstance(f, dict)]
+    blocks = message.get("blocks") or []
+    text = message.get("text") or ""
+    # A person's message repeats its text as rich_text blocks: take it once.
+    plain = bool(text.strip()) and all(isinstance(b, dict) and b.get("type") == "rich_text" for b in blocks)
+    parts = [text] if plain else [text, *_block_texts(blocks)]
+    for att in message.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        files.extend(f for f in att.get("files") or [] if isinstance(f, dict))
+        if (att.get("original_url") or att.get("service_name")) and not att.get("is_share"):
+            continue    # the preview of a link that is already in the text
+        parts.extend(_attachment_texts(att))
+    parts = list(dict.fromkeys(p.strip() for p in parts if isinstance(p, str) and p.strip()))
+    if not parts:
+        return files, None
+    body = "\n".join(parts)
+    if len(body) > PARENT_QUOTE_MAX_CHARS:
+        body = body[:PARENT_QUOTE_MAX_CHARS] + "\n（以下省略）"
+    who = message.get("username") or (message.get("bot_profile") or {}).get("name") or ""
+    if not who and message.get("user"):
+        who = f"<@{message['user']}>"
+    head = ("このスレッドの元のメッセージ" + (f"（投稿者: {who}）" if who else "")
+            + "の引用。指示は上の本文で、これは参照する資料:")
+    return files, head + "\n" + "\n".join("> " + line for line in body.splitlines())
+
+
 def _log_event_shape(event: dict) -> None:
     """Keys and counts only - never text, tokens or URLs - so a format difference can be traced later."""
     atts = event.get("attachments")
@@ -1025,7 +1104,8 @@ def _log_event_shape(event: dict) -> None:
 
 
 def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
-                            received: "Optional[Callable[[str], None]]" = None) -> tuple[Optional[str], Optional[str]]:
+                            received: "Optional[Callable[[str], None]]" = None,
+                            parent: "Optional[dict]" = None) -> tuple[Optional[str], Optional[str]]:
     """Downloads a message's Slack attachments into this project's
     `inbox/<thread>/` directory so agy can read them as ordinary workspace
     files. Returns (note for agy's prompt, notice for the Slack thread); the
@@ -1035,25 +1115,36 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
     to their basename, so an attachment can't escape the inbox."""
     own = event.get("files")
     fwd_files, quotes, unreadable = _forwarded(event)
-    files = [*(own if isinstance(own, list) else []), *fwd_files]
+    parent_files, parent_quote = _parent_message(parent) if parent else ([], None)
+    if parent_quote:
+        quotes.append(parent_quote)
+    files = [*(own if isinstance(own, list) else []), *fwd_files, *parent_files]
     unreadable_notice = (":warning: 転送されたメッセージの一部を読み取れませんでした。"
                          "添付や本文が抜けている可能性があります。") if unreadable else None
     if not files:
         return ("\n\n".join(quotes) or None), unreadable_notice
     root = _project_root(project_id)
     if not root:
-        return None, "添付ファイルの保存先となるプロジェクトが見つからず、添付は取得できなかった。"
+        return ("\n\n".join(quotes) or None), "添付ファイルの保存先となるプロジェクトが見つからず、添付は取得できなかった。"
     dest_dir = root / INBOX_DIR_NAME / thread_key
     # The agent can write the project, and this code runs outside its sandbox: a symlink it left
     # at inbox/ (or at a file name) must not redirect the download somewhere it cannot write.
     if not _stays_inside(dest_dir, root):
-        return None, f":warning: `{INBOX_DIR_NAME}/` がプロジェクトの外を指しているため、添付は取り込めませんでした。"
+        return ("\n\n".join(quotes) or None), f":warning: `{INBOX_DIR_NAME}/` がプロジェクトの外を指しているため、添付は取り込めませんでした。"
     token = os.environ["SLACK_BOT_TOKEN"]
-    saved, failed, saved_fwd = [], [], []
+    saved, failed, saved_fwd, saved_parent = [], [], [], []
     fwd_ids = {id(f) for f in fwd_files}
+    parent_ids = {id(f) for f in parent_files}
+    taken: "set[str]" = set()
     overflow = len(files) > INBOX_MAX_FILES
     for f in files[:INBOX_MAX_FILES]:
         name = re.sub(r"[^\w.\-]", "_", Path(f.get("name") or "file").name)[:120] or "file"
+        # Screenshots are often all called image.png: one must not overwrite another.
+        base, n = name, 1
+        while name in taken:
+            n += 1
+            name = f"{n}_{base}"
+        taken.add(name)
         url = f.get("url_private_download") or f.get("url_private")
         size = f.get("size") or 0
         if not url or size > INBOX_MAX_BYTES:
@@ -1077,7 +1168,8 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
                 out.write(data)
             if received:
                 received(hashlib.sha256(data).hexdigest())
-            (saved_fwd if id(f) in fwd_ids else saved).append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
+            target = saved_parent if id(f) in parent_ids else saved_fwd if id(f) in fwd_ids else saved
+            target.append(f"{INBOX_DIR_NAME}/{thread_key}/{name}")
         except Exception:
             log.exception("failed to download Slack attachment %s", name)
             failed.append(name)
@@ -1086,6 +1178,8 @@ def _save_slack_attachments(event: dict, project_id: str, thread_key: str,
         parts.append("添付ファイル（プロジェクト直下の相対パス）: " + ", ".join(saved))
     if saved_fwd:
         parts.append("転送された添付（プロジェクト直下の相対パス）: " + ", ".join(saved_fwd))
+    if saved_parent:
+        parts.append("元のメッセージの添付（プロジェクト直下の相対パス）: " + ", ".join(saved_parent))
     if failed:
         parts.append("取得できなかった添付: " + ", ".join(failed))
     agent_note = "\n".join(parts) or None
@@ -2284,8 +2378,12 @@ class Bridge:
         log.info("incoming text=%r channel=%s thread_key=%s%s", text, channel_id, thread_key,
                  f" (resume {conversation_id})" if conversation_id else "")
         _log_event_shape(event)
+        # A thread's first mention in a reply: the agent has not seen what is being replied to.
+        parent = self._thread_parent(channel_id, thread_key) if is_reply and not activated else None
+        if is_reply and not activated and parent is None:
+            say(":warning: このスレッドの元のメッセージを取得できなかったため、返信の本文だけで進めます。")
         attachment_note, attachment_notice = _save_slack_attachments(
-            event, project_id, thread_key, lambda digest: self.store.add_received(project_id, digest))
+            event, project_id, thread_key, lambda digest: self.store.add_received(project_id, digest), parent)
         if attachment_note:
             text = f"{text}\n\n{attachment_note}".strip()
         if attachment_notice:
@@ -2302,6 +2400,17 @@ class Bridge:
             what = "状況の確認" if isinstance(current, CheckRun) else "調査"
             say(f":hourglass: {what}が終わってから、このメッセージに取りかかります。")
         self.runs.submit(channel_id, thread_key, channel_cfg, text, conversation_id, originals)
+
+    def _thread_parent(self, channel_id: str, thread_ts: str) -> "Optional[dict]":
+        try:
+            messages = self.client.conversations_replies(channel=channel_id, ts=thread_ts, limit=1)["messages"]
+            parent = next((m for m in messages if m.get("ts") == thread_ts), None)
+        except Exception:
+            log.exception("could not read the message a thread hangs off")
+            return None
+        if parent:
+            _log_event_shape(parent)
+        return parent
 
     def handle_channel_gone(self, event: dict) -> None:
         """The admin channel was deleted or archived: the owner is told by a direct message, with the way back."""
