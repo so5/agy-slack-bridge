@@ -2362,7 +2362,7 @@ class Bridge:
         if not activated:
             text = self.mention_re.sub("", text).strip()
             if not text:
-                say("メンションだけじゃなくて、本文も書いてや。")
+                say("メンションに続けて、本文も入力してください。")
                 return
             resume_match = _RESUME_RE.match(text)
             if resume_match:
@@ -2372,7 +2372,7 @@ class Bridge:
                 if had_leading_backtick and text.endswith("`"):
                     text = text[:-1].rstrip()
                 if not text:
-                    say("resumeの後にメッセージ本文も書いてや（例: `resume <会話ID> 続きをお願い`）")
+                    say("`resume <会話ID>` の後に、メッセージの本文も入力してください（例: `resume <会話ID> 続きをお願い`）")
                     return
 
         log.info("incoming text=%r channel=%s thread_key=%s%s", text, channel_id, thread_key,
